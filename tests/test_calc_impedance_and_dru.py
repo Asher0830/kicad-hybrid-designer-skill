@@ -195,6 +195,11 @@ class TestNetClassContractAndDru(unittest.TestCase):
                         "SIG_RF": ["RF_50"],
                         "SIG_CLK": ["HS_CLK"],
                     },
+                    "netclass_patterns": [
+                        {"netclass": "POWER", "pattern": "+12V"},
+                        {"netclass": "RF_50", "pattern": "SIG_RF"},
+                        {"netclass": "HS_CLK", "pattern": "SIG_CLK"},
+                    ],
                 },
             }
         )

@@ -599,10 +599,16 @@ class TestFootprintLibraryLookupAndFallback(unittest.TestCase):
             outputs = sk.scaffold_from_contract(cpath, out_dir=Path(tmp) / "out", footprints_dirs=[fp_dir])
             pcb_ast = _sexp.parse_sexp(outputs["pcb"].read_text(encoding="utf-8"))
             fps = _sexp.find_all_sub(pcb_ast, "footprint")
-            # Real KiCad 10 R_0805_2012Metric includes KiLib_Generator property & roundrect_rratio 0.243902
-            r1_props = {str(p[1]): p for p in _sexp.find_all_sub(fps[0], "property")}
-            self.assertIn("KiLib_Generator", r1_props)
-            self.assertEqual(_sexp.find_sub(r1_props["KiLib_Generator"], "hide"), ["hide", "yes"])
+            # Real KiCad library R_0805_2012Metric includes descr, tags, and 3D model nodes across KiCad 8/9/10
+            # (whereas build_parametric_footprint_ast omits all three)
+            descr_node = _sexp.find_sub(fps[0], "descr")
+            tags_node = _sexp.find_sub(fps[0], "tags")
+            model_node = _sexp.find_sub(fps[0], "model")
+            self.assertIsNotNone(descr_node)
+            self.assertIn("0805", str(descr_node[1]))
+            self.assertIsNotNone(tags_node)
+            self.assertIn("resistor", str(tags_node[1]).lower())
+            self.assertIsNotNone(model_node)
 
 
 class TestDownstreamInteroperabilityAndKicadCli(unittest.TestCase):

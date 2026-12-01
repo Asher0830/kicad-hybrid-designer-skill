@@ -611,10 +611,11 @@ def _route_board_nets(
                     if placed:
                         break
                     for ang_deg in range(0, 360, 30):
-                        tx = round(vx + r * math.cos(math.radians(ang_deg)), 4)
-                        ty = round(vy + r * math.sin(math.radians(ang_deg)), 4)
-                        gx, gy = to_grid(tx, ty)
-                        if via_ok(gx, gy, gnd_nid):
+                        cand_x = vx + r * math.cos(math.radians(ang_deg))
+                        cand_y = vy + r * math.sin(math.radians(ang_deg))
+                        gx, gy = to_grid(cand_x, cand_y)
+                        tx, ty = to_xy(gx, gy)
+                        if math.hypot(tx - vx, ty - vy) <= 1.95 and via_ok(gx, gy, gnd_nid):
                             used_vias.append((tx, ty, gnd_nid))
                             via_coords.append((tx, ty, gnd_nid))
                             via_cells[(gx, gy)] = gnd_nid

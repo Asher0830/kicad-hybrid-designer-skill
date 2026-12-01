@@ -191,14 +191,6 @@ def install_or_update_mcp(
 ) -> tuple[int, dict[str, Any]]:
     """Clone/update and build external KiCAD-MCP-Server on user consent."""
     _validate_repo_url(repo)
-    env = check_environment(install_dir)
-    if not dry_run and env["missing_prerequisites"]:
-        return 1, {
-            "status": "error",
-            "reason": f"Missing prerequisites: {', '.join(env['missing_prerequisites'])}",
-            "environment": env,
-        }
-
     target = install_dir.resolve()
     if mode == "install" and target.exists() and (target / ".git").exists():
         return 1, {
@@ -217,6 +209,14 @@ def install_or_update_mcp(
             "status": "aborted",
             "reason": "User consent required before downloading external MCP.",
             "planned_commands": [" ".join(cmd) for cmd, _ in planned],
+        }
+
+    env = check_environment(install_dir)
+    if not dry_run and env["missing_prerequisites"]:
+        return 1, {
+            "status": "error",
+            "reason": f"Missing prerequisites: {', '.join(env['missing_prerequisites'])}",
+            "environment": env,
         }
 
     executed: list[dict[str, Any]] = []

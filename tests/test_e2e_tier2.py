@@ -354,7 +354,15 @@ class TestTier2F4DruBoundaries(unittest.TestCase):
                 encoding="utf-8",
             )
             (tdir / "b.kicad_pro").write_text(
-                json.dumps({"net_settings": {"classes": [{"name": "Default"}, {"name": "SPI"}], "netclass_assignments": {"SPI_CLK": ["SPI"]}}}),
+                json.dumps(
+                    {
+                        "net_settings": {
+                            "classes": [{"name": "Default"}, {"name": "SPI"}],
+                            "netclass_assignments": {"SPI_CLK": ["SPI"]},
+                            "netclass_patterns": [{"netclass": "SPI", "pattern": "SPI_CLK"}],
+                        }
+                    }
+                ),
                 encoding="utf-8",
             )
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", tdir / "b.kicad_dru")

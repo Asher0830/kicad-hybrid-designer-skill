@@ -192,7 +192,6 @@ def build_kicad_pcb(
         ]
         pcb.append(zone_node)
 
-    pcb.append(["embedded_fonts", "no"])
     return pcb
 
 
@@ -320,7 +319,6 @@ def build_kicad_sch(
                 ]
             )
         sym_def.append(unit_graphics)
-        sym_def.append(["embedded_fonts", "no"])
         lib_symbols_node.append(sym_def)
 
     sch: list[Any] = [
@@ -461,7 +459,6 @@ def build_kicad_sch(
 
     sch.extend(wires_and_labels)
     sch.append(["sheet_instances", ["path", QuotedStr("/"), ["page", QuotedStr("1")]]])
-    sch.append(["embedded_fonts", "no"])
     return sch, ref_to_sch_uuid
 
 
@@ -472,8 +469,10 @@ def build_kicad_pro(contract: dict[str, Any]) -> dict[str, Any]:
         classes.append({"name": nc})
 
     assignments: dict[str, list[str]] = {}
+    patterns: list[dict[str, str]] = []
     for net_name, nc_name in contract["net_to_class"].items():
         assignments[net_name] = [nc_name]
+        patterns.append({"netclass": nc_name, "pattern": net_name})
 
     return {
         "board": {
@@ -490,6 +489,7 @@ def build_kicad_pro(contract: dict[str, Any]) -> dict[str, Any]:
         "net_settings": {
             "classes": classes,
             "netclass_assignments": assignments,
+            "netclass_patterns": patterns,
         },
         "sheets": [],
     }
