@@ -4,6 +4,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/badge/version-v0.1.0-green.svg)](./CHANGELOG.md)
 
+[繁體中文版 README](./README.zh-TW.md)
+
+> **Author's Note**: This is my first public GitHub release—built just for fun while learning and experimenting. If you spot any bugs or have suggestions, feel free to open an Issue (please go easy on me! 🙏).  
+> （第一次公開發布 GitHub，只是做來玩玩的、還在努力學習中，有任何問題歡迎開 Issue，請各位大佬鞭小力點！）
+
 **Practical KiCad 8/9/10 AI PCB & Schematic Engineering Skill** — combining **Code-as-EDA (Python stdlib)**, **multi-algorithm placement**, **microstrip/CBCPWG + solder-mask impedance**, **static SI/EMC auditing with waivers**, **pre-flight `kicad-cli` verification**, and **optional on-demand KiCad MCP integration**. See [`SKILL.md`](./SKILL.md#when-not-to-use) for out-of-scope use cases.
 
 > **Important Disclaimer**: **Passing ERC, DRC, and static SI/EMC heuristics does NOT guarantee a bug-free, manufacturable, or EMI-compliant board.** These checks are deterministic pre-flight guardrails—not a substitute for SPICE simulation, 3D EM field solving, thermal analysis, or human engineering sign-off.

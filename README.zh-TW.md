@@ -1,0 +1,96 @@
+# kicad-hybrid-designer
+
+[![CI](https://img.shields.io/github/actions/workflow/status/your-username/kicad-hybrid-designer/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Release](https://img.shields.io/badge/version-v0.1.0-green.svg)](./CHANGELOG.md)
+
+[English README](./README.md)
+
+> 第一次公開發布 GitHub，只是做來玩玩的，還在努力學習中！有任何問題或建議都歡迎開 Issue，請各位大佬鞭小力點 🙏
+
+給 KiCad 8 / 9 / 10 用的純 Python（無外部套件）輔助腳本與 Agent Skill。
+
+主要做三件事：
+1. **半自動擺件**：鎖住連接器與螺絲孔，用演算法排剩下的零件、減少線長和交叉。
+2. **靜態 SI / EMC 體檢**：檢查 90° 轉角、差動對等長（含圓弧）、回流孔、退耦距離與天線禁區。
+3. **DIY 單面水洗板防呆**：抓 `F.Cu` 誤畫、線寬下限，並匯出鏡像 `B.Cu` 曝光底片 PDF。
+
+> 通過腳本檢查不代表板子沒問題或能直接量產，重要訊號與電源迴路還是要自己看過。
+
+---
+
+## 直接拿現有 `.kicad_pcb` 跑
+
+不用裝套件、不用寫設定檔，有 Python 3.10+ 就能用：
+
+```bash
+# 1. 擺件預覽（不改原檔；--lock 鎖住機構件與連接器）
+python ./scripts/optimize_placement.py \
+  --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
+  --lock J_PWR,USB1,H1,H2,H3,H4 --dry-run
+
+# 2. 輸出新檔（原地覆寫會自動備份 .bak）
+python ./scripts/optimize_placement.py \
+  --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
+  --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
+
+# 3. 跑靜態 SI/EMC 檢查（可加 --waive-rule SI-004:理由 豁免誤報）
+python ./scripts/audit_si_emc.py --pcb board.placed.kicad_pcb --keepout 40,0,60,20
+
+# 4. 跑 KiCad CLI ERC/DRC 與單面水洗檢查（需安裝 KiCad 8–10；要出底片/Gerber 再加 --export-dir）
+python ./scripts/kicad_gate.py \
+  --sch board.kicad_sch --pcb board.placed.kicad_pcb \
+  --mode diy-water-wash --si-audit --report-dir ./reports
+```
+
+---
+
+## 從 JSON 開板（選用）
+
+想讓 AI 從規格檔直接生出 `.kicad_sch` / `.kicad_pcb`，契約格式見 [`resources/contract.schema.json`](./resources/contract.schema.json)：
+
+```bash
+python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate
+python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./demo_out
+```
+
+---
+
+## 限制（不適合什麼情況）
+
+- 不做 SPICE 電路模擬，也不做 3D 電磁場模擬（> 6 GHz 射頻請用專業場解算器）。
+- `optimize_placement.py` **不會**自動把退耦電容拉近 IC、不避天線區、不管散熱或爬電距離，這些零件請先用 `--lock` 鎖定。
+- 4 層高速板與馬達/電源規則只當基本防呆；接 FreeRouting 時，關鍵高速線與功率迴路仍須先手拉鎖住。
+
+---
+
+## 擺件速度實測（合成 2-pin SMD 板）
+
+Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`：
+
+| 元件數 | 耗時 | HPWL 變化 | 交叉數 | 重疊數 |
+| :---: | :---: | :---: | :---: | :---: |
+| 50 | 2.99 s | -91.3% | 225 → 11 | 2 → 0 |
+| 100 | 8.85 s | -90.7% | 1286 → 44 | 7 → 0 |
+| 200 | 33.87 s | -89.4% | 4807 → 198 | 40 → 24 |
+
+> 註：200 元件高密度板在預設步數下會殘留重疊；真實開源板實測預計後續補上。
+
+---
+
+## 選配：KiCad MCP
+
+本倉庫沒包任何第三方 MCP 程式碼。需要 GUI 互動或查 LCSC 料號時，可透過腳本另外安裝 [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server)（預設釘在 `v2.9.0`，MIT，執行前會列出指令）：
+
+```bash
+python ./scripts/setup_kicad_mcp.py --check
+python ./scripts/setup_kicad_mcp.py --install --dry-run
+```
+
+---
+
+## 授權與致謝
+
+- 本專案：[MIT](./LICENSE)（支援 KiCad 8–10）。
+- 本倉庫未打包任何 KiCad 官方函式庫；本機執行讀取到的 KiCad 官方庫採 CC-BY-SA-4.0（含 PCB 設計例外條款）。
+- AI 協作：**Antigravity / Gemini (Google DeepMind)** 協助架構設計、重構與測試工程。
