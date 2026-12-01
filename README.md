@@ -19,6 +19,32 @@ It mainly does three things:
 
 ---
 
+## Installation
+
+**Requirements**: Python 3.10+ (stdlib only, no `pip install`). Local **KiCad 8 / 9 / 10** is only required when running `kicad_gate.py` (ERC/DRC/exports).
+
+**As an Agent Skill** (clone into your agent's skills directory so it loads `SKILL.md`):
+
+```bash
+# Claude Code (user-level)
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.claude/skills/kicad-hybrid-designer
+
+# Antigravity / Gemini (user-level)
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.gemini/config/skills/kicad-hybrid-designer
+
+# Project-level (generic)
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git .agents/skills/kicad-hybrid-designer
+```
+
+**As standalone CLI scripts**:
+
+```bash
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git
+cd kicad-hybrid-designer-skill
+```
+
+---
+
 ## Run Directly on Your Existing `.kicad_pcb`
 
 No `pip install` and no config files required—just Python 3.10+:

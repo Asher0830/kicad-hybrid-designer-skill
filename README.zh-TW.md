@@ -19,6 +19,32 @@
 
 ---
 
+## 安裝方式
+
+**環境需求**：Python 3.10+（純標準庫，不需 `pip install`）。只有執行 `kicad_gate.py`（ERC/DRC/出圖）時才需要本機安裝 **KiCad 8 / 9 / 10**。
+
+**當作 Agent Skill 安裝**（clone 到對應的 skills 目錄讓 AI 讀取 `SKILL.md`）：
+
+```bash
+# Claude Code（全域）
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.claude/skills/kicad-hybrid-designer
+
+# Antigravity / Gemini（全域）
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.gemini/config/skills/kicad-hybrid-designer
+
+# 專案層級（通用）
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git .agents/skills/kicad-hybrid-designer
+```
+
+**只當獨立 CLI 腳本使用**：
+
+```bash
+git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git
+cd kicad-hybrid-designer-skill
+```
+
+---
+
 ## 直接拿現有 `.kicad_pcb` 跑
 
 不用裝套件、不用寫設定檔，有 Python 3.10+ 就能用：
