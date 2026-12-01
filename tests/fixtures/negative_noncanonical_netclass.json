@@ -1,0 +1,21 @@
+{
+  "project": "bad_netclass_board",
+  "board": {
+    "width_mm": 50.0,
+    "height_mm": 40.0,
+    "layers": 2
+  },
+  "netclasses": {
+    "FAST_SIG": ["SIG_A"]
+  },
+  "components": [
+    {
+      "ref": "R1",
+      "value": "10k",
+      "footprint": "Resistor_SMD:R_0805_2012Metric",
+      "x_mm": 20.0,
+      "y_mm": 20.0,
+      "pins": {"1": "SIG_A", "2": "GND"}
+    }
+  ]
+}

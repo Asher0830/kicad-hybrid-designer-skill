@@ -1,0 +1,118 @@
+{
+  "project": "usb_spi_mcu_2l",
+  "board": {
+    "width_mm": 70.0,
+    "height_mm": 50.0,
+    "origin_mm": [0.0, 0.0],
+    "thickness_mm": 1.6,
+    "layers": 2,
+    "outline": "rect"
+  },
+  "netclasses": {
+    "USB_DIFF": ["USB_D_P", "USB_D_N"],
+    "SPI": ["SPI_SCK", "SPI_MOSI", "SPI_MISO", "SPI_CS"],
+    "HS_CLK": ["HS_CLK_IN", "HS_CLK_OUT"],
+    "POWER": ["VBUS", "+3V3", "GND"]
+  },
+  "components": [
+    {
+      "ref": "J1",
+      "value": "USB_C_Conn",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "x_mm": 10.0,
+      "y_mm": 25.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {"1": "VBUS", "2": "USB_D_P", "3": "USB_D_N", "4": "GND"},
+      "locked": true
+    },
+    {
+      "ref": "U1",
+      "value": "MCU_QFP32",
+      "footprint": "Package_QFP:TQFP-32_7x7mm_P0.8mm",
+      "lib_id": "Custom:MCU_QFP32",
+      "x_mm": 35.0,
+      "y_mm": 25.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND",
+        "3": "USB_D_P",
+        "4": "USB_D_N",
+        "5": "SPI_SCK",
+        "6": "SPI_MOSI",
+        "7": "SPI_MISO",
+        "8": "SPI_CS",
+        "9": "HS_CLK_IN",
+        "10": "HS_CLK_OUT",
+        "11": "VBUS",
+        "12": "GND"
+      }
+    },
+    {
+      "ref": "U2",
+      "value": "W25Q128_SOIC8",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "lib_id": "Custom:SPIFlash8",
+      "x_mm": 56.0,
+      "y_mm": 18.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {
+        "1": "SPI_CS",
+        "2": "SPI_MISO",
+        "3": "+3V3",
+        "4": "GND",
+        "5": "SPI_MOSI",
+        "6": "SPI_SCK",
+        "7": "+3V3",
+        "8": "+3V3"
+      }
+    },
+    {
+      "ref": "Y1",
+      "value": "16MHz",
+      "footprint": "Resistor_SMD:R_0805_2012Metric",
+      "x_mm": 35.0,
+      "y_mm": 12.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {"1": "HS_CLK_IN", "2": "HS_CLK_OUT"}
+    },
+    {
+      "ref": "C1",
+      "value": "100nF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 27.0,
+      "y_mm": 22.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {"1": "+3V3", "2": "GND"}
+    },
+    {
+      "ref": "C2",
+      "value": "100nF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 50.0,
+      "y_mm": 18.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {"1": "+3V3", "2": "GND"}
+    },
+    {
+      "ref": "C3",
+      "value": "10uF",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "x_mm": 18.0,
+      "y_mm": 42.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {"1": "+3V3", "2": "GND"}
+    }
+  ],
+  "mounting_holes": [
+    {"ref": "H1", "x_mm": 4.0, "y_mm": 4.0, "drill_mm": 3.2},
+    {"ref": "H2", "x_mm": 66.0, "y_mm": 46.0, "drill_mm": 3.2}
+  ]
+}

@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kicad-hybrid-designer/resources/contract.schema.json",
+  "title": "KiCad Hybrid Designer Hardware Contract",
+  "description": "Schema for JSON Hardware Contracts consumed by scripts/scaffold_kicad.py (--contract / --validate).",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "project": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Project title and default output file stem (falls back to contract filename stem)."
+    },
+    "board": {
+      "type": ["object", "null"],
+      "description": "Board physical dimensions, copper layer count, and Edge.Cuts outline geometry.",
+      "properties": {
+        "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 100.0 },
+        "height_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 80.0 },
+        "origin_mm": { "$ref": "#/$defs/xy_point" },
+        "thickness_mm": { "type": "number", "exclusiveMinimum": 0, "default": 1.6 },
+        "layers": { "type": "integer", "enum": [1, 2, 4, 6], "default": 2 },
+        "outline": { "type": "string", "enum": ["rect", "poly", "polygon"], "default": "rect" },
+        "outline_points_mm": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/xy_point" },
+          "description": "Polygon vertices in mm; requires >= 3 points when outline is 'poly' or 'polygon'."
+        }
+      }
+    },
+    "netclasses": {
+      "type": ["object", "null"],
+      "description": "Mapping of canonical NetClass names to arrays of net names.",
+      "propertyNames": {
+        "enum": [
+          "DEFAULT",
+          "POWER",
+          "RF_50",
+          "DIFF_PAIR",
+          "USB_DIFF",
+          "ETH_DIFF",
+          "HS_CLK",
+          "SPI",
+          "LOGIC"
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 }
+      }
+    },
+    "components": {
+      "type": ["array", "null"],
+      "description": "List of electronic components with footprint, initial pose, and pin-to-net connections.",
+      "items": {
+        "type": "object",
+        "required": ["ref"],
+        "properties": {
+          "ref": { "type": "string", "minLength": 1, "description": "Unique reference designator (e.g., U1, R1)." },
+          "value": { "type": ["string", "number", "null"] },
+          "footprint": { "type": ["string", "null"], "description": "KiCad Lib:Footprint spec or footprint name." },
+          "lib_id": { "type": ["string", "null"], "minLength": 1, "description": "Schematic Lib:Symbol ID." },
+          "x_mm": { "type": "number", "default": 0.0 },
+          "y_mm": { "type": "number", "default": 0.0 },
+          "rot_deg": { "type": "number", "default": 0.0 },
+          "layer": { "type": "string", "enum": ["F.Cu", "B.Cu"], "default": "F.Cu" },
+          "dnp": { "type": "boolean", "default": false },
+          "locked": { "type": "boolean", "default": false },
+          "pins": {
+            "description": "Pin-to-net mapping (object {pin: net} or ordered array of net strings / {pin, net} dicts).",
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": { "type": ["string", "null"] }
+              },
+              {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    { "type": ["string", "null"] },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "pin": { "type": ["string", "integer"] },
+                        "number": { "type": ["string", "integer"] },
+                        "pad": { "type": ["string", "integer"] },
+                        "net": { "type": ["string", "null"] },
+                        "signal": { "type": ["string", "null"] }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "mounting_holes": {
+      "type": ["array", "null"],
+      "description": "Mechanical mounting holes (PTH when pad_mm > drill_mm or net is non-empty, otherwise NPTH).",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/xy_pair_array" },
+          {
+            "type": "object",
+            "properties": {
+              "ref": { "type": ["string", "null"] },
+              "value": { "type": ["string", "null"] },
+              "footprint": { "type": ["string", "null"] },
+              "x_mm": { "type": "number" },
+              "y_mm": { "type": "number" },
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "rot_deg": { "type": "number", "default": 0.0 },
+              "layer": { "type": "string", "enum": ["F.Cu", "B.Cu"], "default": "F.Cu" },
+              "drill_mm": { "type": "number", "exclusiveMinimum": 0, "default": 3.2 },
+              "pad_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "net": { "type": ["string", "null"] },
+              "locked": { "type": "boolean", "default": true }
+            }
+          }
+        ]
+      }
+    },
+    "keepouts": {
+      "type": ["array", "null"],
+      "description": "Copper/placement keepout zones (e.g., RF antenna keepout areas).",
+      "items": {
+        "oneOf": [
+          {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "number" }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "layer": { "type": "string" },
+              "layers": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "points_mm": {
+                "type": "array",
+                "minItems": 3,
+                "items": { "$ref": "#/$defs/xy_point" }
+              },
+              "x1_mm": { "type": "number" },
+              "y1_mm": { "type": "number" },
+              "x2_mm": { "type": "number" },
+              "y2_mm": { "type": "number" },
+              "min_x": { "type": "number" },
+              "min_y": { "type": "number" },
+              "max_x": { "type": "number" },
+              "max_y": { "type": "number" },
+              "x_mm": { "type": "number" },
+              "y_mm": { "type": "number" },
+              "width_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "height_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "disallow": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": ["tracks", "vias", "pads", "copperpour", "footprints"]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "xy_pair_array": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "number" }
+    },
+    "xy_point": {
+      "oneOf": [
+        { "$ref": "#/$defs/xy_pair_array" },
+        {
+          "type": "object",
+          "required": ["x_mm", "y_mm"],
+          "properties": {
+            "x_mm": { "type": "number" },
+            "y_mm": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Universal KiCad CLI ERC/DRC verification, SI/EMC audit & export gate (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+if __package__ == "scripts":
+    from ._sexp import find_sub, parse_sexp
+else:
+    from _sexp import find_sub, parse_sexp
+
+
+def find_kicad_cli() -> str | None:
+    found = shutil.which("kicad-cli")
+    if found:
+        return found
+    patterns = [
+        # macOS standard KiCad.app bundles & Homebrew
+        "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+        "/Applications/KiCad*/KiCad.app/Contents/MacOS/kicad-cli",
+        "/opt/homebrew/bin/kicad-cli",
+        # Linux standard package & snap locations
+        "/usr/bin/kicad-cli",
+        "/usr/local/bin/kicad-cli",
+        "/snap/bin/kicad-cli",
+        # Windows standard & per-user installers
+        r"C:\Program Files\KiCad\*\bin\kicad-cli.exe",
+        r"C:\Users\*\AppData\Local\Programs\KiCad\*\bin\kicad-cli.exe",
+    ]
+    for pat in patterns:
+        matches = sorted(glob.glob(pat), reverse=True)
+        for cand in matches:
+            if Path(cand).is_file():
+                return cand
+    return None
+
+
+def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+def check_diy_water_wash(pcb_path: Path, min_trace_mm: float) -> list[str]:
+    errors: list[str] = []
+    pcb_text = pcb_path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        root = parse_sexp(pcb_text)
+    except ValueError as exc:
+        return [f"Failed to parse PCB S-expression: {exc}"]
+    if not root:
+        return ["Failed to parse PCB S-expression: empty or invalid board file"]
+
+    bad_segments = 0
+    bad_seg_layers: set[str] = set()
+    bad_arcs = 0
+    bad_arc_layers: set[str] = set()
+    bad_zones = 0
+    bad_zone_layers: set[str] = set()
+    vias_count = 0
+    widths: list[float] = []
+
+    for item in root:
+        if not isinstance(item, list) or not item:
+            continue
+        tag = item[0]
+        if tag in ("segment", "arc"):
+            layer_sub = find_sub(item, "layer")
+            if layer_sub and len(layer_sub) >= 2:
+                lname = str(layer_sub[1])
+                if lname != "B.Cu":
+                    if tag == "segment":
+                        bad_segments += 1
+                        bad_seg_layers.add(lname)
+                    else:
+                        bad_arcs += 1
+                        bad_arc_layers.add(lname)
+            width_sub = find_sub(item, "width")
+            if width_sub is None:
+                stroke_sub = find_sub(item, "stroke")
+                if stroke_sub is not None:
+                    width_sub = find_sub(stroke_sub, "width")
+            if width_sub and len(width_sub) >= 2:
+                try:
+                    widths.append(float(width_sub[1]))
+                except (TypeError, ValueError):
+                    pass
+        elif tag == "zone":
+            if find_sub(item, "keepout") is not None:
+                continue
+            zlayers: list[str] = []
+            layer_sub = find_sub(item, "layer")
+            if layer_sub and len(layer_sub) >= 2:
+                zlayers.append(str(layer_sub[1]))
+            layers_sub = find_sub(item, "layers")
+            if layers_sub:
+                zlayers.extend(str(val) for val in layers_sub[1:])
+            non_bcu = [ly for ly in zlayers if ly != "B.Cu"]
+            if non_bcu:
+                bad_zones += 1
+                bad_zone_layers.update(non_bcu)
+        elif tag == "via":
+            vias_count += 1
+
+    if bad_segments:
+        errors.append(
+            f"Single-sided DIY violation: {bad_segments} copper segment(s) detected on "
+            f"{', '.join(sorted(bad_seg_layers))} (only B.Cu allowed)"
+        )
+    if bad_arcs:
+        errors.append(
+            f"Single-sided DIY violation: {bad_arcs} copper arc(s) detected on "
+            f"{', '.join(sorted(bad_arc_layers))} (only B.Cu allowed)"
+        )
+    if bad_zones:
+        errors.append(
+            f"Single-sided DIY violation: {bad_zones} copper zone(s) detected on "
+            f"{', '.join(sorted(bad_zone_layers))} (only B.Cu allowed; F.Cu/In*.Cu forbidden)"
+        )
+    if vias_count:
+        errors.append(
+            f"Single-sided DIY violation: {vias_count} via(s) detected (only B.Cu without vias allowed)"
+        )
+    if widths and min(widths) + 1e-6 < min_trace_mm:
+        errors.append(f"Trace width {min(widths):.3f} mm below DIY water-wash minimum {min_trace_mm:.3f} mm")
+    return errors
+
+
+def export_artifacts(kicad_cli: str, sch_path: Path, pcb_path: Path, mode: str, export_dir: Path) -> list[str]:
+    errors: list[str] = []
+    export_dir.mkdir(parents=True, exist_ok=True)
+    stem = pcb_path.stem
+
+    step_out = export_dir / f"{stem}.step"
+    step_res = run_cmd([kicad_cli, "pcb", "export", "step", "--subst-models", "-o", str(step_out), str(pcb_path)])
+    if step_res.returncode != 0:
+        errors.append(f"STEP export failed: {step_res.stderr.strip()}")
+
+    if mode == "diy-water-wash":
+        etch_pdf = export_dir / "etch_mirror_B_Cu.pdf"
+        pdf_res = run_cmd([
+            kicad_cli, "pcb", "export", "pdf",
+            "--layers", "B.Cu,Edge.Cuts",
+            "--mirror", "--black-and-white", "--mode-single",
+            "-o", str(etch_pdf), str(pcb_path),
+        ])
+        if pdf_res.returncode != 0:
+            errors.append(f"Mirrored B.Cu PDF export failed: {pdf_res.stderr.strip()}")
+
+        drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
+        if drl_res.returncode != 0:
+            errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
+    else:
+        gerber_dir = export_dir / "gerbers"
+        gerber_dir.mkdir(parents=True, exist_ok=True)
+        grb_res = run_cmd([kicad_cli, "pcb", "export", "gerbers", "-o", str(gerber_dir), str(pcb_path)])
+        if grb_res.returncode != 0:
+            errors.append(f"Gerber export failed: {grb_res.stderr.strip()}")
+        drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(gerber_dir), str(pcb_path)])
+        if drl_res.returncode != 0:
+            errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
+
+        cpl_out = export_dir / f"{stem}_cpl.csv"
+        pos_res = run_cmd([
+            kicad_cli, "pcb", "export", "pos",
+            "--format", "csv", "--units", "mm", "--side", "both",
+            "-o", str(cpl_out), str(pcb_path),
+        ])
+        if pos_res.returncode != 0:
+            errors.append(f"CPL (pos) export failed: {pos_res.stderr.strip()}")
+
+        bom_out = export_dir / f"{stem}_bom.csv"
+        bom_res = run_cmd([
+            kicad_cli, "sch", "export", "bom",
+            "-o", str(bom_out), str(sch_path),
+        ])
+        if bom_res.returncode != 0:
+            errors.append(f"BOM export failed: {bom_res.stderr.strip()}")
+
+    sch_pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
+    sch_res = run_cmd([kicad_cli, "sch", "export", "pdf", "-o", str(sch_pdf), str(sch_path)])
+    if sch_res.returncode != 0:
+        errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
+
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic KiCad CLI ERC/DRC, SI/EMC audit, and export gate.")
+    parser.add_argument("--sch", required=True, help="Path to .kicad_sch file")
+    parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb file")
+    parser.add_argument(
+        "--mode",
+        choices=["diy-water-wash", "jlcpcb", "jlcpcb-2l", "jlcpcb-4l-highspeed", "power-motor-emc"],
+        default="diy-water-wash",
+    )
+    parser.add_argument("--report-dir", required=True, help="Directory for erc_report.json, drc_report.json, and si_emc_audit.json")
+    parser.add_argument("--export-dir", help="Optional directory for STEP, PDF, drill, or Gerber exports")
+    parser.add_argument("--min-trace-mm", type=float, default=0.8, help="Min signal trace width for diy-water-wash")
+    parser.add_argument("--si-audit", action="store_true", help="Run static SI/EMC/PI audit after ERC & DRC pass")
+    parser.add_argument("--si-strict", action="store_true", help="Fail if SI/EMC audit finds any warnings")
+    parser.add_argument("--waive", help="Optional JSON waiver file forwarded to audit_si_emc.py")
+    args = parser.parse_args()
+
+    kicad_cli = find_kicad_cli()
+    if not kicad_cli:
+        print("[FAIL] kicad-cli not found in PATH or standard KiCad install directories.")
+        return 1
+
+    sch_path = Path(args.sch).resolve()
+    pcb_path = Path(args.pcb).resolve()
+    report_dir = Path(args.report_dir).resolve()
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    if not sch_path.exists() or not pcb_path.exists():
+        print(f"[FAIL] Missing schematic or PCB file: sch={sch_path.exists()}, pcb={pcb_path.exists()}")
+        return 1
+
+    erc_out = report_dir / "erc_report.json"
+    drc_out = report_dir / "drc_report.json"
+
+    erc_res = run_cmd([
+        kicad_cli, "sch", "erc", "--format", "json",
+        "--severity-error", "--exit-code-violations",
+        "-o", str(erc_out), str(sch_path),
+    ])
+    if erc_res.returncode != 0:
+        print(f"[FAIL] KiCad ERC failed (exit {erc_res.returncode}):\n{erc_res.stdout}\n{erc_res.stderr}")
+        return 1
+
+    drc_res = run_cmd([
+        kicad_cli, "pcb", "drc", "--format", "json",
+        "--severity-error", "--exit-code-violations",
+        "-o", str(drc_out), str(pcb_path),
+    ])
+    if drc_res.returncode != 0:
+        print(f"[FAIL] KiCad DRC failed (exit {drc_res.returncode}):\n{drc_res.stdout}\n{drc_res.stderr}")
+        return 1
+
+    errors: list[str] = []
+    if args.mode == "diy-water-wash":
+        errors.extend(check_diy_water_wash(pcb_path, args.min_trace_mm))
+
+    if args.si_audit or args.si_strict or args.mode in ("jlcpcb-4l-highspeed", "power-motor-emc"):
+        audit_cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "audit_si_emc.py"),
+            "--pcb", str(pcb_path),
+            "--out-json", str(report_dir / "si_emc_audit.json"),
+        ]
+        if args.si_strict:
+            audit_cmd.append("--strict")
+        if args.waive:
+            audit_cmd.extend(["--waive", str(Path(args.waive).resolve())])
+        audit_res = run_cmd(audit_cmd)
+        if audit_res.stdout.strip():
+            print(audit_res.stdout.strip())
+        if audit_res.returncode != 0:
+            errors.append(f"SI/EMC audit failed:\n{audit_res.stderr.strip()}")
+
+    if args.export_dir:
+        errors.extend(export_artifacts(kicad_cli, sch_path, pcb_path, args.mode, Path(args.export_dir).resolve()))
+
+    if errors:
+        print("[FAIL] KiCad gate violations:")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+
+    print(f"[PASS] KiCad gate passed (mode={args.mode}, 0 ERC/DRC errors, cli={kicad_cli}).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

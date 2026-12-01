@@ -1,0 +1,27 @@
+(version 1)
+
+# DIY Single-Sided Water-Wash Etched PCB Custom Design Rules (KiCad 9/10)
+# Copy to <project_name>.kicad_dru alongside <project_name>.kicad_pcb
+
+(rule "DIY Water-Wash Signal Width"
+  (constraint track_width (min 0.8mm))
+)
+
+(rule "DIY Water-Wash Copper Clearance"
+  (constraint clearance (min 0.6mm))
+)
+
+(rule "DIY Water-Wash Board Edge Clearance"
+  (constraint edge_clearance (min 0.5mm))
+)
+
+(rule "DIY Water-Wash Power Rail Width"
+  (condition "A.NetClass == 'POWER' || A.NetName == 'GND' || A.NetName == '+12V' || A.NetName == '12V' || A.NetName == '+5V' || A.NetName == '5V' || A.NetName == 'VM'")
+  (constraint track_width (min 1.8mm))
+)
+
+(rule "DIY Single-Sided B.Cu Only"
+  (layer F.Cu)
+  (constraint disallow track)
+)
+

@@ -1,0 +1,30 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated EDA outputs & reports
+reports/
+exports/
+gerbers/
+*.dsn
+*.ses
+*.bak
+*-backups/
+_tmp*/
+
+# Local MCP client config (keep .mcp.json.example tracked)
+.mcp.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

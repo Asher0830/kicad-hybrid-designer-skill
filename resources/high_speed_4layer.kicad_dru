@@ -1,0 +1,39 @@
+(version 1)
+
+# High-Speed 4-Layer Digital & RF Custom Design Rules (KiCad 9/10)
+# Pair with calc_impedance.py output widths and stackup NetClasses
+
+(rule "4-Layer Standard Clearance"
+  (constraint clearance (min 0.15mm))
+)
+
+(rule "High-Speed 3W Crosstalk Clearance"
+  (condition "A.NetClass == 'HS_CLK' || A.NetClass == 'SPI' || A.NetClass == 'RF_50' || A.NetClass == 'DIFF_PAIR' || A.NetClass == 'USB_DIFF' || A.NetClass == 'ETH_DIFF'")
+  (constraint clearance (min 0.45mm))
+)
+
+(rule "Generic Differential Pair Skew Limit"
+  (condition "A.NetClass == 'DIFF_PAIR'")
+  (constraint skew (max 0.5mm))
+)
+
+(rule "USB Differential Pair Skew Limit"
+  (condition "A.NetClass == 'USB_DIFF'")
+  (constraint skew (max 0.5mm))
+)
+
+(rule "Ethernet 100-Ohm Differential Skew Limit"
+  (condition "A.NetClass == 'ETH_DIFF'")
+  (constraint skew (max 0.5mm))
+)
+
+(rule "RF 50-Ohm Keepout Zone Disallow"
+  (condition "A.insideArea('RF_KEEPOUT')")
+  (constraint disallow track zone)
+)
+
+(rule "Power Rail Separation from High-Speed"
+  (condition "A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF')")
+  (constraint clearance (min 0.6mm))
+)
+

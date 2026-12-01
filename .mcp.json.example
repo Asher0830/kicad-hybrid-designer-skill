@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "kicad": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/KiCAD-MCP-Server/dist/index.js"
+      ],
+      "env": {
+        "KICAD_PYTHON": "/ABSOLUTE/PATH/TO/KiCad/python"
+      }
+    }
+  }
+}

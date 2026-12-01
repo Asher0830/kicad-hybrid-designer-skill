@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""JSON Hardware Contract -> KiCad 8/9/10 (.kicad_sch, .kicad_pcb, .kicad_pro) scaffolder (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+if __package__ == "scripts":
+    from ._sexp import (  # noqa: F401
+        QuotedStr,
+        dump_sexp,
+        find_all_sub,
+        find_sub,
+        parse_sexp,
+        parse_xy,
+    )
+    from ._scaffold import (  # noqa: F401
+        CANONICAL_NETCLASSES,
+        CANONICAL_NETCLASS_SET,
+        UUID4_RE,
+        _KEEPOUT_KEYS,
+        _REF_LIB_DEFAULTS,
+        _SMD_2PIN_PRESETS,
+        _build_layers_node,
+        _compute_symbol_pin_layout,
+        _copper_layer_names,
+        _ensure_justify_mirror,
+        _ensure_uuid_child,
+        _flip_layer_name,
+        _flip_node_layers_recursive,
+        _infer_lib_id,
+        _make_property_node,
+        _negate_y_in_geom_recursive,
+        _normalize_pins,
+        _parse_xy_entry,
+        _require_finite_float,
+        _require_positive_float,
+        _rf,
+        _sanitize_stem,
+        _sort_pin_key,
+        _transform_child_at,
+        _write_utf8_no_bom,
+        adapt_footprint_ast,
+        build_kicad_pcb,
+        build_kicad_pro,
+        build_kicad_sch,
+        build_parametric_footprint_ast,
+        find_footprint_dirs,
+        new_uuid,
+        resolve_footprint_file,
+        scaffold_from_contract,
+        validate_and_normalize_contract,
+    )
+else:
+    from _sexp import (  # noqa: F401
+        QuotedStr,
+        dump_sexp,
+        find_all_sub,
+        find_sub,
+        parse_sexp,
+        parse_xy,
+    )
+    from _scaffold import (  # noqa: F401
+        CANONICAL_NETCLASSES,
+        CANONICAL_NETCLASS_SET,
+        UUID4_RE,
+        _KEEPOUT_KEYS,
+        _REF_LIB_DEFAULTS,
+        _SMD_2PIN_PRESETS,
+        _build_layers_node,
+        _compute_symbol_pin_layout,
+        _copper_layer_names,
+        _ensure_justify_mirror,
+        _ensure_uuid_child,
+        _flip_layer_name,
+        _flip_node_layers_recursive,
+        _infer_lib_id,
+        _make_property_node,
+        _negate_y_in_geom_recursive,
+        _normalize_pins,
+        _parse_xy_entry,
+        _require_finite_float,
+        _require_positive_float,
+        _rf,
+        _sanitize_stem,
+        _sort_pin_key,
+        _transform_child_at,
+        _write_utf8_no_bom,
+        adapt_footprint_ast,
+        build_kicad_pcb,
+        build_kicad_pro,
+        build_kicad_sch,
+        build_parametric_footprint_ast,
+        find_footprint_dirs,
+        new_uuid,
+        resolve_footprint_file,
+        scaffold_from_contract,
+        validate_and_normalize_contract,
+    )
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Scaffold KiCad 8/9/10 (.kicad_sch, .kicad_pcb, .kicad_pro) skeletons from a JSON Hardware Contract.",
+    )
+    parser.add_argument("--contract", help="Path to JSON Hardware Contract file")
+    parser.add_argument("--validate", action="store_true", help="Validate contract JSON only without writing files")
+    parser.add_argument("--json", action="store_true", help="Emit JSON summary (useful with --validate)")
+    parser.add_argument("--out-dir", help="Output directory (mutually exclusive with --out-sch / --out-pcb)")
+    parser.add_argument("--out-sch", help="Output .kicad_sch file path (must be paired with --out-pcb)")
+    parser.add_argument("--out-pcb", help="Output .kicad_pcb file path (must be paired with --out-sch)")
+    parser.add_argument(
+        "--footprints-dir",
+        action="append",
+        dest="footprints_dirs",
+        help="Optional KiCad footprint root or .pretty directory (may be specified multiple times)",
+    )
+    parser.add_argument(
+        "--no-kicad-lib",
+        action="store_true",
+        help="Skip local KiCad .kicad_mod lookup and generate parametric fallback footprints",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if not args.contract:
+        print("[FAIL] --contract <path.json> is required.")
+        return 1
+
+    contract_path = Path(args.contract)
+    if not contract_path.is_file():
+        print(f"[FAIL] Contract file not found: {contract_path}")
+        return 1
+
+    if args.validate:
+        try:
+            raw_data = json.loads(contract_path.read_text(encoding="utf-8-sig"))
+            normalized = validate_and_normalize_contract(raw_data, default_project=contract_path.stem)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            if args.json:
+                print(json.dumps({"valid": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"[FAIL] Invalid contract: {exc}")
+            return 1
+
+        summary = {
+            "valid": True,
+            "project": normalized["project"],
+            "layers": normalized["board"]["layers"],
+            "outline": normalized["board"]["outline"],
+            "components": len(normalized["components"]),
+            "mounting_holes": len(normalized["mounting_holes"]),
+            "keepouts": len(normalized["keepouts"]),
+            "nets": len([n for n in normalized["net_to_id"] if n]),
+            "netclasses": sorted(normalized["netclasses"].keys()),
+        }
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"[PASS] Contract valid: project={summary['project']}, layers={summary['layers']}, "
+                f"components={summary['components']}, holes={summary['mounting_holes']}, "
+                f"keepouts={summary['keepouts']}, nets={summary['nets']}"
+            )
+        return 0
+
+    has_out_dir = args.out_dir is not None
+    has_out_sch = args.out_sch is not None
+    has_out_pcb = args.out_pcb is not None
+
+    if has_out_dir and (has_out_sch or has_out_pcb):
+        print("[FAIL] --out-dir cannot be combined with --out-sch or --out-pcb.")
+        return 1
+    if not has_out_dir and not (has_out_sch and has_out_pcb):
+        print("[FAIL] Provide either --out-dir <dir> or both --out-sch <path> and --out-pcb <path>.")
+        return 1
+
+    fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
+
+    try:
+        outputs = scaffold_from_contract(
+            contract_path,
+            out_dir=Path(args.out_dir) if has_out_dir else None,
+            out_sch=Path(args.out_sch) if has_out_sch else None,
+            out_pcb=Path(args.out_pcb) if has_out_pcb else None,
+            footprints_dirs=fp_dirs,
+            no_kicad_lib=bool(args.no_kicad_lib),
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] {exc}")
+        return 1
+
+    if args.json:
+        print(json.dumps({k: str(v) for k, v in outputs.items()}, indent=2))
+    else:
+        pro_info = f", pro={outputs['pro']}" if "pro" in outputs else ""
+        print(f"[PASS] Scaffolded KiCad project: sch={outputs['sch']}, pcb={outputs['pcb']}{pro_info}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

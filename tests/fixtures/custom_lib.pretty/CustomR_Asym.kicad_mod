@@ -1,0 +1,26 @@
+(footprint "CustomR_Asym"
+	(version 20240108)
+	(generator "e2e_fixture")
+	(layer "F.Cu")
+	(property "Reference" "REF**"
+		(at 0 -1.6 0)
+		(layer "F.SilkS")
+		(effects (font (size 1 1) (thickness 0.15)))
+	)
+	(property "Value" "CustomR_Asym"
+		(at 0 1.6 0)
+		(layer "F.Fab")
+		(effects (font (size 1 1) (thickness 0.15)))
+	)
+	(property "HiddenMeta" "FixturePreserved"
+		(at 0 0 0)
+		(layer "F.SilkS")
+		(hide yes)
+		(effects (font (size 1 1) (thickness 0.15)))
+	)
+	(attr smd)
+	(fp_rect (start -1.0 -0.9) (end 2.2 0.9) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))
+	(fp_line (start -1.0 -0.9) (end 2.2 -0.9) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+	(pad "1" smd roundrect (at -0.8 0 15) (size 0.9 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))
+	(pad "2" smd roundrect (at 1.2 0 0) (size 0.9 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))
+)
