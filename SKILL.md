@@ -2,8 +2,8 @@
 name: kicad-hybrid-designer
 description: >-
   Generate, place, audit, and verify KiCad 8/9/10 PCBs and schematics—covering stackup impedance
-  calculation, custom DRC rules, JLCPCB SMT manufacturing exports, and single-sided DIY water-wash
-  boards. Use whenever the user mentions KiCad, PCB layout, JLCPCB/LCSC, controlled impedance,
+  calculation, custom DRC rules, pre-flight verification, and optional JLCPCB/DIY fabrication
+  exports. Use whenever the user mentions KiCad, PCB layout, JLCPCB/LCSC, controlled impedance,
   DRC/ERC, FreeRouting, or DIY etched boards.
 ---
 
@@ -51,10 +51,10 @@ This skill intentionally ships **zero bundled MCP server source code** so it sta
 
 - When first installing/activating this skill—or before **Stage 3** interactive layout, `refill_zones`, and JLCPCB/LCSC parts lookup—check whether the `kicad` MCP server is connected in the current environment.
 - If **not connected**, **ask the user** before downloading anything externally:
-  1. **Install latest upstream KiCad MCP on demand**: Run `python ./scripts/setup_kicad_mcp.py --check` first, then upon user confirmation run `python ./scripts/setup_kicad_mcp.py --install --yes` to clone & build the latest [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (MIT License) outside this skill folder and emit the `.mcp.json` entry (use `--update --yes` later to pull upstream updates).
+  1. **Install pinned upstream KiCad MCP on demand**: Run `python ./scripts/setup_kicad_mcp.py --check` first, preview the exact commands with `--install --dry-run`, then upon user confirmation run `python ./scripts/setup_kicad_mcp.py --install --yes` to clone & build the reviewed [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) release (`v2.9.0`, MIT License; override with `--ref`) outside this skill folder and emit the `.mcp.json` entry (use `--update --yes` later when ready to update).
   2. **Continue in standalone offline mode**: Skip MCP completely and run Stages 1–4 using only the built-in Python stdlib scripts + `kicad-cli`.
 
-## 4-Stage All-Scenario Workflow
+## 4-Stage Engineering Workflow
 
 ### Stage 1 — Stackup Impedance & Rules Setup
 For controlled impedance (`50Ω` `RF_50` microstrip or CBCPWG, `90Ω` `USB_DIFF`, `100Ω` `ETH_DIFF`, generic `DIFF_PAIR`) or high-current `POWER` traces, compute exact widths first (including solder-mask `Δεeff` loading) and optionally emit `.kicad_dru`:
@@ -87,16 +87,15 @@ python ./scripts/optimize_placement.py \
 - **KiCad MCP (`kicad` server — optional)**: Use for surgical footprint nudges, copper pours (`refill_zones`), live IPC inspection (`Preferences -> Plugins -> Enable KiCad API` in KiCad 10), and JLCPCB/LCSC Basic-vs-Extended parts search. Compatible with [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (MIT) and [`Konnect-EDA`](https://github.com/Orchis-ai-LLC/Konnect-EDA). Degrade gracefully to Python scripts if MCP is offline or declined.
 - **Dense Boards (FreeRouting Hybrid)**: Lock critical SMPS hot-loops, crystals, RF feeds, and diff pairs first, then delegate remaining GPIO/bus nets via Specctra `.dsn`/`.ses` — see [freerouting_workflow.md](./references/freerouting_workflow.md).
 
-### Stage 4 — Deterministic Verification & Static SI/EMC Audit (Mandatory)
-Run `kicad_gate.py` (never declare complete without `Exit Code 0`). If a justified false positive blocks `--si-strict`, pass `--waive <waivers.json>` (every waiver **must** include a non-empty `reason` and is logged in `si_emc_audit.json`):
+### Stage 4 — Pre-Flight Verification & Static SI/EMC Audit
+Run `kicad_gate.py` before finishing, and report all ERC/DRC results, active SI/EMC findings, and any documented `--waive` rationales to the user (`--export-dir` is optional—add it when ready to emit Gerber/Drill/BOM/CPL or DIY etch PDFs):
 ```bash
 python ./scripts/kicad_gate.py \
   --sch path/to/board.kicad_sch \
   --pcb path/to/board.kicad_pcb \
   --mode diy-water-wash \
   --si-audit \
-  --report-dir path/to/reports \
-  --export-dir path/to/exports
+  --report-dir path/to/reports
 ```
-- `audit_si_emc.py` tags every finding with `rule_id` (`SI-001`..`SI-005`), `severity`, and `basis` (IPC-2221, USB/IEEE skew, $\lambda/10$ return vias, PI decoupling, keepout), and supports standalone `--waive <waivers.json>` or `--waive-rule RULE_ID[@TARGET]:REASON`.
+- `audit_si_emc.py` tags every finding with `rule_id` (`SI-001`..`SI-005`), `severity`, and `basis` (IPC-2221, USB/IEEE skew, $\lambda/10$ return vias, PI decoupling, keepout), and supports `--waive <waivers.json>` or `--waive-rule RULE_ID[@TARGET]:REASON` (every waiver **must** include a non-empty `reason` and is recorded in `si_emc_audit.json`).
 - **Important**: Passing ERC/DRC and static SI/EMC heuristics does **not** guarantee a bug-free or EMI-compliant board; always review generated schematics, waivers, and critical nets before fabrication.

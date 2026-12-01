@@ -312,6 +312,63 @@ class TestV010Features(unittest.TestCase):
             self.assertEqual(len(audit_cmds), 1)
             self.assertIn("--waive", audit_cmds[0])
 
+    def test_readme_quickstart_smoke(self) -> None:
+        contract = FIXTURES_DIR / "t4_02_usb_spi_mcu.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "demo_out"
+            r1 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "scaffold_kicad.py"), "--contract", str(contract), "--validate"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stdout + r1.stderr)
+
+            r2 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "scaffold_kicad.py"), "--contract", str(contract), "--out-dir", str(out_dir)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, 0, msg=r2.stdout + r2.stderr)
+            pcb_in = out_dir / "usb_spi_mcu_2l.kicad_pcb"
+            sch_in = out_dir / "usb_spi_mcu_2l.kicad_sch"
+            self.assertTrue(pcb_in.is_file())
+            self.assertTrue(sch_in.is_file())
+
+            pcb_placed = out_dir / "usb_spi_mcu_2l.placed.kicad_pcb"
+            r3 = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "optimize_placement.py"),
+                    "--pcb",
+                    str(pcb_in),
+                    "--mode",
+                    "balanced",
+                    "--seed",
+                    "42",
+                    "--out-pcb",
+                    str(pcb_placed),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r3.returncode, 0, msg=r3.stdout + r3.stderr)
+            self.assertTrue(pcb_placed.is_file())
+
+            r4 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb_placed)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r4.returncode, 0, msg=r4.stdout + r4.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

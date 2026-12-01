@@ -4,38 +4,38 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/badge/version-v0.1.0-green.svg)](./CHANGELOG.md)
 
-**All-scenario KiCad 8/9/10 AI PCB & Schematic Engineering Skill** — combining **Code-as-EDA (Python stdlib)**, **multi-algorithm placement**, **microstrip/CBCPWG + solder-mask impedance**, **static SI/EMC auditing with waivers**, **deterministic `kicad-cli` verification**, and **optional on-demand KiCad MCP integration**.
+**Practical KiCad 8/9/10 AI PCB & Schematic Engineering Skill** — combining **Code-as-EDA (Python stdlib)**, **multi-algorithm placement**, **microstrip/CBCPWG + solder-mask impedance**, **static SI/EMC auditing with waivers**, **pre-flight `kicad-cli` verification**, and **optional on-demand KiCad MCP integration**. See [`SKILL.md`](./SKILL.md#when-not-to-use) for out-of-scope use cases.
 
 > **Important Disclaimer**: **Passing ERC, DRC, and static SI/EMC heuristics does NOT guarantee a bug-free, manufacturable, or EMI-compliant board.** These checks are deterministic pre-flight guardrails—not a substitute for SPICE simulation, 3D EM field solving, thermal analysis, or human engineering sign-off.
 
 ---
 
-## End-to-End Quickstart (`contract → scaffold → optimize → gate → Gerber`)
+## End-to-End Quickstart (`contract → scaffold → optimize → gate`)
 
-Requires **Python 3.10+** (zero third-party `pip` packages) and **KiCad 8/9/10 (`kicad-cli`)** for Stage 4 DRC/ERC & Gerber exports:
+Requires **Python 3.10+** (zero third-party `pip` packages) and **KiCad 8/9/10 (`kicad-cli`)** for Stage 4 DRC/ERC & optional fabrication exports:
 
 ```bash
 # 1. Validate the JSON Hardware Contract against resources/contract.schema.json
 python ./scripts/scaffold_kicad.py \
   --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate
 
-# 2. Scaffold KiCad schematic, PCB, and project files (.kicad_sch, .kicad_pcb, .kicad_pro)
+# 2. Scaffold KiCad schematic, PCB, and project files (outputs demo_out/usb_spi_mcu_2l.*)
 python ./scripts/scaffold_kicad.py \
   --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./demo_out
 
 # 3. Preview or apply placement optimization safely (non-destructive output; --seed for determinism)
 python ./scripts/optimize_placement.py \
-  --pcb ./demo_out/usb_spi_mcu_2layer.kicad_pcb \
+  --pcb ./demo_out/usb_spi_mcu_2l.kicad_pcb \
   --mode balanced --seed 42 \
-  --out-pcb ./demo_out/usb_spi_mcu_2layer.placed.kicad_pcb
+  --out-pcb ./demo_out/usb_spi_mcu_2l.placed.kicad_pcb
 
-# 4. Run ERC/DRC gate + static SI/EMC audit + Gerber/Drill/BOM/CPL/STEP exports
+# 4. After routing (via KiCad GUI/MCP or FreeRouting), run pre-flight ERC/DRC gate + SI/EMC audit
+#    (Optionally add --export-dir ./demo_out/exports when ready to export Gerber/Drill/BOM/CPL/STEP)
 python ./scripts/kicad_gate.py \
-  --sch ./demo_out/usb_spi_mcu_2layer.kicad_sch \
-  --pcb ./demo_out/usb_spi_mcu_2layer.placed.kicad_pcb \
+  --sch ./demo_out/usb_spi_mcu_2l.kicad_sch \
+  --pcb ./demo_out/usb_spi_mcu_2l.placed.kicad_pcb \
   --mode jlcpcb-2l --si-audit \
-  --report-dir ./demo_out/reports \
-  --export-dir ./demo_out/exports
+  --report-dir ./demo_out/reports
 ```
 
 ---
@@ -78,19 +78,21 @@ Every finding is tagged with `rule_id`, `severity`, and engineering `basis`:
 - **Safety Guardrails**: `--dry-run` computes deltas without touching disk; writing `--out-pcb` to the same path as `--pcb` automatically creates a `<pcb>.bak` backup (unless `--no-backup` is passed); `--seed` guarantees deterministic runs.
 - **Placement Non-Goals (Known Constraints NOT Handled)**:
   - Does **not** enforce decoupling capacitor proximity to IC power pins, RF antenna keepout exclusion, thermal copper spreading, or high-voltage creepage/clearance. Always lock critical components (`U*`, crystals, RF modules, SMPS hot loops, bypass caps) with `--lock` or native KiCad `(locked)`.
-- **Measured Runtime Benchmark** (Windows 11, Python 3.14, `--mode zero-jumper --seed 42`, synthetic 2-pin SMD boards):
+- **Measured Placement Benchmark** (Windows 11, Python 3.14, `--mode zero-jumper --seed 42`, synthetic scattered 2-pin SMD boards):
 
-| Components | Signal Nets | Wall-Clock Runtime |
-| :---: | :---: | :---: |
-| 50 | 25 | 2.56 s |
-| 100 | 50 | 10.31 s |
-| 200 | 100 | 39.42 s |
+| Components | Signal Nets | Runtime | HPWL (Baseline → Winner) | Crossings (Base → Win) | Overlaps (Base → Win) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 50 | 25 | 2.99 s | 3446.7 → 298.2 mm (**-91.3%**) | 225 → 11 | 2 → 0 |
+| 100 | 50 | 8.85 s | 7163.6 → 665.8 mm (**-90.7%**) | 1286 → 44 | 7 → 0 |
+| 200 | 100 | 33.87 s | 14871.4 → 1579.0 mm (**-89.4%**) | 4807 → 198 | 40 → 24 |
+
+> **Benchmark Caveat**: Above numbers are from synthetic randomly scattered 2-pin SMD boards (note that dense 200-component boards can leave residual overlaps under default SA/GA iteration budgets). Evaluating `audit_si_emc.py` and `optimize_placement.py` on real open-source KiCad projects (cataloging false positives, false negatives, and fabricated board photos) is scheduled for `v0.2.0`.
 
 ### 4. Stackup Impedance & Custom `.kicad_dru` ([`scripts/calc_impedance.py`](./scripts/calc_impedance.py))
 - Hammerstad-Jensen microstrip and Hilberg/Wadell CBCPWG (`--mode cpwg --coplanar-gap-mm`) with solder-mask $\Delta\varepsilon_{\text{eff}}$ loading (`--solder-mask-thickness-mm`, `--solder-mask-er`), IPC-2221 power trace widths, and canonical NetClass `.kicad_dru` emission (`--emit-dru`).
 
 ### 5. Optional On-Demand KiCad MCP Integration ([`scripts/setup_kicad_mcp.py`](./scripts/setup_kicad_mcp.py))
-This repository bundles **zero third-party MCP server code**. Check prerequisites and install upstream [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (MIT License) only when needed:
+This repository bundles **zero third-party MCP server code**. Check prerequisites, preview planned commands, and install the pinned reviewed release (`v2.9.0`, override with `--ref`) of [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (MIT License) only when needed:
 
 ```bash
 python ./scripts/setup_kicad_mcp.py --check

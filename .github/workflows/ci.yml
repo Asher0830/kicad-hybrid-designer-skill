@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.10", "3.11", "3.13"]
 
     runs-on: ${{ matrix.os }}
 
@@ -26,5 +26,33 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q scripts tests
 
+      - name: README quickstart smoke test
+        shell: bash
+        run: |
+          python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate
+          python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./_ci_demo
+          python ./scripts/optimize_placement.py --pcb ./_ci_demo/usb_spi_mcu_2l.kicad_pcb --mode balanced --seed 42 --out-pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
+          python ./scripts/audit_si_emc.py --pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
+          rm -rf ./_ci_demo
+
       - name: Run unittest suite
         run: python -m unittest discover -s tests -v
+
+  kicad-live:
+    name: KiCad ${{ matrix.kicad-version }} Live CLI Tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kicad-version: ["8.0", "9.0"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run live kicad-cli tests in official KiCad container
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            kicad/kicad:${{ matrix.kicad-version }} \
+            python3 -m unittest discover -s tests -v

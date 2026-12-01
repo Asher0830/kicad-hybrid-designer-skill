@@ -36,6 +36,7 @@ class TestSetupKicadMcp(unittest.TestCase):
             data = json.loads(res.stdout)
             self.assertFalse(data["installed"])
             self.assertEqual(data["upstream_license"], "MIT")
+            self.assertEqual(data["upstream_ref"], "v2.9.0")
             self.assertIn("mixelpixx/KiCAD-MCP-Server", data["upstream_repo"])
 
             entry = target / "dist" / "index.js"
@@ -74,6 +75,8 @@ class TestSetupKicadMcp(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("CONSENT_REQUIRED", res.stderr)
+            self.assertIn("git clone", res.stderr)
+            self.assertIn("v2.9.0", res.stderr)
             self.assertFalse(target.exists())
 
     def test_dry_run_install_plans_clone_and_build_without_touching_disk(self) -> None:

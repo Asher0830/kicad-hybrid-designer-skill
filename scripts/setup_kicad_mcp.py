@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MCP_REPO = "https://github.com/mixelpixx/KiCAD-MCP-Server.git"
-DEFAULT_MCP_BRANCH = "stable"
+DEFAULT_MCP_REF = "v2.9.0"
+DEFAULT_MCP_BRANCH = DEFAULT_MCP_REF
 
 
 def default_install_dir() -> Path:
@@ -87,7 +88,8 @@ def check_environment(install_dir: Path) -> dict[str, Any]:
         "missing_prerequisites": missing_for_install,
         "tools": tools,
         "upstream_repo": DEFAULT_MCP_REPO,
-        "upstream_branch": DEFAULT_MCP_BRANCH,
+        "upstream_ref": DEFAULT_MCP_REF,
+        "upstream_branch": DEFAULT_MCP_REF,
         "upstream_license": "MIT",
     }
 
@@ -114,13 +116,44 @@ def _validate_repo_url(repo: str) -> None:
         raise ValueError(f"Unsupported repository URL scheme: {repo!r}")
 
 
-def _confirm_or_abort(action_label: str, yes: bool, dry_run: bool) -> bool:
+def _plan_steps(
+    mode: str,
+    target: Path,
+    repo: str,
+    branch: str,
+    skip_pip: bool,
+    dry_run: bool,
+) -> list[tuple[list[str], Path | None]]:
+    steps: list[tuple[list[str], Path | None]] = []
+    if mode == "install":
+        steps.append((["git", "clone", "--depth", "1", "--branch", branch, repo, str(target)], None))
+    else:
+        steps.append((["git", "pull", "--ff-only"], target))
+    steps.append((["npm", "install"], target))
+    req_file = target / "requirements.txt"
+    if not skip_pip and (dry_run or req_file.is_file()):
+        py_exe = find_kicad_python() or sys.executable
+        steps.append(([py_exe, "-m", "pip", "install", "-r", "requirements.txt"], target))
+    steps.append((["npm", "run", "build"], target))
+    return steps
+
+
+def _confirm_or_abort(
+    action_label: str,
+    planned_cmds: list[tuple[list[str], Path | None]],
+    yes: bool,
+    dry_run: bool,
+) -> bool:
     if dry_run or yes:
         return True
+    print(f"Planned commands to {action_label} external KiCAD-MCP-Server (MIT):", file=sys.stderr)
+    for cmd, cwd in planned_cmds:
+        cwd_note = f" (cwd: {cwd})" if cwd else ""
+        print(f"  $ {' '.join(cmd)}{cwd_note}", file=sys.stderr)
     if not sys.stdin.isatty():
         print(
             f"[CONSENT_REQUIRED] Refusing to {action_label} external KiCAD-MCP-Server in non-interactive mode "
-            "without --yes. Ask the user first, or re-run with --yes.",
+            "without --yes. Review the planned commands above with the user, or re-run with --yes.",
             file=sys.stderr,
         )
         return False
@@ -166,61 +199,39 @@ def install_or_update_mcp(
             "environment": env,
         }
 
-    if not _confirm_or_abort(mode, yes=yes, dry_run=dry_run):
-        return 2, {"status": "aborted", "reason": "User consent required before downloading external MCP."}
+    target = install_dir.resolve()
+    if mode == "install" and target.exists() and (target / ".git").exists():
+        return 1, {
+            "status": "error",
+            "reason": f"Directory already contains a git checkout: {target}. Use --update instead.",
+        }
+    if mode == "update" and not dry_run and not (target / ".git").is_dir():
+        return 1, {
+            "status": "error",
+            "reason": f"No existing git checkout at {target}. Use --install first.",
+        }
+
+    planned = _plan_steps(mode=mode, target=target, repo=repo, branch=branch, skip_pip=skip_pip, dry_run=dry_run)
+    if not _confirm_or_abort(mode, planned, yes=yes, dry_run=dry_run):
+        return 2, {
+            "status": "aborted",
+            "reason": "User consent required before downloading external MCP.",
+            "planned_commands": [" ".join(cmd) for cmd, _ in planned],
+        }
 
     executed: list[dict[str, Any]] = []
-    target = install_dir.resolve()
+    if mode == "install" and not dry_run:
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-    if mode == "install":
-        if target.exists() and (target / ".git").exists():
-            return 1, {
-                "status": "error",
-                "reason": f"Directory already contains a git checkout: {target}. Use --update instead.",
-            }
-        if not dry_run:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        rc = _run_step(
-            ["git", "clone", "--depth", "1", "--branch", branch, repo, str(target)],
-            cwd=None,
-            dry_run=dry_run,
-            executed=executed,
-        )
+    for cmd, cwd in planned:
+        rc = _run_step(cmd, cwd=cwd, dry_run=dry_run, executed=executed)
         if rc != 0:
-            return rc, {"status": "error", "step": "git clone", "steps": executed}
-    else:
-        if not dry_run and not (target / ".git").is_dir():
-            return 1, {
-                "status": "error",
-                "reason": f"No existing git checkout at {target}. Use --install first.",
-            }
-        rc = _run_step(["git", "pull", "--ff-only"], cwd=target, dry_run=dry_run, executed=executed)
-        if rc != 0:
-            return rc, {"status": "error", "step": "git pull", "steps": executed}
-
-    rc = _run_step(["npm", "install"], cwd=target, dry_run=dry_run, executed=executed)
-    if rc != 0:
-        return rc, {"status": "error", "step": "npm install", "steps": executed}
-
-    req_file = target / "requirements.txt"
-    if not skip_pip and (dry_run or req_file.is_file()):
-        py_exe = find_kicad_python() or sys.executable
-        rc = _run_step(
-            [py_exe, "-m", "pip", "install", "-r", "requirements.txt"],
-            cwd=target,
-            dry_run=dry_run,
-            executed=executed,
-        )
-        if rc != 0:
-            return rc, {"status": "error", "step": "pip install", "steps": executed}
-
-    rc = _run_step(["npm", "run", "build"], cwd=target, dry_run=dry_run, executed=executed)
-    if rc != 0:
-        return rc, {"status": "error", "step": "npm run build", "steps": executed}
+            return rc, {"status": "error", "step": " ".join(cmd[:2]), "steps": executed}
 
     return 0, {
         "status": "dry_run" if dry_run else "ok",
         "mode": mode,
+        "ref": branch,
         "install_dir": str(target),
         "steps": executed,
         "mcp_config": build_mcp_config(target),
@@ -244,7 +255,13 @@ def main() -> int:
         help="Target directory for KiCAD-MCP-Server checkout",
     )
     parser.add_argument("--repo", default=DEFAULT_MCP_REPO, help="Upstream Git repository URL")
-    parser.add_argument("--branch", default=DEFAULT_MCP_BRANCH, help="Git branch/tag to clone")
+    parser.add_argument(
+        "--ref",
+        "--branch",
+        dest="branch",
+        default=DEFAULT_MCP_REF,
+        help=f"Pinned Git tag/branch to clone (default {DEFAULT_MCP_REF})",
+    )
     parser.add_argument("--skip-pip", action="store_true", help="Skip pip install -r requirements.txt")
     parser.add_argument("--yes", action="store_true", help="Confirm downloading/building without interactive prompt")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing network/build actions")
