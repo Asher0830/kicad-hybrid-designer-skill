@@ -342,6 +342,23 @@ class TestKicadGate(unittest.TestCase):
             self.assertEqual(len(drill_cmds), 1)
             self.assertEqual(drill_cmds[0][drill_cmds[0].index("-o") + 1], str(exp_ww))
 
+            # A2. KiCad 8.0 fallback when --mode-single is rejected
+            recorded_ww8: list[list[str]] = []
+
+            def fake_run_kicad8_pdf(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                recorded_ww8.append(cmd)
+                if cmd[1:4] == ["pcb", "export", "pdf"] and "--mode-single" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="Unknown argument: --mode-single\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(kicad_gate, "run_cmd", side_effect=fake_run_kicad8_pdf):
+                errs8 = kicad_gate.export_artifacts("kicad-cli", sch_path, pcb_path, "diy-water-wash", root / "exp_ww8")
+            self.assertEqual(errs8, [])
+            pdf_cmds8 = [c for c in recorded_ww8 if c[1:4] == ["pcb", "export", "pdf"]]
+            self.assertEqual(len(pdf_cmds8), 2)
+            self.assertIn("--mode-single", pdf_cmds8[0])
+            self.assertNotIn("--mode-single", pdf_cmds8[1])
+
             # B. Non-water-wash mode (jlcpcb-2l): STEP, Gerbers, Drill, POS (CPL), BOM, Sch PDF
             recorded_smt: list[list[str]] = []
 

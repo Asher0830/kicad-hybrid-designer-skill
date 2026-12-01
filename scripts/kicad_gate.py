@@ -153,7 +153,18 @@ def export_artifacts(kicad_cli: str, sch_path: Path, pcb_path: Path, mode: str, 
             "-o", str(etch_pdf), str(pcb_path),
         ])
         if pdf_res.returncode != 0:
-            errors.append(f"Mirrored B.Cu PDF export failed: {pdf_res.stderr.strip()}")
+            # KiCad 8.0 defaults to single-file PDF export and rejects --mode-single
+            combined_msg = f"{pdf_res.stdout}\n{pdf_res.stderr}".lower()
+            if "mode-single" in combined_msg or "unknown argument" in combined_msg:
+                pdf_res = run_cmd([
+                    kicad_cli, "pcb", "export", "pdf",
+                    "--layers", "B.Cu,Edge.Cuts",
+                    "--mirror", "--black-and-white",
+                    "-o", str(etch_pdf), str(pcb_path),
+                ])
+        if pdf_res.returncode != 0:
+            err_detail = (pdf_res.stderr or pdf_res.stdout).strip()
+            errors.append(f"Mirrored B.Cu PDF export failed: {err_detail}")
 
         drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
         if drl_res.returncode != 0:
