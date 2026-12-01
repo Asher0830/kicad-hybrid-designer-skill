@@ -149,7 +149,7 @@ def export_artifacts(kicad_cli: str, sch_path: Path, pcb_path: Path, mode: str, 
         pdf_res = run_cmd([
             kicad_cli, "pcb", "export", "pdf",
             "--layers", "B.Cu,Edge.Cuts",
-            "--mirror", "--black-and-white", "--mode-single",
+            "--mirror", "--black-and-white",
             "-o", str(etch_pdf), str(pcb_path),
         ])
         if pdf_res.returncode != 0:

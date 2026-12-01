@@ -341,6 +341,11 @@ class TestKicadGate(unittest.TestCase):
             drill_cmds = [c for c in recorded_ww if c[1:4] == ["pcb", "export", "drill"]]
             self.assertEqual(len(drill_cmds), 1)
             self.assertEqual(drill_cmds[0][drill_cmds[0].index("-o") + 1], str(exp_ww))
+            pdf_cmd = next(c for c in recorded_ww if c[1:4] == ["pcb", "export", "pdf"])
+            self.assertEqual(pdf_cmd[pdf_cmd.index("--layers") + 1], "B.Cu,Edge.Cuts")
+            self.assertIn("--mirror", pdf_cmd)
+            self.assertIn("--black-and-white", pdf_cmd)
+            self.assertNotIn("--mode-single", pdf_cmd)
 
             # B. Non-water-wash mode (jlcpcb-2l): STEP, Gerbers, Drill, POS (CPL), BOM, Sch PDF
             recorded_smt: list[list[str]] = []
