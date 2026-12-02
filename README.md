@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.1-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.2-green.svg)](./CHANGELOG.md)
 
 [繁體中文版 README](./README.zh-TW.md)
 
@@ -104,11 +104,38 @@ python ./scripts/sync_eco.py --direction forward --spec design.json --pcb board.
 
 ---
 
+## Stage 3: Hybrid Routing & 45° Post-Processing
+
+Three stdlib-only routing helpers work together (or standalone on existing `.kicad_pcb` files):
+
+```bash
+# 1. Deterministic corridor/bus routing from design.json (DRU pitch, DIY free_bridge_refs, --polish, --dry-run)
+python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --dry-run
+python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --out-pcb board.routed.kicad_pcb
+
+# 2. 45° post-processing (split_collinear_junctions + pad/via/lock/keepout-safe chamfering to zero out SI-001)
+python ./scripts/polish_routes.py --pcb board.routed.kicad_pcb --chamfer-mm 0.5 --out-pcb board.polished.kicad_pcb
+
+# 3. Specctra .dsn/.ses & headless FreeRouting (Java 17+ & external freerouting.jar; falls back to .dsn if absent)
+python ./scripts/route_freerouting.py --check
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --export-dsn board.dsn
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --spec design.json --polish --allow-missing
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --import-ses board.ses --polish
+```
+
+- **`route_corridor.py`**: Routes Contract v2 declarative `routes` and parallel non-crossing `buses` using DRU/`3w`/`fixed` spacing, audits DIY `free_bridge_refs` clearances, annotates `JMP*` bridges on `F.SilkS`, and enforces 1-layer `B.Cu`-only guardrails.
+- **`polish_routes.py`**: Splits collinear T-junctions and chamfers `<= 92°` corners to 45° while protecting pad-anchored endpoints, vias, locked segments (unless `--include-locked`), and keepout zones.
+- **`route_freerouting.py`**: Pure-Python Specctra `.dsn`/`.ses` converter (preserving locked copper as `(type protect)` and keeping existing zone pours) with optional headless FreeRouting execution (`--cli-profile auto|v1.9|v2.0`).
+
+---
+
 ## Limitations (When NOT to Use)
 
 - Does not run SPICE circuit simulation or 3D EM field solving (use a proper field solver above 6 GHz).
 - `optimize_placement.py` avoids native keepout zones and supports `placement.groups` proximity, but does **not** perform thermal copper spreading or high-voltage creepage analysis—lock critical thermal/HV parts with `--lock`.
-- 4-layer high-speed and motor/SMPS rules are basic guardrails only; when using FreeRouting, route and lock critical high-speed and power loops by hand first.
+- **No bundled GPLv3 FreeRouting binary**: `route_freerouting.py` requires an external user-supplied `freerouting.jar` and Java 17+ (when missing, it gracefully exports `.dsn` for KiCad GUI / manual routing).
+- **`route_corridor.py` scope**: Designed as a deterministic corridor/bus fan-out engine for parallel buses and declarative `routes`, not a general maze autorouter or BGA fanout tool.
+- 4-layer high-speed and motor/SMPS rules are basic guardrails only; route and lock critical power loops first, and run manual review and length-tuning for high-speed differential pairs.
 
 ---
 

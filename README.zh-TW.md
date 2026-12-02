@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.1-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.2-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 
@@ -104,11 +104,38 @@ python ./scripts/sync_eco.py --direction forward --spec design.json --pcb board.
 
 ---
 
+## Stage 3：混合走線與 45° 幾何後處理
+
+提供三個純標準庫走線腳本，可搭配 Contract v2 或單獨針對現有 `.kicad_pcb` 執行：
+
+```bash
+# 1. 從 design.json 執行確定性走廊／匯流排走線（DRU 間距、DIY free_bridge_refs 檢查、--polish、--dry-run）
+python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --dry-run
+python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --out-pcb board.routed.kicad_pcb
+
+# 2. 45° 幾何後處理（切開共線 T 型接點 ＋ 保護焊盤／過孔／鎖定線／禁區的 45° 倒角，清零 SI-001）
+python ./scripts/polish_routes.py --pcb board.routed.kicad_pcb --chamfer-mm 0.5 --out-pcb board.polished.kicad_pcb
+
+# 3. Specctra .dsn/.ses 轉換與無頭 FreeRouting（需本機 Java 17+ 與外部 freerouting.jar；缺少時自動退回匯出 .dsn）
+python ./scripts/route_freerouting.py --check
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --export-dsn board.dsn
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --spec design.json --polish --allow-missing
+python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --import-ses board.ses --polish
+```
+
+- **`route_corridor.py`**：依 Contract v2 的 `routes` 與平行無交叉 `buses` 進行走線（支援 DRU／`3w`／`fixed` 間距）、檢查 DIY `free_bridge_refs` 跨線淨空、於 `F.SilkS` 標註 `JMP*` 跳線，並強制單面 `B.Cu` 防呆。
+- **`polish_routes.py`**：先執行 `split_collinear_junctions` 切開共線 T 型接點，再對 `<= 92°` 轉角倒角為 45°，同時保護焊盤端點、過孔、鎖定線段（除非加 `--include-locked`）與禁區。
+- **`route_freerouting.py`**：純 Python 實作 Specctra `.dsn`/`.ses` 轉換（將鎖定銅線標為 `(type protect)` 並保留既有鋪銅），支援呼叫外部 FreeRouting CLI（`--cli-profile auto|v1.9|v2.0`）。
+
+---
+
 ## 限制（不適合什麼情況）
 
 - 不做 SPICE 電路模擬，也不做 3D 電磁場模擬（> 6 GHz 射頻請用專業場解算器）。
 - `optimize_placement.py` 已支援避開原生禁區與 `placement.groups` 親近約束，但仍**不管**熱分佈散熱銅皮或高壓爬電距離，此類關鍵零件請先用 `--lock` 鎖定。
-- 4 層高速板與馬達/電源規則只當基本防呆；接 FreeRouting 時，關鍵高速線與功率迴路仍須先手拉鎖住。
+- **未打包 GPLv3 FreeRouting 執行檔**：`route_freerouting.py` 需使用本機 **Java 17+** 與使用者自行下載的外部 `freerouting.jar`（缺少時仍會優雅匯出 `.dsn` 供 KiCad GUI 或手動走線接續）。
+- **`route_corridor.py` 定位**：它是確定性走廊／匯流排扇出引擎，專處理平行匯流排與宣告式 `routes`，並非通用迷宮自動走線器（maze router）或 BGA 扇出工具。
+- 4 層高速板與馬達／電源規則只當基本防呆；關鍵功率迴路仍須先手拉鎖定，高速差動對亦建議搭配人工檢視與等長微調（length tuning）。
 
 ---
 

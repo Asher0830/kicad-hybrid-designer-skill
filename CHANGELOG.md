@@ -4,6 +4,15 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-02
+
+### Added
+- **Contract v2 Routing Schema (`routing`, `routes`, `buses`)**: Formalized optional top-level `routing`, `routes`, and `buses` definitions in `resources/contract.schema.json` and `scripts/_scaffold/contract.py` (`ROUTING_STRATEGIES`, `BUS_SPACING_MODES`, `BUS_AXES`, `FREEROUTING_CLI_PROFILES`, `_normalize_routing()`, `_normalize_routes()`, `_normalize_buses()`), including `net_to_id` registration and single-sided `B.Cu`-only / zero-via guardrails for 1-layer and `diy-water-wash` boards.
+- **Deterministic Corridor & Parallel Bus Router (`scripts/route_corridor.py`)**: Added `scripts/_routing/` (`__init__.py`, `common.py`, `corridor.py`) and `scripts/route_corridor.py` supporting declarative `routes` with endpoint pad snapping, parallel non-crossing `buses` (`dru`, `3w`, and `fixed` pitch modes; auto-inferred monotone corridors with keepout shift probing and mitered `waypoints_mm` spines with T-taps), DIY `free_bridge_refs` clearance auditing, `JMP*` `F.SilkS` jumper annotations, single-sided `B.Cu` guardrails, `--polish`, `--dry-run`, and automatic `.bak` backups.
+- **45° Route Geometry Polisher (`scripts/polish_routes.py`)**: Added `scripts/_routing/polish.py` (`split_collinear_junctions`, `chamfer_bends_45deg`, `polish_pcb_ast`) and `scripts/polish_routes.py` to split collinear T-junctions and chamfer `<= 92°` corners to 45° (eliminating `SI-001` warnings) while protecting pad-anchored endpoints, vias, locked segments (override with `--include-locked`), and keepout zones.
+- **Headless FreeRouting Bridge & Pure-Python Specctra `.dsn`/`.ses` Converter (`scripts/route_freerouting.py`)**: Added `scripts/_routing/specctra.py` (`parse_specctra_sexp`, `parse_specctra_sexp_all`, `dump_specctra_sexp`, `specctra_to_mm`, `export_pcb_to_dsn`, `import_ses_into_pcb`) and `scripts/route_freerouting.py` (`--check`, `--export-dsn`, `--import-ses`, headless Java 17+ & external `freerouting.jar` execution with `--cli-profile auto|v1.9|v2.0`, `--polish`, and graceful `.dsn` fallback / `--allow-missing` without bundling any GPLv3 binary).
+- **Fixtures, Tests & Documentation**: Added `tests/fixtures/corridor_bus_spec.json`, `tests/fixtures/polish_bends_bad.kicad_pcb`, `tests/fixtures/polish_bends_clean.kicad_pcb`, and `tests/test_v020_phase4.py`; updated `references/freerouting_workflow.md`, `README.md`, and `README.zh-TW.md`.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added

@@ -263,9 +263,142 @@
         }
       }
     },
-    "routing": { "type": ["object", "null"] },
-    "routes": { "type": ["array", "null"] },
-    "buses": { "type": ["array", "null"] },
+    "routing": {
+      "type": ["object", "null"],
+      "description": "Stage 3 hybrid routing preferences, 45-degree chamfer polishing, default via geometry, and FreeRouting CLI settings.",
+      "properties": {
+        "strategy": {
+          "type": ["string", "null"],
+          "enum": ["auto", "corridor", "freerouting", "hybrid", null],
+          "default": "auto"
+        },
+        "polish_45deg": {
+          "type": ["boolean", "null"],
+          "default": true
+        },
+        "chamfer_mm": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "default": 0.5
+        },
+        "default_layer": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "via": {
+          "type": ["object", "null"],
+          "properties": {
+            "size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 0.6 },
+            "drill_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 0.3 }
+          }
+        },
+        "freerouting": {
+          "type": ["object", "null"],
+          "properties": {
+            "max_passes": { "type": ["integer", "null"], "minimum": 1, "default": 20 },
+            "timeout_sec": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 120 },
+            "cli_profile": {
+              "type": ["string", "null"],
+              "enum": ["auto", "v1.9", "v2.0", null],
+              "default": "auto"
+            }
+          }
+        }
+      }
+    },
+    "routes": {
+      "type": ["array", "null"],
+      "description": "Declarative point-to-point copper traces (and optional vias) emitted by the corridor router.",
+      "items": {
+        "type": "object",
+        "required": ["net", "points_mm"],
+        "properties": {
+          "net": { "type": "string", "minLength": 1 },
+          "layer": { "type": ["string", "null"], "minLength": 1 },
+          "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "points_mm": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "$ref": "#/$defs/xy_point" }
+          },
+          "vias": {
+            "type": ["array", "null"],
+            "items": {
+              "anyOf": [
+                { "$ref": "#/$defs/xy_pair_array" },
+                {
+                  "type": "object",
+                  "anyOf": [
+                    { "required": ["x_mm", "y_mm"] },
+                    { "required": ["x", "y"] }
+                  ],
+                  "properties": {
+                    "x_mm": { "type": "number" },
+                    "y_mm": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                    "drill_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                    "layers": {
+                      "type": ["array", "null"],
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": { "type": "string", "minLength": 1 }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "locked": { "type": ["boolean", "null"], "default": false },
+          "snap_endpoints": { "type": ["boolean", "null"], "default": true }
+        }
+      }
+    },
+    "buses": {
+      "type": ["array", "null"],
+      "description": "Declarative parallel bus corridors spaced by DRU/3W/fixed pitch with optional DIY Free-Bridge jumper annotations.",
+      "items": {
+        "type": "object",
+        "required": ["name", "nets"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "layer": { "type": ["string", "null"], "minLength": 1 },
+          "nets": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "spacing_mode": {
+            "type": ["string", "null"],
+            "enum": ["dru", "3w", "fixed", null],
+            "default": "dru"
+          },
+          "pitch_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "extra_clearance_mm": { "type": ["number", "null"], "minimum": 0, "default": 0.0 },
+          "axis": {
+            "type": ["string", "null"],
+            "enum": ["auto", "horizontal", "vertical", null],
+            "default": "auto"
+          },
+          "corridor_offset_mm": { "type": ["number", "null"] },
+          "waypoints_mm": {
+            "type": ["array", "null"],
+            "minItems": 2,
+            "items": { "$ref": "#/$defs/xy_point" }
+          },
+          "source_ref": { "type": ["string", "null"], "minLength": 1 },
+          "target_ref": { "type": ["string", "null"], "minLength": 1 },
+          "free_bridge_refs": {
+            "type": ["array", "null"],
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "locked": { "type": ["boolean", "null"], "default": false }
+        }
+      }
+    },
     "verification": {
       "type": ["object", "null"],
       "properties": {

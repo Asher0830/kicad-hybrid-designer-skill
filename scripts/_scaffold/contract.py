@@ -22,6 +22,10 @@ CANONICAL_NETCLASSES: tuple[str, ...] = (
 CANONICAL_NETCLASS_SET: frozenset[str] = frozenset(CANONICAL_NETCLASSES)
 
 PLACEMENT_MODES: tuple[str, ...] = ("balanced", "zero-jumper", "compact")
+ROUTING_STRATEGIES: tuple[str, ...] = ("auto", "corridor", "freerouting", "hybrid")
+BUS_SPACING_MODES: tuple[str, ...] = ("dru", "3w", "fixed")
+BUS_AXES: tuple[str, ...] = ("auto", "horizontal", "vertical")
+FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0")
 
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -81,6 +85,13 @@ def _require_positive_float(val: Any, field: str) -> float:
     num = _require_finite_float(val, field)
     if num <= 0.0:
         raise ValueError(f"Field '{field}' must be > 0, got {num}")
+    return num
+
+
+def _require_non_negative_float(val: Any, field: str) -> float:
+    num = _require_finite_float(val, field)
+    if num < 0.0:
+        raise ValueError(f"Field '{field}' must be >= 0, got {num}")
     return num
 
 
@@ -233,6 +244,366 @@ def _normalize_placement(raw_placement: Any) -> dict[str, Any]:
             )
         out["groups"] = groups
     return out
+
+
+def _validate_copper_layer(
+    layer_val: Any,
+    field: str,
+    board_copper_layers: list[str],
+    is_single_sided: bool,
+) -> str:
+    if not isinstance(layer_val, str) or not layer_val.strip():
+        raise ValueError(f"Contract '{field}' must be a non-empty string")
+    layer = layer_val.strip()
+    if is_single_sided:
+        if layer != "B.Cu":
+            raise ValueError(
+                f"Contract '{field}' ({layer!r}) must be 'B.Cu' on a 1-layer / DIY single-sided board"
+            )
+    elif layer not in board_copper_layers:
+        raise ValueError(
+            f"Contract '{field}' ({layer!r}) invalid for copper layers: {', '.join(board_copper_layers)}"
+        )
+    return layer
+
+
+def _normalize_enum_str(
+    val: Any,
+    default: str,
+    allowed: tuple[str, ...],
+    field: str,
+) -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Contract '{field}' must be a non-empty string")
+    norm = val.strip().lower()
+    if norm not in allowed:
+        raise ValueError(f"Invalid '{field}' {val!r}; allowed: {', '.join(allowed)}")
+    return norm
+
+
+def _normalize_bool(val: Any, default: bool, field: str) -> bool:
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError(f"Contract '{field}' must be a boolean, got {val!r}")
+    return val
+
+
+def _normalize_routing(
+    raw_routing: Any,
+    board_copper_layers: list[str],
+    is_single_sided: bool,
+) -> dict[str, Any]:
+    """Validate and normalize top-level Contract 'routing' preferences."""
+    if not isinstance(raw_routing, dict):
+        raise ValueError("Contract 'routing' must be an object")
+
+    strategy = _normalize_enum_str(
+        raw_routing.get("strategy", "auto"), "auto", ROUTING_STRATEGIES, "routing.strategy"
+    )
+    polish_45deg = _normalize_bool(raw_routing.get("polish_45deg", True), True, "routing.polish_45deg")
+    raw_chamfer = raw_routing.get("chamfer_mm", 0.5)
+    chamfer_mm = _rf(_require_positive_float(0.5 if raw_chamfer is None else raw_chamfer, "routing.chamfer_mm"))
+
+    raw_default_layer = raw_routing.get("default_layer")
+    default_layer = (
+        _validate_copper_layer(raw_default_layer, "routing.default_layer", board_copper_layers, is_single_sided)
+        if raw_default_layer is not None
+        else None
+    )
+
+    raw_via = raw_routing.get("via")
+    if raw_via is None:
+        raw_via = {}
+    if not isinstance(raw_via, dict):
+        raise ValueError("Contract 'routing.via' must be an object")
+    raw_v_size = raw_via.get("size_mm", 0.6)
+    raw_v_drill = raw_via.get("drill_mm", 0.3)
+    via_size = _rf(_require_positive_float(0.6 if raw_v_size is None else raw_v_size, "routing.via.size_mm"))
+    via_drill = _rf(_require_positive_float(0.3 if raw_v_drill is None else raw_v_drill, "routing.via.drill_mm"))
+    if via_drill >= via_size:
+        raise ValueError(f"Contract 'routing.via.drill_mm' ({via_drill}) must be < size_mm ({via_size})")
+
+    raw_fr = raw_routing.get("freerouting")
+    if raw_fr is None:
+        raw_fr = {}
+    if not isinstance(raw_fr, dict):
+        raise ValueError("Contract 'routing.freerouting' must be an object")
+    raw_passes = raw_fr.get("max_passes", 20)
+    max_passes = 20 if raw_passes is None else raw_passes
+    if isinstance(max_passes, bool) or not isinstance(max_passes, int) or max_passes < 1:
+        raise ValueError(f"Contract 'routing.freerouting.max_passes' must be an integer >= 1, got {raw_passes!r}")
+    raw_timeout = raw_fr.get("timeout_sec", 120.0)
+    timeout_sec = _rf(
+        _require_positive_float(120.0 if raw_timeout is None else raw_timeout, "routing.freerouting.timeout_sec")
+    )
+    cli_profile = _normalize_enum_str(
+        raw_fr.get("cli_profile", "auto"),
+        "auto",
+        FREEROUTING_CLI_PROFILES,
+        "routing.freerouting.cli_profile",
+    )
+
+    return {
+        "strategy": strategy,
+        "polish_45deg": polish_45deg,
+        "chamfer_mm": chamfer_mm,
+        "default_layer": default_layer,
+        "via": {"size_mm": via_size, "drill_mm": via_drill},
+        "freerouting": {
+            "max_passes": max_passes,
+            "timeout_sec": timeout_sec,
+            "cli_profile": cli_profile,
+        },
+    }
+
+
+def _normalize_routes(
+    raw_routes: Any,
+    board_copper_layers: list[str],
+    is_single_sided: bool,
+) -> list[dict[str, Any]]:
+    """Validate and normalize declarative Contract 'routes' entries."""
+    if not isinstance(raw_routes, list):
+        raise ValueError("Contract 'routes' must be a list")
+
+    routes: list[dict[str, Any]] = []
+    for idx, route in enumerate(raw_routes):
+        if not isinstance(route, dict):
+            raise ValueError(f"Contract 'routes[{idx}]' must be an object")
+        raw_net = route.get("net")
+        if not isinstance(raw_net, str) or not raw_net.strip():
+            raise ValueError(f"Contract 'routes[{idx}].net' must be a non-empty string")
+        net = raw_net.strip()
+
+        raw_layer = route.get("layer")
+        layer = (
+            _validate_copper_layer(raw_layer, f"routes[{idx}].layer", board_copper_layers, is_single_sided)
+            if raw_layer is not None
+            else None
+        )
+
+        raw_width = route.get("width_mm")
+        width_mm = (
+            _rf(_require_positive_float(raw_width, f"routes[{idx}].width_mm"))
+            if raw_width is not None
+            else None
+        )
+
+        raw_pts = route.get("points_mm")
+        if not isinstance(raw_pts, list) or len(raw_pts) < 2:
+            raise ValueError(f"Contract 'routes[{idx}].points_mm' must be a list with >= 2 points")
+        points_mm = [
+            [_rf(px), _rf(py)]
+            for px, py in (
+                _parse_xy_entry(pt, f"routes[{idx}].points_mm[{pi}]") for pi, pt in enumerate(raw_pts)
+            )
+        ]
+
+        raw_vias = route.get("vias")
+        vias: list[dict[str, Any]] = []
+        if raw_vias is not None:
+            if not isinstance(raw_vias, list):
+                raise ValueError(f"Contract 'routes[{idx}].vias' must be a list")
+            if is_single_sided and raw_vias:
+                raise ValueError(
+                    f"Contract 'routes[{idx}].vias' is not allowed on a 1-layer / DIY single-sided board"
+                )
+            for vi, v in enumerate(raw_vias):
+                vx, vy = _parse_xy_entry(v, f"routes[{idx}].vias[{vi}]")
+                v_size: float | None = None
+                v_drill: float | None = None
+                v_layers: list[str] | None = None
+                if isinstance(v, dict):
+                    if v.get("size_mm") is not None:
+                        v_size = _rf(_require_positive_float(v["size_mm"], f"routes[{idx}].vias[{vi}].size_mm"))
+                    if v.get("drill_mm") is not None:
+                        v_drill = _rf(_require_positive_float(v["drill_mm"], f"routes[{idx}].vias[{vi}].drill_mm"))
+                    if v_size is not None and v_drill is not None and v_drill >= v_size:
+                        raise ValueError(
+                            f"Contract 'routes[{idx}].vias[{vi}].drill_mm' ({v_drill}) must be < size_mm ({v_size})"
+                        )
+                    raw_vlayers = v.get("layers")
+                    if raw_vlayers is not None:
+                        if not isinstance(raw_vlayers, list) or len(raw_vlayers) != 2:
+                            raise ValueError(
+                                f"Contract 'routes[{idx}].vias[{vi}].layers' must be a list of 2 copper layers"
+                            )
+                        v_layers = [
+                            _validate_copper_layer(
+                                lyr, f"routes[{idx}].vias[{vi}].layers[{li}]", board_copper_layers, is_single_sided
+                            )
+                            for li, lyr in enumerate(raw_vlayers)
+                        ]
+                        if v_layers[0] == v_layers[1]:
+                            raise ValueError(
+                                f"Contract 'routes[{idx}].vias[{vi}].layers' must specify 2 distinct copper layers"
+                            )
+                vias.append(
+                    {
+                        "x_mm": _rf(vx),
+                        "y_mm": _rf(vy),
+                        "size_mm": v_size,
+                        "drill_mm": v_drill,
+                        "layers": v_layers,
+                    }
+                )
+
+        locked = _normalize_bool(route.get("locked", False), False, f"routes[{idx}].locked")
+        snap_endpoints = _normalize_bool(
+            route.get("snap_endpoints", True), True, f"routes[{idx}].snap_endpoints"
+        )
+
+        routes.append(
+            {
+                "net": net,
+                "layer": layer,
+                "width_mm": width_mm,
+                "points_mm": points_mm,
+                "vias": vias,
+                "locked": locked,
+                "snap_endpoints": snap_endpoints,
+            }
+        )
+    return routes
+
+
+def _normalize_buses(
+    raw_buses: Any,
+    board_copper_layers: list[str],
+    is_single_sided: bool,
+) -> list[dict[str, Any]]:
+    """Validate and normalize declarative Contract 'buses' corridor entries."""
+    if not isinstance(raw_buses, list):
+        raise ValueError("Contract 'buses' must be a list")
+
+    buses: list[dict[str, Any]] = []
+    for idx, bus in enumerate(raw_buses):
+        if not isinstance(bus, dict):
+            raise ValueError(f"Contract 'buses[{idx}]' must be an object")
+
+        raw_name = bus.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"Contract 'buses[{idx}].name' must be a non-empty string")
+        name = raw_name.strip()
+
+        raw_layer = bus.get("layer")
+        layer = (
+            _validate_copper_layer(raw_layer, f"buses[{idx}].layer", board_copper_layers, is_single_sided)
+            if raw_layer is not None
+            else None
+        )
+
+        raw_nets = bus.get("nets")
+        if not isinstance(raw_nets, list) or not raw_nets:
+            raise ValueError(f"Contract 'buses[{idx}].nets' must be a non-empty list of net names")
+        nets: list[str] = []
+        seen_nets: set[str] = set()
+        for ni, raw_net in enumerate(raw_nets):
+            if not isinstance(raw_net, str) or not raw_net.strip():
+                raise ValueError(f"Contract 'buses[{idx}].nets[{ni}]' must be a non-empty string")
+            nname = raw_net.strip()
+            if nname in seen_nets:
+                raise ValueError(f"Contract 'buses[{idx}].nets' contains duplicate net '{nname}'")
+            seen_nets.add(nname)
+            nets.append(nname)
+
+        spacing_mode = _normalize_enum_str(
+            bus.get("spacing_mode", "dru"), "dru", BUS_SPACING_MODES, f"buses[{idx}].spacing_mode"
+        )
+        raw_pitch = bus.get("pitch_mm")
+        pitch_mm = (
+            _rf(_require_positive_float(raw_pitch, f"buses[{idx}].pitch_mm"))
+            if raw_pitch is not None
+            else None
+        )
+        if spacing_mode == "fixed" and pitch_mm is None:
+            raise ValueError(f"Contract 'buses[{idx}].pitch_mm' is required when spacing_mode is 'fixed'")
+
+        raw_width = bus.get("width_mm")
+        width_mm = (
+            _rf(_require_positive_float(raw_width, f"buses[{idx}].width_mm"))
+            if raw_width is not None
+            else None
+        )
+
+        raw_extra_clr = bus.get("extra_clearance_mm", 0.0)
+        extra_clearance_mm = _rf(
+            _require_non_negative_float(
+                0.0 if raw_extra_clr is None else raw_extra_clr, f"buses[{idx}].extra_clearance_mm"
+            )
+        )
+
+        axis = _normalize_enum_str(bus.get("axis", "auto"), "auto", BUS_AXES, f"buses[{idx}].axis")
+
+        raw_offset = bus.get("corridor_offset_mm")
+        corridor_offset_mm = (
+            _rf(_require_finite_float(raw_offset, f"buses[{idx}].corridor_offset_mm"))
+            if raw_offset is not None
+            else None
+        )
+
+        raw_waypoints = bus.get("waypoints_mm")
+        waypoints_mm: list[list[float]] | None = None
+        if raw_waypoints is not None:
+            if not isinstance(raw_waypoints, list) or len(raw_waypoints) < 2:
+                raise ValueError(f"Contract 'buses[{idx}].waypoints_mm' must be a list with >= 2 points")
+            waypoints_mm = [
+                [_rf(px), _rf(py)]
+                for px, py in (
+                    _parse_xy_entry(pt, f"buses[{idx}].waypoints_mm[{pi}]")
+                    for pi, pt in enumerate(raw_waypoints)
+                )
+            ]
+
+        def _opt_ref(key: str) -> str | None:
+            val = bus.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Contract 'buses[{idx}].{key}' must be a non-empty string")
+            return val.strip()
+
+        source_ref = _opt_ref("source_ref")
+        target_ref = _opt_ref("target_ref")
+
+        raw_bridges = bus.get("free_bridge_refs")
+        free_bridge_refs: list[str] = []
+        if raw_bridges is not None:
+            if not isinstance(raw_bridges, list):
+                raise ValueError(f"Contract 'buses[{idx}].free_bridge_refs' must be a list")
+            for bi, raw_b in enumerate(raw_bridges):
+                if not isinstance(raw_b, str) or not raw_b.strip():
+                    raise ValueError(
+                        f"Contract 'buses[{idx}].free_bridge_refs[{bi}]' must be a non-empty string"
+                    )
+                bref = raw_b.strip()
+                if bref not in free_bridge_refs:
+                    free_bridge_refs.append(bref)
+
+        locked = _normalize_bool(bus.get("locked", False), False, f"buses[{idx}].locked")
+
+        buses.append(
+            {
+                "name": name,
+                "layer": layer,
+                "nets": nets,
+                "spacing_mode": spacing_mode,
+                "pitch_mm": pitch_mm,
+                "width_mm": width_mm,
+                "extra_clearance_mm": extra_clearance_mm,
+                "axis": axis,
+                "corridor_offset_mm": corridor_offset_mm,
+                "waypoints_mm": waypoints_mm,
+                "source_ref": source_ref,
+                "target_ref": target_ref,
+                "free_bridge_refs": free_bridge_refs,
+                "locked": locked,
+            }
+        )
+    return buses
 
 
 def validate_and_normalize_contract(raw: Any, default_project: str = "board") -> dict[str, Any]:
@@ -734,6 +1105,23 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
                 imp_out["solder_mask_er"] = _rf(ersm)
             fab["impedance"] = imp_out
 
+    is_single_sided = (board["layers"] == 1) or (fab is not None and fab.get("mode") == "diy-water-wash")
+    routing = (
+        _normalize_routing(raw["routing"], board_copper_layers, is_single_sided)
+        if "routing" in raw and raw["routing"] is not None
+        else None
+    )
+    routes = (
+        _normalize_routes(raw["routes"], board_copper_layers, is_single_sided)
+        if "routes" in raw and raw["routes"] is not None
+        else None
+    )
+    buses = (
+        _normalize_buses(raw["buses"], board_copper_layers, is_single_sided)
+        if "buses" in raw and raw["buses"] is not None
+        else None
+    )
+
     net_to_id: dict[str, int] = {"": 0}
     next_id = 1
 
@@ -753,6 +1141,13 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
         _register_net(hole["net"])
     for pour in pours:
         _register_net(pour["net"])
+    if routes is not None:
+        for route in routes:
+            _register_net(route["net"])
+    if buses is not None:
+        for bus in buses:
+            for nname in bus["nets"]:
+                _register_net(nname)
 
     normalized_out: dict[str, Any] = {
         "project": project,
@@ -769,7 +1164,12 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
     }
     if "placement" in raw and raw["placement"] is not None:
         normalized_out["placement"] = _normalize_placement(raw["placement"])
-    for opt_key in ("routing", "routes", "buses", "verification"):
-        if opt_key in raw and raw[opt_key] is not None:
-            normalized_out[opt_key] = raw[opt_key]
+    if routing is not None:
+        normalized_out["routing"] = routing
+    if routes is not None:
+        normalized_out["routes"] = routes
+    if buses is not None:
+        normalized_out["buses"] = buses
+    if "verification" in raw and raw["verification"] is not None:
+        normalized_out["verification"] = raw["verification"]
     return normalized_out

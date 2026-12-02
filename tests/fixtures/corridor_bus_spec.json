@@ -1,0 +1,120 @@
+{
+  "project": "corridor_bus_demo",
+  "board": {
+    "width_mm": 80.0,
+    "height_mm": 50.0,
+    "origin_mm": [0.0, 0.0],
+    "thickness_mm": 1.6,
+    "layers": 1,
+    "outline": "rect"
+  },
+  "fab": {
+    "mode": "diy-water-wash"
+  },
+  "netclasses": {
+    "POWER": ["+5V", "GND"],
+    "LOGIC": ["STEP1", "DIR1", "EN1"]
+  },
+  "routing": {
+    "strategy": "corridor",
+    "polish_45deg": true,
+    "chamfer_mm": 0.5,
+    "default_layer": "B.Cu"
+  },
+  "components": [
+    {
+      "ref": "J_PWR",
+      "value": "PWR_5V",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 12.0,
+      "y_mm": 35.0,
+      "rot_deg": 0.0,
+      "layer": "B.Cu",
+      "pins": {"1": "+5V", "2": "GND"},
+      "locked": true
+    },
+    {
+      "ref": "J_CTRL",
+      "value": "CTRL_HDR",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "x_mm": 20.0,
+      "y_mm": 28.0,
+      "rot_deg": 0.0,
+      "layer": "B.Cu",
+      "pins": {"1": "+5V", "2": "STEP1", "3": "DIR1", "4": "EN1"},
+      "locked": true
+    },
+    {
+      "ref": "J_DRV",
+      "value": "DRV_HDR",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "x_mm": 62.0,
+      "y_mm": 26.0,
+      "rot_deg": 0.0,
+      "layer": "B.Cu",
+      "pins": {"1": "+5V", "2": "STEP1", "3": "DIR1", "4": "EN1"},
+      "locked": true
+    },
+    {
+      "ref": "R_BRIDGE",
+      "value": "1k",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 40.0,
+      "y_mm": 28.0,
+      "rot_deg": 90.0,
+      "layer": "B.Cu",
+      "pins": {"1": "+5V", "2": "GND"},
+      "locked": true
+    }
+  ],
+  "mounting_holes": [
+    {"ref": "H1", "x_mm": 5.0, "y_mm": 5.0, "drill_mm": 3.2},
+    {"ref": "H2", "x_mm": 75.0, "y_mm": 5.0, "drill_mm": 3.2},
+    {"ref": "H3", "x_mm": 5.0, "y_mm": 45.0, "drill_mm": 3.2},
+    {"ref": "H4", "x_mm": 75.0, "y_mm": 45.0, "drill_mm": 3.2}
+  ],
+  "routes": [
+    {
+      "net": "+5V",
+      "layer": "B.Cu",
+      "width_mm": 1.8,
+      "locked": true,
+      "snap_endpoints": true,
+      "points_mm": [
+        [12.0, 35.0],
+        [20.0, 35.0],
+        [20.0, 28.0],
+        [40.0, 28.0],
+        [62.0, 28.0],
+        [62.0, 26.0]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.8,
+      "locked": true,
+      "snap_endpoints": true,
+      "points_mm": [
+        [12.0, 32.46],
+        [10.0, 32.46],
+        [10.0, 14.0],
+        [40.0, 14.0],
+        [40.0, 17.84]
+      ]
+    }
+  ],
+  "buses": [
+    {
+      "name": "STEP_DIR_EN_BUS",
+      "layer": "B.Cu",
+      "nets": ["STEP1", "DIR1", "EN1"],
+      "spacing_mode": "dru",
+      "axis": "horizontal",
+      "source_ref": "J_CTRL",
+      "target_ref": "J_DRV",
+      "free_bridge_refs": ["R_BRIDGE"],
+      "locked": false
+    }
+  ]
+}
