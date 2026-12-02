@@ -4,6 +4,15 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-02
+
+### Added
+- **One-Command Closed-Loop Pipeline (`scripts/run_pipeline.py` & `scripts/_pipeline/`)**: Orchestrates deep pre-flight validation, stackup/DRU/PRO synthesis, auto-detected fresh scaffold vs. Forward ECO (`sync_eco.py`), constraint-aware placement, hybrid Stage 3 routing (`corridor`/`freerouting`/`auto`) + 45° chamfer polish, full 4-Iron-Law verification, and structured `pipeline_report.json` with coordinate-bearing `repair_suggestions`.
+- **Pure-Python Physical Copper Connectivity Checker (`scripts/_pipeline/connectivity.py`)**: Verifies pad/segment/arc/via/filled-zone copper equivalence per net, reports disconnected island gaps, detects unfilled copper pour zones, and flags same-layer foreign-net copper shorts.
+- **Lightweight Manufacturing Packs (`scripts/_pipeline/fab_pack.py` & `scripts/kicad_gate.py`)**: Integrated JLCPCB (`gerbers_and_drill.zip`, `jlcpcb_bom.csv` with `LCSC Part #`, `jlcpcb_cpl.csv`) and DIY single-sided water-wash (`etch_mirror_B_Cu.pdf`, drill map PDF via `--generate-map`, `diy_jumper_list.md` / `diy_jumper_list.csv`) exports without out-of-scope panelization.
+- **ESP32 Single-Sided Reference Board & Reproducible 3-Way Comparison (`demo/`)**: Added `demo/reference_esp32_diy.json`, `demo/reference_esp32_closed_loop.json` (passes all 4 Iron Laws under live `kicad-cli`), and `demo/run_comparison.py` benchmarking Random (10-seed median) vs. Manual Baseline vs. `optimize_placement.py` with live KiCad DRC metrics.
+- **Acceptance Criteria, Core+MCP Skill Dispatch & CI Smoke Coverage**: Added `docs/acceptance.md`, upgraded `SKILL.md` to the silent Core+MCP dispatch model (removing pre-flight install prompts and adding AI Spec-Builder & closed-loop ECO guidance), added `tests/test_v020_phase5.py`, and updated `README.md`, `README.zh-TW.md`, and `.github/workflows/ci.yml`.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added

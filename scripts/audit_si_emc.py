@@ -72,7 +72,7 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
     },
     "SI-006": {
         "category": "diff_pair_vias",
-        "severity": "warning",
+        "severity": "error",
         "basis": "High-speed differential pair impedance continuity & stub/mode-conversion avoidance",
         "description": "High-speed differential pair transitions layers via signal via (opt-in via --forbid-diff-vias)",
     },

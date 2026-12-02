@@ -404,6 +404,7 @@
       "properties": {
         "si_audit": { "type": "boolean" },
         "si_strict": { "type": "boolean" },
+        "forbid_diff_vias": { "type": "boolean" },
         "waivers": {
           "type": "array",
           "items": {

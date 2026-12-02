@@ -693,6 +693,7 @@ def scaffold_from_contract(
     footprints_dirs: list[Path] | None = None,
     symbols_dirs: list[Path] | None = None,
     no_kicad_lib: bool = False,
+    meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Read JSON Hardware Contract and write .kicad_sch, .kicad_pcb, optional .kicad_pro, and optional .kicad_dru."""
     raw_text = contract_path.read_text(encoding="utf-8-sig")
@@ -709,11 +710,14 @@ def scaffold_from_contract(
     else:
         raise ValueError("Specify either out_dir or both out_sch and out_pcb")
 
-    sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, _ = _build_kicad_sch_with_meta(
+    sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = _build_kicad_sch_with_meta(
         contract,
         symbols_dirs=symbols_dirs,
         no_kicad_lib=no_kicad_lib,
     )
+    if meta_out is not None:
+        meta_out["symbol_fallbacks"] = list(symbol_fallbacks)
+        meta_out["resolved_pins_by_ref"] = dict(resolved_pins_by_ref)
     resolved_fp_dirs = [] if no_kicad_lib else find_footprint_dirs(footprints_dirs)
     pcb_ast = build_kicad_pcb(
         contract,

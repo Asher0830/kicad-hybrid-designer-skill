@@ -16,8 +16,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from ._pipeline.fab_pack import build_fab_pack
     from ._sexp import find_sub, parse_sexp
 else:
+    from _pipeline.fab_pack import build_fab_pack
     from _sexp import find_sub, parse_sexp
 
 
@@ -161,6 +163,8 @@ def export_artifacts(
     pcb_path: Path,
     mode: str,
     export_dir: Path,
+    *,
+    spec_path: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -193,7 +197,15 @@ def export_artifacts(
             err_detail = (pdf_res.stderr or pdf_res.stdout).strip()
             errors.append(f"Mirrored B.Cu PDF export failed: {err_detail}")
 
-        drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
+        drl_res = run_cmd([
+            kicad_cli, "pcb", "export", "drill",
+            "--generate-map", "--map-format", "pdf",
+            "-o", str(export_dir), str(pcb_path),
+        ])
+        if drl_res.returncode != 0:
+            combined_drl = f"{drl_res.stdout}\n{drl_res.stderr}".lower()
+            if "generate-map" in combined_drl or "map-format" in combined_drl or "unknown argument" in combined_drl:
+                drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
         if drl_res.returncode != 0:
             errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
     else:
@@ -230,6 +242,26 @@ def export_artifacts(
         if sch_res.returncode != 0:
             errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
 
+    contract_data: dict | None = None
+    if spec_path is not None and spec_path.is_file():
+        try:
+            loaded = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                contract_data = loaded
+        except (OSError, json.JSONDecodeError, ValueError):
+            contract_data = None
+
+    try:
+        build_fab_pack(
+            mode,
+            export_dir,
+            pcb_path=pcb_path,
+            sch_path=sch_path,
+            contract=contract_data,
+        )
+    except (OSError, ValueError) as exc:
+        errors.append(f"Manufacturing pack generation failed: {exc}")
+
     return errors
 
 
@@ -251,6 +283,7 @@ def main() -> int:
     )
     parser.add_argument("--report-dir", required=True, help="Directory for erc_report.json, drc_report.json, and si_emc_audit.json")
     parser.add_argument("--export-dir", help="Optional directory for STEP, PDF, drill, or Gerber exports")
+    parser.add_argument("--spec", "--contract", dest="spec", default=None, help="Optional design.json contract for LCSC / Free-Bridge metadata in fab packs")
     parser.add_argument("--min-trace-mm", type=float, default=0.8, help="Min signal trace width for diy-water-wash")
     parser.add_argument("--require-routed", action="store_true", help="Fail if DRC JSON reports unconnected_items > 0")
     parser.add_argument("--si-audit", action="store_true", help="Run static SI/EMC/PI audit after ERC & DRC pass")
@@ -350,7 +383,17 @@ def main() -> int:
             errors.append(f"SI/EMC audit failed:\n{audit_res.stderr.strip()}")
 
     if args.export_dir:
-        errors.extend(export_artifacts(kicad_cli, sch_path, pcb_path, args.mode, Path(args.export_dir).resolve()))
+        spec_arg = Path(args.spec).resolve() if args.spec else None
+        errors.extend(
+            export_artifacts(
+                kicad_cli,
+                sch_path,
+                pcb_path,
+                args.mode,
+                Path(args.export_dir).resolve(),
+                spec_path=spec_arg,
+            )
+        )
 
     if errors:
         print("[FAIL] KiCad gate violations:")

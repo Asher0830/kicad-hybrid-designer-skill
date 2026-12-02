@@ -850,8 +850,10 @@ class TestTier5AdversarialAuditSiEmc(unittest.TestCase):
             )
             self.assertEqual(res_bad.returncode, 1)
             rep = json.loads(bad_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["rule_catalog"]["SI-006"]["severity"], "error")
             self.assertEqual(rep["summary"]["diff_pair_vias"], 2)
             self.assertEqual({f["net"] for f in rep["findings"]["diff_pair_vias"]}, {"USB_D_P", "USB_D_N"})
+            self.assertTrue(all(f["severity"] == "error" for f in rep["findings"]["diff_pair_vias"]))
 
             # Targeted waiver resolves SI-006 cleanly
             res_waived = subprocess.run(

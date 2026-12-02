@@ -1,0 +1,364 @@
+{
+  "project": "esp32_diy_closed_loop",
+  "board": {
+    "width_mm": 100.0,
+    "height_mm": 65.0,
+    "origin_mm": [0.0, 0.0],
+    "thickness_mm": 1.6,
+    "layers": 1,
+    "outline": "rect"
+  },
+  "fab": {
+    "mode": "diy-water-wash",
+    "power_current_a": 2.0,
+    "temp_rise_c": 20.0,
+    "copper_oz": 1.0
+  },
+  "netclasses": {
+    "POWER": ["V5_REG", "+5V", "GND"],
+    "LOGIC": ["DRV_CH1", "DRV_CH2", "DRV_CH3", "STATUS_LED"],
+    "DEFAULT": ["LED_A"]
+  },
+  "placement": {
+    "mode": "zero-jumper",
+    "seed": 42,
+    "grid_mm": 0.5,
+    "groups": [
+      { "anchor": "J_ESP_L", "members": ["C1"], "max_dist_mm": 10.0, "weight": 2.0 }
+    ]
+  },
+  "routing": {
+    "strategy": "corridor",
+    "polish_45deg": true,
+    "chamfer_mm": 0.5,
+    "default_layer": "B.Cu"
+  },
+  "keepouts": [
+    {
+      "name": "RF_ANT_KEEPOUT",
+      "x1_mm": 18.0,
+      "y1_mm": 0.0,
+      "x2_mm": 52.0,
+      "y2_mm": 11.0,
+      "layers": ["F.Cu", "B.Cu"]
+    }
+  ],
+  "components": [
+    {
+      "ref": "J_PWR",
+      "value": "PWR_5V",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "x_mm": 10.0,
+      "y_mm": 40.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "V5_REG", "2": "GND" },
+      "locked": true
+    },
+    {
+      "ref": "JP_5V_CHECK",
+      "value": "Jumper_5V_Check",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "x_mm": 18.0,
+      "y_mm": 40.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "V5_REG", "2": "+5V" },
+      "locked": true
+    },
+    {
+      "ref": "J_ESP_L",
+      "value": "ESP32_Left_4P",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x04",
+      "x_mm": 22.0,
+      "y_mm": 16.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "+5V", "2": "GND" },
+      "nc": ["3", "4"],
+      "locked": true
+    },
+    {
+      "ref": "J_ESP_R",
+      "value": "ESP32_Right_5P",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x05_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x05",
+      "x_mm": 47.4,
+      "y_mm": 16.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {
+        "1": "STATUS_LED",
+        "2": "DRV_CH1",
+        "3": "DRV_CH2",
+        "4": "DRV_CH3",
+        "5": "GND"
+      },
+      "locked": true
+    },
+    {
+      "ref": "J_DRV",
+      "value": "Output_Header_5P",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x05_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x05",
+      "x_mm": 84.0,
+      "y_mm": 16.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": {
+        "1": "GND",
+        "2": "DRV_CH1",
+        "3": "DRV_CH2",
+        "4": "DRV_CH3",
+        "5": "LED_A"
+      },
+      "locked": true
+    },
+    {
+      "ref": "C1",
+      "value": "100nF",
+      "footprint": "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm",
+      "lib_id": "Device:C",
+      "x_mm": 15.0,
+      "y_mm": 16.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "pins": { "1": "+5V", "2": "GND" },
+      "locked": true
+    },
+    {
+      "ref": "C_BULK",
+      "value": "470uF",
+      "footprint": "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm",
+      "lib_id": "Device:C_Polarized",
+      "x_mm": 24.0,
+      "y_mm": 48.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "+5V", "2": "GND" },
+      "locked": true
+    },
+    {
+      "ref": "R_BRIDGE",
+      "value": "330",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "lib_id": "Device:R",
+      "x_mm": 65.0,
+      "y_mm": 16.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "pins": { "1": "STATUS_LED", "2": "LED_A" },
+      "locked": true
+    },
+    {
+      "ref": "LED1",
+      "value": "GREEN",
+      "footprint": "LED_THT:LED_D5.0mm",
+      "lib_id": "Device:LED",
+      "x_mm": 65.0,
+      "y_mm": 36.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "GND", "2": "LED_A" },
+      "locked": true
+    },
+    {
+      "ref": "JMP1",
+      "value": "0R_Wire_Bridge",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "x_mm": 36.0,
+      "y_mm": 50.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "pins": { "1": "GND", "2": "GND" },
+      "locked": true
+    }
+  ],
+  "mounting_holes": [
+    { "ref": "H1", "x_mm": 5.0, "y_mm": 5.0, "drill_mm": 3.2 },
+    { "ref": "H2", "x_mm": 95.0, "y_mm": 5.0, "drill_mm": 3.2 },
+    { "ref": "H3", "x_mm": 5.0, "y_mm": 60.0, "drill_mm": 3.2 },
+    { "ref": "H4", "x_mm": 95.0, "y_mm": 60.0, "drill_mm": 3.2 }
+  ],
+  "routes": [
+    {
+      "net": "V5_REG",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [10.0, 40.0],
+        [10.0, 35.0],
+        [18.0, 35.0],
+        [18.0, 40.0]
+      ]
+    },
+    {
+      "net": "+5V",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [18.0, 42.54],
+        [24.0, 42.54],
+        [24.0, 48.0]
+      ]
+    },
+    {
+      "net": "+5V",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [24.0, 42.54],
+        [29.0, 42.54],
+        [29.0, 16.0],
+        [22.0, 16.0],
+        [15.0, 16.0]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [15.0, 21.0],
+        [18.5, 21.0],
+        [18.5, 18.54],
+        [22.0, 18.54]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [15.0, 21.0],
+        [6.0, 21.0],
+        [6.0, 56.0],
+        [10.0, 56.0],
+        [10.0, 42.54]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [10.0, 56.0],
+        [27.5, 56.0],
+        [27.5, 48.0]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [27.5, 56.0],
+        [36.0, 56.0],
+        [36.0, 50.0]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [36.0, 52.54],
+        [36.0, 56.0],
+        [47.4, 56.0],
+        [47.4, 26.16]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [47.4, 56.0],
+        [65.0, 56.0],
+        [65.0, 36.0]
+      ]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.85,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [65.0, 56.0],
+        [91.0, 56.0],
+        [91.0, 16.0],
+        [84.0, 16.0]
+      ]
+    },
+    {
+      "net": "STATUS_LED",
+      "layer": "B.Cu",
+      "width_mm": 0.9,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [47.4, 16.0],
+        [65.0, 16.0]
+      ]
+    },
+    {
+      "net": "LED_A",
+      "layer": "B.Cu",
+      "width_mm": 0.9,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [65.0, 26.16],
+        [67.54, 26.16],
+        [84.0, 26.16]
+      ]
+    },
+    {
+      "net": "LED_A",
+      "layer": "B.Cu",
+      "width_mm": 0.9,
+      "locked": false,
+      "snap_endpoints": true,
+      "points_mm": [
+        [67.54, 26.16],
+        [67.54, 36.0]
+      ]
+    }
+  ],
+  "buses": [
+    {
+      "name": "ESP_DRV_BUS",
+      "layer": "B.Cu",
+      "nets": ["DRV_CH1", "DRV_CH2", "DRV_CH3"],
+      "spacing_mode": "dru",
+      "axis": "horizontal",
+      "source_ref": "J_ESP_R",
+      "target_ref": "J_DRV",
+      "free_bridge_refs": ["R_BRIDGE"],
+      "locked": false
+    }
+  ]
+}

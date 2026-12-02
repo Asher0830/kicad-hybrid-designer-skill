@@ -1,0 +1,470 @@
+"""Structured ERC/DRC parsers, 4 Iron Laws evaluation, and AI repair suggestion builder."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+if __package__ == "scripts._pipeline":
+    from .._scaffold.contract import _rf
+else:
+    from _scaffold.contract import _rf
+
+
+def _extract_pos_mm(entry: dict[str, Any]) -> list[float] | None:
+    pos = entry.get("pos")
+    if isinstance(pos, dict) and "x" in pos and "y" in pos:
+        try:
+            return [_rf(float(pos["x"])), _rf(float(pos["y"]))]
+        except (TypeError, ValueError):
+            return None
+    items = entry.get("items")
+    if isinstance(items, list):
+        for sub in items:
+            if isinstance(sub, dict):
+                sub_pos = sub.get("pos")
+                if isinstance(sub_pos, dict) and "x" in sub_pos and "y" in sub_pos:
+                    try:
+                        return [_rf(float(sub_pos["x"])), _rf(float(sub_pos["y"]))]
+                    except (TypeError, ValueError):
+                        pass
+    return None
+
+
+def parse_erc_report(erc_json_path: Path | None) -> dict[str, Any]:
+    """Parse KiCad 8/9/10 JSON ERC report into structured violation counts and coordinates."""
+    if erc_json_path is None or not erc_json_path.is_file():
+        return {
+            "present": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "violations": [],
+        }
+
+    data = json.loads(erc_json_path.read_text(encoding="utf-8-sig"))
+    violations: list[dict[str, Any]] = []
+
+    def _collect(raw_list: Any, sheet_name: str) -> None:
+        if not isinstance(raw_list, list):
+            return
+        for v in raw_list:
+            if not isinstance(v, dict):
+                continue
+            sev = str(v.get("severity") or "error").lower()
+            violations.append(
+                {
+                    "type": str(v.get("type") or "erc_violation"),
+                    "severity": sev,
+                    "description": str(v.get("description") or ""),
+                    "at_mm": _extract_pos_mm(v),
+                    "sheet": sheet_name,
+                }
+            )
+
+    for sheet in data.get("sheets") or []:
+        if isinstance(sheet, dict):
+            _collect(sheet.get("violations"), str(sheet.get("path") or "/"))
+    _collect(data.get("violations"), "/")
+
+    error_count = sum(1 for v in violations if v["severity"] == "error")
+    warning_count = sum(1 for v in violations if v["severity"] == "warning")
+    return {
+        "present": True,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "violations": violations,
+    }
+
+
+def parse_drc_report(drc_json_path: Path | None) -> dict[str, Any]:
+    """Parse KiCad 8/9/10 JSON DRC report into violations, parity issues, and unconnected items."""
+    if drc_json_path is None or not drc_json_path.is_file():
+        return {
+            "present": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "unconnected_count": 0,
+            "violations": [],
+            "unconnected_items": [],
+        }
+
+    data = json.loads(drc_json_path.read_text(encoding="utf-8-sig"))
+    violations: list[dict[str, Any]] = []
+    for bucket in ("violations", "schematic_parity"):
+        for v in data.get(bucket) or []:
+            if not isinstance(v, dict):
+                continue
+            sev = str(v.get("severity") or "error").lower()
+            violations.append(
+                {
+                    "source_bucket": bucket,
+                    "type": str(v.get("type") or "drc_violation"),
+                    "severity": sev,
+                    "description": str(v.get("description") or ""),
+                    "at_mm": _extract_pos_mm(v),
+                }
+            )
+
+    unconnected_items: list[dict[str, Any]] = []
+    for item in data.get("unconnected_items") or []:
+        if isinstance(item, dict):
+            unconnected_items.append(
+                {
+                    "type": str(item.get("type") or "unconnected"),
+                    "description": str(item.get("description") or "unconnected item"),
+                    "at_mm": _extract_pos_mm(item),
+                }
+            )
+        else:
+            unconnected_items.append(
+                {
+                    "type": "unconnected",
+                    "description": str(item),
+                    "at_mm": None,
+                }
+            )
+
+    error_count = sum(1 for v in violations if v["severity"] == "error")
+    warning_count = sum(1 for v in violations if v["severity"] == "warning")
+    return {
+        "present": True,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "unconnected_count": len(unconnected_items),
+        "violations": violations,
+        "unconnected_items": unconnected_items,
+    }
+
+
+def _count_si_findings(si_report: dict[str, Any] | None) -> tuple[int, int, int]:
+    if not si_report:
+        return 0, 0, 0
+    catalog = si_report.get("rule_catalog") or {}
+    findings_dict = si_report.get("findings") or {}
+    errors = 0
+    warnings = 0
+    for rule_id, meta in catalog.items():
+        cat = meta.get("category")
+        sev = str(meta.get("severity") or "warning").lower()
+        count = len(findings_dict.get(cat) or []) if cat else 0
+        if sev == "error":
+            errors += count
+        else:
+            warnings += count
+    waived = int((si_report.get("summary") or {}).get("waived_count", 0))
+    return errors, warnings, waived
+
+
+def evaluate_iron_laws(
+    *,
+    erc_report: dict[str, Any],
+    drc_report: dict[str, Any],
+    connectivity: dict[str, Any],
+    diy_errors: list[str],
+    si_report: dict[str, Any] | None,
+    require_routed: bool,
+    si_strict: bool,
+    kicad_cli_used: bool,
+    pcb_only: bool,
+    symbol_fallbacks: list[str],
+) -> dict[str, Any]:
+    """Evaluate the 4 automated Iron Laws for KiCad Hybrid Designer acceptance."""
+    erc_skipped = (not kicad_cli_used) or pcb_only or (not erc_report.get("present"))
+    erc_ok = (True if pcb_only else (not erc_skipped and erc_report["error_count"] == 0))
+
+    drc_skipped = (not kicad_cli_used) or (not drc_report.get("present"))
+    drc_ok = (not drc_skipped) and (drc_report["error_count"] == 0) and (len(diy_errors) == 0)
+
+    ast_incomplete = len(connectivity.get("incomplete_nets") or [])
+    ast_shorts = len(connectivity.get("same_layer_shorts") or [])
+    drc_unconn = drc_report["unconnected_count"] if drc_report.get("present") else None
+
+    if require_routed:
+        routed_ok = (
+            (ast_incomplete == 0)
+            and (ast_shorts == 0)
+            and (True if drc_unconn is None else drc_unconn == 0)
+        )
+    else:
+        routed_ok = ast_shorts == 0
+
+    si_errs, si_warns, si_waived = _count_si_findings(si_report)
+    si_ok = (si_errs == 0) and ((not si_strict) or si_warns == 0)
+
+    offline_ok = (
+        (len(diy_errors) == 0)
+        and (ast_shorts == 0)
+        and ((not require_routed) or ast_incomplete == 0)
+        and si_ok
+    )
+
+    if not kicad_cli_used:
+        all_passed = False
+        status = "partial_no_kicad" if offline_ok else "failed"
+    else:
+        all_passed = bool(erc_ok and routed_ok and drc_ok and si_ok)
+        status = "passed" if all_passed else "failed"
+
+    return {
+        "erc_zero_errors": {
+            "passed": erc_ok if kicad_cli_used else (True if pcb_only else None),
+            "skipped": erc_skipped,
+            "error_count": erc_report["error_count"],
+            "warning_count": erc_report["warning_count"],
+            "symbol_fallbacks": list(symbol_fallbacks),
+        },
+        "routed_100_percent": {
+            "passed": routed_ok,
+            "require_routed": require_routed,
+            "drc_unconnected_count": drc_unconn,
+            "ast_incomplete_nets": ast_incomplete,
+            "same_layer_shorts": ast_shorts,
+        },
+        "drc_zero_errors": {
+            "passed": drc_ok if kicad_cli_used else (len(diy_errors) == 0),
+            "skipped": drc_skipped,
+            "error_count": drc_report["error_count"],
+            "diy_guardrail_errors": len(diy_errors),
+        },
+        "si_emc_zero_unwaived": {
+            "passed": si_ok,
+            "si_strict": si_strict,
+            "unwaived_errors": si_errs,
+            "unwaived_warnings": si_warns,
+            "waived_count": si_waived,
+        },
+        "all_passed": all_passed,
+        "status": status,
+    }
+
+
+def build_repair_suggestions(
+    *,
+    deep_validation: dict[str, Any] | None,
+    erc_report: dict[str, Any],
+    drc_report: dict[str, Any],
+    connectivity: dict[str, Any],
+    diy_errors: list[str],
+    si_report: dict[str, Any] | None,
+    fab_mode: str,
+    freerouting_skipped: bool = False,
+) -> list[dict[str, Any]]:
+    """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
+    suggestions: list[dict[str, Any]] = []
+
+    if deep_validation:
+        for err in deep_validation.get("errors") or []:
+            suggestions.append(
+                {
+                    "priority": "high",
+                    "source": "deep_validate",
+                    "code": str(err.get("rule_id") or "VAL-ERR"),
+                    "at_mm": None,
+                    "target": str(err.get("ref") or ""),
+                    "message": str(err.get("message") or ""),
+                    "suggested_action": "Fix component pins, footprint pad mapping, or DIY package size in design.json.",
+                }
+            )
+
+    for v in erc_report.get("violations") or []:
+        if v["severity"] != "error":
+            continue
+        vtype = v["type"]
+        action = "Inspect schematic pin electrical type and net connectivity in design.json / .kicad_sch."
+        if "power_pin_not_driven" in vtype:
+            action = "Verify power rail driver pin or ensure local KiCad power:PWR_FLAG symbol is resolved."
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "erc",
+                "code": vtype,
+                "at_mm": v.get("at_mm"),
+                "target": v.get("sheet") or "/",
+                "message": v.get("description") or vtype,
+                "suggested_action": action,
+            }
+        )
+
+    for v in drc_report.get("violations") or []:
+        if v["severity"] != "error":
+            continue
+        vtype = v["type"]
+        action = "Adjust trace geometry, clearance, or component pose in design.json / KiCad MCP."
+        if "clearance" in vtype or "short" in vtype:
+            action = "Increase spacing between copper items, shift corridor_offset_mm, or lock fixed parts and re-route."
+        elif "width" in vtype:
+            action = "Increase trace width_mm or NetClass width in calc_impedance.py / design.json."
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "drc",
+                "code": vtype,
+                "at_mm": v.get("at_mm"),
+                "target": "",
+                "message": v.get("description") or vtype,
+                "suggested_action": action,
+            }
+        )
+
+    unfilled_nets = {z["net"]: z for z in (connectivity.get("unfilled_pour_zones") or [])}
+    for net_info in connectivity.get("incomplete_nets") or []:
+        net = net_info["net"]
+        anchor = net_info["islands"][0]["anchor_mm"] if net_info.get("islands") else None
+        if net in unfilled_nets:
+            action = (
+                f"Net '{net}' has an unfilled pour zone ({unfilled_nets[net]['layer']}). "
+                "Run KiCad MCP refill_zones or press 'B' in KiCad PCB Editor, or add explicit copper routes."
+            )
+        elif fab_mode == "diy-water-wash":
+            action = (
+                f"Add declarative route/bus on B.Cu, assign axial free_bridge_refs, or add a JMP* jumper for '{net}'."
+            )
+        elif freerouting_skipped:
+            action = (
+                f"Install Java 17+ & freerouting.jar (or import exported .dsn in KiCad/FreeRouting GUI) to route '{net}'."
+            )
+        else:
+            action = f"Add declarative route/bus or increase FreeRouting max_passes for '{net}'."
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "connectivity",
+                "code": "INCOMPLETE_NET",
+                "at_mm": anchor,
+                "target": net,
+                "message": f"Net '{net}' split into {net_info['islands_count']} copper islands (min_gap={net_info['min_gap_mm']} mm).",
+                "suggested_action": action,
+            }
+        )
+
+    if not (connectivity.get("incomplete_nets") or []) and drc_report.get("unconnected_items"):
+        for item in drc_report["unconnected_items"][:10]:
+            suggestions.append(
+                {
+                    "priority": "high",
+                    "source": "drc",
+                    "code": "UNCONNECTED_ITEM",
+                    "at_mm": item.get("at_mm"),
+                    "target": "",
+                    "message": item.get("description") or "Unconnected item reported by KiCad DRC",
+                    "suggested_action": "Route missing connection or refill copper zones (KiCad MCP refill_zones / GUI 'B').",
+                }
+            )
+
+    for short in connectivity.get("same_layer_shorts") or []:
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "connectivity",
+                "code": "SAME_LAYER_SHORT",
+                "at_mm": short.get("at_mm"),
+                "target": f"{short['net_a']} / {short['net_b']}",
+                "message": f"Same-layer copper crossing between '{short['net_a']}' and '{short['net_b']}' on {short['layer']}.",
+                "suggested_action": "Reroute one net via corridor_offset_mm, another copper layer, or a DIY top-side JMP* jumper.",
+            }
+        )
+
+    for derr in diy_errors:
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "diy_guardrail",
+                "code": "DIY_SINGLE_SIDED",
+                "at_mm": None,
+                "target": "B.Cu",
+                "message": derr,
+                "suggested_action": "Keep all tracks/zones strictly on B.Cu, remove vias, and maintain >= 0.8 mm trace width.",
+            }
+        )
+
+    if si_report:
+        findings = si_report.get("findings") or {}
+        for item in findings.get("acute_or_90deg_bends") or []:
+            suggestions.append(
+                {
+                    "priority": "medium",
+                    "source": "si_emc",
+                    "code": "SI-001",
+                    "at_mm": item.get("at_mm"),
+                    "target": str(item.get("net") or ""),
+                    "message": f"Sharp {item.get('angle_deg')} deg bend on net '{item.get('net')}' ({item.get('layer')}).",
+                    "suggested_action": "Enable routing.polish_45deg=true (or run polish_routes.py) / unlock locked 90-deg segments.",
+                }
+            )
+        for item in findings.get("diff_pair_skew_warnings") or []:
+            suggestions.append(
+                {
+                    "priority": "high",
+                    "source": "si_emc",
+                    "code": "SI-002",
+                    "at_mm": None,
+                    "target": str(item.get("pair") or ""),
+                    "message": f"Diff pair '{item.get('pair')}' skew {item.get('skew_mm')} mm > {item.get('limit_mm')} mm.",
+                    "suggested_action": "Length-match P/N traces in design.json routes or via KiCad interactive length tuning.",
+                }
+            )
+        for item in findings.get("missing_return_vias") or []:
+            suggestions.append(
+                {
+                    "priority": "medium",
+                    "source": "si_emc",
+                    "code": "SI-003",
+                    "at_mm": item.get("via_at_mm"),
+                    "target": str(item.get("net") or ""),
+                    "message": f"HS via on '{item.get('net')}' lacks GND return via within {item.get('limit_mm')} mm.",
+                    "suggested_action": "Place a GND stitching via within 2.0 mm of the signal via.",
+                }
+            )
+        for item in findings.get("far_decoupling_caps") or []:
+            suggestions.append(
+                {
+                    "priority": "medium",
+                    "source": "si_emc",
+                    "code": "SI-004",
+                    "at_mm": None,
+                    "target": str(item.get("cap") or ""),
+                    "message": (
+                        f"Decoupling cap '{item.get('cap')}' is {item.get('pad_dist_mm')} mm from "
+                        f"'{item.get('nearest_ic')}' (> {item.get('limit_mm')} mm)."
+                    ),
+                    "suggested_action": (
+                        f"Add placement.groups for '{item.get('nearest_ic')}' -> ['{item.get('cap')}'], "
+                        "or add a justified waiver in verification.waivers if it is a power-entry cap."
+                    ),
+                }
+            )
+        for item in findings.get("keepout_intrusions") or []:
+            suggestions.append(
+                {
+                    "priority": "high",
+                    "source": "si_emc",
+                    "code": "SI-005",
+                    "at_mm": None,
+                    "target": str(item.get("zone_name") or item.get("net") or ""),
+                    "message": f"Copper trace on '{item.get('net')}' ({item.get('layer')}) enters keepout.",
+                    "suggested_action": "Adjust corridor_offset_mm / waypoints_mm or reroute around the keepout zone.",
+                }
+            )
+        for item in findings.get("diff_pair_vias") or []:
+            suggestions.append(
+                {
+                    "priority": "high",
+                    "source": "si_emc",
+                    "code": "SI-006",
+                    "at_mm": item.get("via_at_mm"),
+                    "target": str(item.get("pair") or item.get("net") or ""),
+                    "message": f"Differential pair '{item.get('pair')}' uses via on '{item.get('net')}'.",
+                    "suggested_action": "Keep differential pair on a single reference layer or add a justified waiver.",
+                }
+            )
+
+    return suggestions
+
+
+__all__ = [
+    "build_repair_suggestions",
+    "evaluate_iron_laws",
+    "parse_drc_report",
+    "parse_erc_report",
+]

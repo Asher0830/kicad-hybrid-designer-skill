@@ -1,33 +1,51 @@
 ---
 name: kicad-hybrid-designer
 description: >-
-  Generate, place, audit, and verify KiCad 8/9/10 PCBs and schematics—covering stackup impedance
-  calculation, custom DRC rules, pre-flight verification, and optional JLCPCB/DIY fabrication
-  exports. Use whenever the user mentions KiCad, PCB layout, JLCPCB/LCSC, controlled impedance,
-  DRC/ERC, FreeRouting, or DIY etched boards.
+  Generate, place, route, audit, and verify KiCad 8/9/10 PCBs and schematics—covering stackup
+  impedance calculation, custom DRC rules, one-command closed-loop verification, and lightweight
+  JLCPCB/DIY fabrication packs. Use whenever the user mentions KiCad, PCB layout, JLCPCB/LCSC,
+  controlled impedance, DRC/ERC, FreeRouting, or DIY etched boards.
 ---
 
 # Hybrid KiCad Designer (`kicad-hybrid-designer`)
 
-Combine **Code-as-EDA (Python stdlib)** + **Optional KiCad MCP (`mixelpixx/KiCAD-MCP-Server`, MIT — downloaded on demand)** + **Custom `.kicad_dru` / FreeRouting** + **`kicad-cli` + Static SI/EMC Audit**.
+A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining **Python stdlib deterministic engines** + **Silently Detected Optional KiCad MCP (`mixelpixx/KiCAD-MCP-Server`)** + **`kicad-cli` + Static SI/EMC Audit**.
 
 > All `python ./scripts/...` commands below assume your working directory is the root of this `kicad-hybrid-designer` skill folder (or prefix with `<SKILL_DIR>/scripts/...`).
 
-## When NOT to Use
+## When NOT to Use (Scope Guardrails)
 
 - **Circuit simulation / SPICE analysis** (transient waveforms, Bode plots, analog bias design) — use a circuit simulator or analog design skill first.
-- **Pure schematic-only capture** without PCB layout, stackup rules, or fabrication deliverables.
 - **Full-wave 3D EM / > 6 GHz RF & microwave cavities** — `calc_impedance.py` uses closed-form microstrip/CBCPWG approximations, not a 3D field solver.
-- **Rigid-flex / complex 3D mechanical bend envelopes** — placement and outline heuristics assume planar rigid PCBs.
+- **BGA / large FPGA (> 256-ball) auto-design** — audit existing `.kicad_pcb` files only; do not attempt automated BGA fanout.
+- **Panelization or rigid-flex 3D mechanical bend envelopes** — use KiKit/KiBot for panelization; placement heuristics assume planar rigid PCBs.
+
+## Core Skill + Optional MCP Add-on (Silent Dispatch Matrix)
+
+Do **not** interrupt the user with pre-flight MCP installation prompts. Silently detect whether the `kicad` MCP server is connected in your current tool environment and route tasks accordingly:
+
+| Task Category | Primary Tool (Always Available) | Optional `kicad` MCP (Use Silently if Online) | Fallback When MCP Is Offline |
+| :--- | :--- | :--- | :--- |
+| **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | — | Pure Python stdlib |
+| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | — | Official `.kicad_sym`/`.kicad_mod` or parametric fallback |
+| **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Surgical `move_component` / `rotate_component` tweaks | Deterministic FD/SA/GA + 0-overlap legalization |
+| **Corridor / Bus / 45° Polish / FreeRouting** | `scripts/route_corridor.py`, `polish_routes.py`, `route_freerouting.py` | Interactive manual trace nudges | `.dsn` export for KiCad GUI / manual routing |
+| **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Live JLCPCB/LCSC stock & Basic-part lookup | Ask user or fill `lcsc` manually in `design.json` |
+| **Copper Pour Refill (`filled_polygon`)** | Declarative `pours` in `design.json` | `refill_zones` | Remind user to press `B` in KiCad PCB Editor before export |
+| **Closed-Loop Gate & Fab Packs** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py` | Live GUI inspection | Headless `kicad-cli` + AST connectivity + SI/EMC audit |
+| **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | — | Pure AST diff preserving poses & copper |
+
+*(Only run `python ./scripts/setup_kicad_mcp.py --check` / `--install --dry-run` if the user explicitly asks to install or troubleshoot the optional KiCad MCP add-on.)*
 
 ## Scenario Router (Pick Mode Before Designing)
 
-| Scenario | Recommended Stackup | `.kicad_dru` Template | Reference Guide | Gate Command Mode |
+| Scenario | Recommended Stackup | `.kicad_dru` Template | Reference Guide | Gate / Pipeline Mode |
 | :--- | :--- | :--- | :--- | :--- |
 | **DIY Single-Sided Water-Wash** | 1-Layer `B.Cu` + top jumpers | [diy_water_wash.kicad_dru](./resources/diy_water_wash.kicad_dru) | [diy_water_wash_rules.md](./references/diy_water_wash_rules.md) | `--mode diy-water-wash` |
-| **Standard 2-Layer JLCPCB SMT** | 2-Layer (`F.Cu` sig / `B.Cu` GND pour) | (use `calc_impedance.py --emit-dru`) | [jlcpcb_smt_rules.md](./references/jlcpcb_smt_rules.md) | `--mode jlcpcb-2l` |
-| **High-Speed / USB / ETH / RF** | 4-Layer (`Sig / GND / PWR / Sig`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-4l-highspeed --si-audit` |
-| **Motor Driver / SMPS Buck** | 2 or 4-Layer (Star Ground) | [power_motor_emc.kicad_dru](./resources/power_motor_emc.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode power-motor-emc --si-audit` |
+| **Standard 2-Layer JLCPCB SMT** | 2-Layer (`F.Cu` sig / `B.Cu` GND pour) | (generated via `calc_impedance.py --emit-dru`) | [jlcpcb_smt_rules.md](./references/jlcpcb_smt_rules.md) | `--mode jlcpcb-2l` |
+| **4-Layer High-Speed / USB / ETH / RF** | 4-Layer (`Sig / GND / PWR / Sig`, `jlc-4l-3313`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-4l-highspeed` |
+| **6-Layer High-Speed (`JLC06161H-3313`)** | 6-Layer (`jlc-6l-3313`, auto `SI-006`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-6l-highspeed` |
+| **Motor Driver / SMPS Buck** | 2 or 4-Layer (Star Ground) | [power_motor_emc.kicad_dru](./resources/power_motor_emc.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode power-motor-emc` |
 
 ## Canonical NetClass Contract (Single Source of Truth)
 
@@ -45,57 +63,55 @@ All `.kicad_dru` templates, `calc_impedance.py --emit-dru`, `scaffold_kicad.py`,
 | `SPI` | Synchronous high-speed serial buses | `SPI_CLK`/`SCK`, `MOSI`, `MISO`, `QSPI_*`; `3W` clearance |
 | `LOGIC` | Sensitive low-voltage digital logic | `3V3` MCU/sensor signals isolated from `POWER`/switching/motor nodes |
 
-## Pre-flight — Optional KiCad MCP Detection & On-Demand Install
+## AI Spec-Builder & Topology Guidance
 
-This skill intentionally ships **zero bundled MCP server source code** so it stays lightweight, zero-dependency, and portable.
+1. **Interview & Build `design.json` (Contract v2)** ([contract.schema.json](./resources/contract.schema.json)):
+   - Confirm board dimensions, layer count (`1 | 2 | 4 | 6`), `fab.mode`, `power_current_a`, `components` (prefer real KiCad `Lib:Footprint` + `Lib:Symbol`, optional `lcsc`/`mpn`/`datasheet`, explicit `nc` pins), `mounting_holes`, `keepouts` (RF antennas), `pours`, and `placement.groups` (decoupling caps within `4–6 mm` of ICs).
+   - If the user has not locked board-edge connectors, antennas, or mechanical parts, set `"locked": true` on those parts before placement.
+2. **Pin-Swapping & DIY Free-Bridge Topology** ([compact_planar_routing.md](./references/compact_planar_routing.md)):
+   - Order swappable MCU GPIOs to match target headers top-to-bottom / left-to-right to cut crossings before routing.
+   - For single-sided DIY boards (`diy-water-wash`), keep all copper strictly on `B.Cu`, include a `JP_5V_CHECK` isolation header, route through `2.54 mm` / `10.16 mm` THT belly gaps, and use orthogonal axial `free_bridge_refs` (or `JMP*` wire jumpers) over `buses` instead of extra jumper wires.
+3. **Standalone Impedance & Rules Preview** (optional before full pipeline):
+   ```bash
+   python ./scripts/calc_impedance.py \
+     --stackup jlc-4l-3313 --mode microstrip --coplanar-gap-mm 0.2 \
+     --solder-mask-thickness-mm 0.025 --solder-mask-er 3.5 \
+     --z0 50 --zdiff 90 --current-a 5.0 --temp-rise-c 20 --emit-dru path/to/board.kicad_dru
+   ```
 
-- When first installing/activating this skill—or before **Stage 3** interactive layout, `refill_zones`, and JLCPCB/LCSC parts lookup—check whether the `kicad` MCP server is connected in the current environment.
-- If **not connected**, **ask the user** before downloading anything externally:
-  1. **Install pinned upstream KiCad MCP on demand**: Run `python ./scripts/setup_kicad_mcp.py --check` first, preview the exact commands with `--install --dry-run`, then upon user confirmation run `python ./scripts/setup_kicad_mcp.py --install --yes` to clone & build the reviewed [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) release (`v2.9.0`, MIT License; override with `--ref`) outside this skill folder and emit the `.mcp.json` entry (use `--update --yes` later when ready to update).
-  2. **Continue in standalone offline mode**: Skip MCP completely and run Stages 1–4 using only the built-in Python stdlib scripts + `kicad-cli`.
+## Closed-Loop Workflow (`run_pipeline.py`) & Post-Design ECO
 
-## 4-Stage Engineering Workflow
+### 1. Run One-Command Closed-Loop Pipeline
 
-### Stage 1 — Stackup Impedance & Rules Setup
-For controlled impedance (`50Ω` `RF_50` microstrip or CBCPWG, `90Ω` `USB_DIFF`, `100Ω` `ETH_DIFF`, generic `DIFF_PAIR`) or high-current `POWER` traces, compute exact widths first (including solder-mask `Δεeff` loading) and optionally emit `.kicad_dru`:
 ```bash
-python ./scripts/calc_impedance.py \
-  --stackup jlc-4l-3313 --mode microstrip --coplanar-gap-mm 0.2 \
-  --solder-mask-thickness-mm 0.025 --solder-mask-er 3.5 \
-  --z0 50 --zdiff 90 --current-a 5.0 --temp-rise-c 20 --emit-dru path/to/board.kicad_dru
+python ./scripts/run_pipeline.py \
+  --spec path/to/design.json \
+  --out-dir path/to/project_build \
+  --export-dir path/to/fab_pack
 ```
-- `--mode {microstrip,cpwg}` (default `microstrip`; `cpwg` selects conductor-backed coplanar waveguide with `--coplanar-gap-mm`, default `0.2` mm).
-- `--solder-mask-thickness-mm` (default `0.025` mm; set `0.0` for uncoated) & `--solder-mask-er` (default `3.5`).
-- `--emit-dru <path>` writes custom DRC rules using the canonical `RF_50`, `DIFF_PAIR`, and `POWER` NetClasses.
-Copy the matching `.kicad_dru` from `resources/` next to `<board>.kicad_pcb` (`<board>.kicad_dru`) so `kicad-cli pcb drc` enforces 3W crosstalk, diff-pair skew, RF keepouts, and power clearances automatically.
 
-### Stage 2 — Baseline Generation & Multi-Algorithm Placement Optimization
-Validate the JSON Hardware Contract against [contract.schema.json](./resources/contract.schema.json) first (`--validate`), then generate baseline `.kicad_sch` and `.kicad_pcb` using `scaffold_kicad.py` (guarantees 0 pinout errors, exact mechanical mounting holes, and clean Git diffs).
-For compact layouts, shortest total wirelength, and minimal jumpers on single-sided boards, benchmark **Force-Directed**, **Simulated Annealing**, and **Genetic Algorithm** against the baseline (`--dry-run` previews deltas without modifying files; `--seed` ensures reproducibility; in-place `--out-pcb` automatically saves a `.bak` backup unless `--no-backup` is passed — see [compact_planar_routing.md](./references/compact_planar_routing.md)):
-```bash
-python ./scripts/scaffold_kicad.py --contract path/to/contract.json --validate
-python ./scripts/scaffold_kicad.py \
-  --contract path/to/contract.json --out-dir path/to/project
-python ./scripts/optimize_placement.py \
-  --pcb path/to/project/board.kicad_pcb --mode zero-jumper --seed 42 \
-  --lock J_PWR,H1,H2,H3,H4 \
-  --out-pcb path/to/project/board.placed.kicad_pcb
-```
-> **Placement Non-Goals**: `optimize_placement.py` optimizes HPWL, rat's-nest crossings, bounding-box area, and same-side Courtyard overlap. It does **not** enforce decoupling capacitor proximity, RF keepouts, thermal copper spreading, or high-voltage creepage — lock critical components (`U*`, RF modules, SMPS loops, bypass caps) with `--lock`.
+- **First run**: Runs `--validate --deep` (Pin-to-Pad + beginner subcircuit checks) → computes impedance/DRU/PRO → scaffolds `.kicad_sch`/`.kicad_pcb` (official single-unit `.kicad_sym` + `PWR_FLAG`) → runs `optimize_placement.py` (keepout + proximity groups + 0-overlap legalization) → executes Stage 3 routing (`corridor` / `freerouting` / `auto`) + 45° chamfer polish → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB or DIY fab pack only when all 4 pass.
+- **Subsequent runs on the same `--out-dir`**: Automatically runs **Forward ECO** (`sync_eco.py`), preserving existing component coordinates, locks, and surviving copper tracks/vias/pours.
 
-### Stage 3 — Interactive Routing, FreeRouting & Parts Lookup
-- **KiCad MCP (`kicad` server — optional)**: Use for surgical footprint nudges, copper pours (`refill_zones`), live IPC inspection (`Preferences -> Plugins -> Enable KiCad API` in KiCad 10), and JLCPCB/LCSC Basic-vs-Extended parts search. Compatible with [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (MIT) and [`Konnect-EDA`](https://github.com/Orchis-ai-LLC/Konnect-EDA). Degrade gracefully to Python scripts if MCP is offline or declined.
-- **Dense Boards (FreeRouting Hybrid)**: Lock critical SMPS hot-loops, crystals, RF feeds, and diff pairs first, then delegate remaining GPIO/bus nets via Specctra `.dsn`/`.ses` — see [freerouting_workflow.md](./references/freerouting_workflow.md).
+### 2. AI Automated Repair Loop (`pipeline_report.json`)
 
-### Stage 4 — Pre-Flight Verification & Static SI/EMC Audit
-Run `kicad_gate.py` before finishing, and report all ERC/DRC results, active SI/EMC findings, and any documented `--waive` rationales to the user (`--export-dir` is optional—add it when ready to emit Gerber/Drill/BOM/CPL or DIY etch PDFs):
-```bash
-python ./scripts/kicad_gate.py \
-  --sch path/to/board.kicad_sch \
-  --pcb path/to/board.kicad_pcb \
-  --mode diy-water-wash \
-  --si-audit \
-  --report-dir path/to/reports
-```
-- `audit_si_emc.py` tags every finding with `rule_id` (`SI-001`..`SI-005`), `severity`, and `basis` (IPC-2221, USB/IEEE skew, $\lambda/10$ return vias, PI decoupling, keepout), and supports `--waive <waivers.json>` or `--waive-rule RULE_ID[@TARGET]:REASON` (every waiver **must** include a non-empty `reason` and is recorded in `si_emc_audit.json`).
-- **Important**: Passing ERC/DRC and static SI/EMC heuristics does **not** guarantee a bug-free or EMI-compliant board; always review generated schematics, waivers, and critical nets before fabrication.
+When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.json`:
+- **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`).
+- **`repair_suggestions`**: Read exact `[x, y]` coordinates and suggested actions:
+  - Adjust `placement.groups`, `locked`, `routes`, `buses` (`corridor_offset_mm`, `free_bridge_refs`), or `JMP*` in `design.json`.
+  - If `unfilled_pour_zones` blocks connectivity, invoke MCP `refill_zones` (or ask user to press `B` in KiCad GUI).
+  - Add justified waivers (`rule_id`, optional `target`, non-empty `reason`) in `design.json` `verification.waivers` when physically warranted.
+- Re-run `run_pipeline.py` — Forward ECO updates only the changed items without wiping existing layout or routing.
+
+### 3. Post-Design Bidirectional ECO
+
+- After the user or MCP adjusts components/outlines/keepouts in KiCad GUI, pull changes back into `design.json`:
+  ```bash
+  python ./scripts/sync_eco.py --direction reverse --spec design.json --pcb path/to/board.kicad_pcb
+  ```
+- After editing `design.json`, run `run_pipeline.py` (or `sync_eco.py --direction forward`) to apply incremental updates cleanly.
+
+## Acceptance Criteria & Limitations
+
+- See [docs/acceptance.md](./docs/acceptance.md) for the **4 Automated Iron Laws**, generic fallback symbol ERC limitations, ESP32 reference board comparison benchmarks, and documented failure/`--lock` intervention cases.
+- Passing ERC/DRC and static `SI-001`..`SI-006` heuristics does **not** replace human sign-off on critical power loops, high-voltage creepage, thermal copper spreading, or RF impedance before fabrication.

@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.2-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.3-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 
@@ -11,17 +11,17 @@
 給 KiCad 8 / 9 / 10 用的純 Python（無外部套件）輔助腳本與 Agent Skill。
 
 主要做三件事：
-1. **半自動擺件**：鎖住連接器與螺絲孔，用演算法排剩下的零件、減少線長和交叉。
-2. **靜態 SI / EMC 體檢**：檢查 90° 轉角、差動對等長（含圓弧）、回流孔、退耦距離與天線禁區。
-3. **DIY 單面水洗板防呆**：抓 `F.Cu` 誤畫、線寬下限，並匯出鏡像 `B.Cu` 曝光底片 PDF。
+1. **一鍵閉環開板到製造包**：從 `design.json`（Contract v2）出發，自動判斷首次開板或增量 ECO、無重疊擺件、走廊／FreeRouting 佈線，並強制通過 **4 大自動化鐵律**（`ERC=0`、未連線`=0`、`DRC=0`、`SI/EMC=0` 未豁免錯誤）才輸出 JLCPCB 或 DIY 製造包。
+2. **約束感知擺件與雙向 ECO 同步**：鎖住連接器與螺絲孔、把退耦電容拉近 IC、避開 PCB 原生禁區，並可在 `design.json` ↔ KiCad 之間雙向增量同步而不洗掉既有銅線。
+3. **靜態 SI / EMC 與 DIY 單面水洗防呆**：檢查銳角／90° 轉角（含 45° 自動倒角）、差動對等長與過孔、回流孔、退耦距離、禁區入侵，以及單面 `F.Cu`/過孔誤畫。
 
-> 通過腳本檢查不代表板子沒問題或能直接量產，重要訊號與電源迴路還是要自己看過。
+> 通過腳本檢查不代表板子沒問題或能直接量產—詳細驗收邊界與失敗介入案例見 [docs/acceptance.md](./docs/acceptance.md)。
 
 ---
 
 ## 安裝方式
 
-**環境需求**：Python 3.10+（純標準庫，不需 `pip install`）。只有執行 `kicad_gate.py`（ERC/DRC/出圖）時才需要本機安裝 **KiCad 8 / 9 / 10**。
+**環境需求**：Python 3.10+（純標準庫，不需 `pip install`）。執行即時 ERC/DRC 與出圖（`kicad_gate.py` / `run_pipeline.py`）時需本機安裝 **KiCad 8 / 9 / 10**。
 
 **當作 Agent Skill 安裝**（clone 到對應的 skills 目錄讓 AI 讀取 `SKILL.md`）：
 
@@ -45,12 +45,27 @@ cd kicad-hybrid-designer-skill
 
 ---
 
-## 直接拿現有 `.kicad_pcb` 跑
+## 一鍵閉環總管（`run_pipeline.py`）
 
-不用裝套件、不用寫設定檔，有 Python 3.10+ 就能用：
+從單一 `design.json`（Contract v2）執行完整閉環——自動判別首次開板或 Forward ECO、產出帶座標修復建議的 `reports/pipeline_report.json`，並在 4 大鐵律全過時匯出輕量製造包：
 
 ```bash
-# 1. 約束感知擺件預覽（不改原檔；--lock 鎖機構件、--group 緊貼約束、--grid-mm 格點對齊）
+# 一鍵實跑已驗證之 ESP32 DIY 單面閉環參考板（4 鐵律全綠 + 輸出 DIY 製造包）
+python ./scripts/run_pipeline.py \
+  --spec ./demo/reference_esp32_closed_loop.json \
+  --out-dir ./_demo_build \
+  --export-dir ./_demo_build/fab
+```
+
+- **JLCPCB 模式**（`jlcpcb`、`jlcpcb-2l`、`jlcpcb-4l-highspeed`、`jlcpcb-6l-highspeed`、`power-motor-emc`）：產出 `gerbers_and_drill.zip`、`jlcpcb_bom.csv`（`Comment,Designator,Footprint,LCSC Part #`）、`jlcpcb_cpl.csv`（`Designator,Mid X,Mid Y,Layer,Rotation`）、`.step` 與原理圖 PDF。
+- **DIY 單面水洗模式**（`diy-water-wash`）：產出 1:1 鏡像 `etch_mirror_B_Cu.pdf`、`.drl` 與鑽孔圖 PDF（`-drl_map.pdf`）、`diy_jumper_list.md` / `.csv`（跳線、`JP_5V_CHECK`、軸向 `Free-Bridge` 清單）與 `.step`。
+
+---
+
+## 直接拿現有 `.kicad_pcb` 跑
+
+```bash
+# 1. 約束感知擺件預覽（--lock 鎖機構件、--group 緊貼約束、--grid-mm 格點對齊）
 python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --group U1:C1,C2:4.0 --grid-mm 0.5 --dry-run
@@ -60,13 +75,13 @@ python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
 
-# 3. 跑靜態 SI/EMC 檢查（自動讀取 PCB 原生 keepout 與 .kicad_pro NetClass；加 --forbid-diff-vias 啟用 SI-006）
+# 3. 跑靜態 SI/EMC 檢查（自動讀取 PCB 原生 keepout 與 .kicad_pro NetClass；--forbid-diff-vias 啟用 SI-006）
 python ./scripts/audit_si_emc.py --pcb board.placed.kicad_pcb --keepout 40,0,60,20
 
-# 4. 跑 KiCad CLI ERC/DRC 與關卡檢查（支援純 --pcb 省略 --sch；加 --require-routed 強制未連線=0）
+# 4. 跑 KiCad CLI ERC/DRC、製造包匯出與關卡檢查（--sch 選填；--require-routed 強制未連線=0）
 python ./scripts/kicad_gate.py \
   --sch board.kicad_sch --pcb board.placed.kicad_pcb \
-  --mode diy-water-wash --si-audit --require-routed --report-dir ./reports
+  --mode diy-water-wash --si-audit --require-routed --report-dir ./reports --export-dir ./fab
 ```
 
 ### 靜態 SI / EMC 審計規則（`audit_si_emc.py`）
@@ -74,72 +89,43 @@ python ./scripts/kicad_gate.py \
 | 規則 ID | 嚴重度 | 檢查內容 | 備註／豁免支援 |
 | :--- | :--- | :--- | :--- |
 | `SI-001` | warning | 銳角／90° 轉角（`<= 92°` 或多叉點 `< 85°`） | 支援 `--waive-rule SI-001[@NET]:理由` |
-| `SI-002` | error | 差動對長度不匹配（含圓弧與過孔 Z 軸長） | 自動讀取 `.kicad_pro` NetClass 過濾一般訊號誤報 |
+| `SI-002` | error | 差動對長度不匹配（含圓弧與過孔 Z 軸長） | 自動讀取 `.kicad_pro` NetClass 過濾誤報 |
 | `SI-003` | warning | 高速過孔周邊缺 `GND` 回流孔 | 預設搜尋半徑 `2.0 mm` |
 | `SI-004` | warning | 退耦電容離 IC 過遠（`> 15.0 mm`） | 自動排除 `>= 4.7 uF` 大容量濾波電容 |
-| `SI-005` | error | 銅線／圓弧闖入禁區 | 支援 `--keepout` 與 `.kicad_pcb` 原生 `(zone (keepout ...))` 多邊形分層 |
-| `SI-006` | warning | 高速差動對打過孔換層（`--forbid-diff-vias`） | Opt-in 啟用；`kicad_gate.py --mode jlcpcb-6l-highspeed` 自動開啟 |
+| `SI-005` | error | 銅線／圓弧闖入禁區 | 支援 `--keepout` 與 `.kicad_pcb` 原生禁區 |
+| `SI-006` | error | 高速差動對打過孔換層（`--forbid-diff-vias`） | `kicad_gate.py --mode jlcpcb-6l-highspeed` 自動開啟 |
 
 ---
 
-## 從 JSON 開板（Contract v2，選用）
-
-想讓 AI 從規格檔直接生出 `.kicad_sch` / `.kicad_pcb` / `.kicad_pro` / `.kicad_dru`，契約格式見 [`resources/contract.schema.json`](./resources/contract.schema.json)：
+## Contract v2、ECO 與 Stage 3 混合走線
 
 ```bash
-# 契約結構 + Pin-to-Pad 一致性 + 新手子電路深度防呆（加 --strict 連 Warning 也攔截）
+# 深度防呆（Schema + Pin-to-Pad + 新手子電路）與 6 層阻抗計算 / 雙向 ECO
 python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate --deep
-python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./demo_out
-
-# 計算 JLCPCB 6 層 JLC06161H-3313 阻抗或直接從 design.json 產出合併規則
 python ./scripts/calc_impedance.py --stackup jlc-6l-3313 --json
-python ./scripts/calc_impedance.py --contract design.json --emit-dru board.kicad_dru --emit-pro board.kicad_pro
-# 雙向 ECO 增量同步（保留既有銅線／過孔／鋪銅與工程規格不洗掉）
 python ./scripts/sync_eco.py --direction reverse --spec design.json --pcb board.placed.kicad_pcb
-python ./scripts/sync_eco.py --direction forward --spec design.json --pcb board.placed.kicad_pcb --diff-json eco_diff.json
-```
 
-- **官方 `.kicad_sym` 單單元符號**：自動掃描本機 KiCad 符號庫、展開 `(extends ...)` 繼承、支援以腳號或符號腳名對映並同步至 PCB 焊盤，且自動補掛 `power:PWR_FLAG` 避免 `power_pin_not_driven` 誤報；遇到多單元符號（`unit > 1`）或本機找不到庫時優雅降級為通用方塊。
-- **約束感知擺件 ＋ 雙向 ECO 同步**：`optimize_placement.py` 會自動避開 `.kicad_pcb` 原生 `(zone (keepout ...))` 禁區、依 `placement.groups`／`--group` 拉近退耦電容與晶振、支援 `--grid-mm` 格點對齊與確定性合法化消除重疊；`sync_eco.py` 支援 `design.json` ↔ KiCad 雙向增量同步而不洗掉既有佈局與走線。
-
----
-
-## Stage 3：混合走線與 45° 幾何後處理
-
-提供三個純標準庫走線腳本，可搭配 Contract v2 或單獨針對現有 `.kicad_pcb` 執行：
-
-```bash
-# 1. 從 design.json 執行確定性走廊／匯流排走線（DRU 間距、DIY free_bridge_refs 檢查、--polish、--dry-run）
-python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --dry-run
+# Stage 3：走廊／匯流排走線 ＋ 45° 倒角後處理 ＋ 選配 FreeRouting 橋接
 python ./scripts/route_corridor.py --spec design.json --pcb board.placed.kicad_pcb --polish --out-pcb board.routed.kicad_pcb
-
-# 2. 45° 幾何後處理（切開共線 T 型接點 ＋ 保護焊盤／過孔／鎖定線／禁區的 45° 倒角，清零 SI-001）
 python ./scripts/polish_routes.py --pcb board.routed.kicad_pcb --chamfer-mm 0.5 --out-pcb board.polished.kicad_pcb
-
-# 3. Specctra .dsn/.ses 轉換與無頭 FreeRouting（需本機 Java 17+ 與外部 freerouting.jar；缺少時自動退回匯出 .dsn）
-python ./scripts/route_freerouting.py --check
-python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --export-dsn board.dsn
 python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --spec design.json --polish --allow-missing
-python ./scripts/route_freerouting.py --pcb board.placed.kicad_pcb --import-ses board.ses --polish
 ```
 
-- **`route_corridor.py`**：依 Contract v2 的 `routes` 與平行無交叉 `buses` 進行走線（支援 DRU／`3w`／`fixed` 間距）、檢查 DIY `free_bridge_refs` 跨線淨空、於 `F.SilkS` 標註 `JMP*` 跳線，並強制單面 `B.Cu` 防呆。
-- **`polish_routes.py`**：先執行 `split_collinear_junctions` 切開共線 T 型接點，再對 `<= 92°` 轉角倒角為 45°，同時保護焊盤端點、過孔、鎖定線段（除非加 `--include-locked`）與禁區。
-- **`route_freerouting.py`**：純 Python 實作 Specctra `.dsn`/`.ses` 轉換（將鎖定銅線標為 `(type protect)` 並保留既有鋪銅），支援呼叫外部 FreeRouting CLI（`--cli-profile auto|v1.9|v2.0`）。
-
 ---
 
-## 限制（不適合什麼情況）
+## 實測基準數據
 
-- 不做 SPICE 電路模擬，也不做 3D 電磁場模擬（> 6 GHz 射頻請用專業場解算器）。
-- `optimize_placement.py` 已支援避開原生禁區與 `placement.groups` 親近約束，但仍**不管**熱分佈散熱銅皮或高壓爬電距離，此類關鍵零件請先用 `--lock` 鎖定。
-- **未打包 GPLv3 FreeRouting 執行檔**：`route_freerouting.py` 需使用本機 **Java 17+** 與使用者自行下載的外部 `freerouting.jar`（缺少時仍會優雅匯出 `.dsn` 供 KiCad GUI 或手動走線接續）。
-- **`route_corridor.py` 定位**：它是確定性走廊／匯流排扇出引擎，專處理平行匯流排與宣告式 `routes`，並非通用迷宮自動走線器（maze router）或 BGA 扇出工具。
-- 4 層高速板與馬達／電源規則只當基本防呆；關鍵功率迴路仍須先手拉鎖定，高速差動對亦建議搭配人工檢視與等長微調（length tuning）。
+### 1. ESP32 單面 DIY 參考板三方對照（`demo/run_comparison.py --seeds 10`）
 
----
+Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli` 實測（`demo/reference_esp32_diy.json`、27 顆元件、10 顆鎖定機構／ESP32／排針、單面 `B.Cu`、`diy_water_wash.kicad_dru`）：
 
-## 擺件速度實測（合成 2-pin SMD 板）
+| 方法 | HPWL (mm) | 交叉數 | 重疊數 | 需跳線數 | KiCad DRC 未連線 | DRC 錯誤 | 耗時 (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 隨機擺件（10 次種子中位數） | 1258.8 | 33 | 0 | 21 | 21 | 12 | 0.10 |
+| 人工基準擺件 | 692.6 | 2 | 0 | 10 | 10 | 0 | 0.00 |
+| `optimize_placement.py`（`zero-jumper`, seed 42） | 686.5 | 1 | 0 | 11 | 11 | 0 | 1.02 |
+
+### 2. 合成 2-Pin SMD 板擺件擴展實測
 
 Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`（含自適應步數與確定性合法化）：
 
@@ -149,18 +135,20 @@ Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`（含自適應步數�
 | 100 | 5.63 s | -84.6% | 1014 → 13 | 27 → 0 |
 | 200 | 13.77 s | -87.9% | 3689 → 43 | 59 → 0 |
 
-> 註：真實開源板實測預計後續補上。
+---
+
+## 限制（不適合什麼情況）
+
+- 不做 SPICE 電路模擬、3D 電磁場模擬（`> 6 GHz`）、BGA 扇出或拼板（Panelization）。
+- `optimize_placement.py` 已支援避開原生禁區與 `placement.groups`，但仍**不管**熱分佈散熱銅皮或高壓爬電距離，關鍵零件請先用 `--lock` 鎖定。
+- **未打包 GPLv3 FreeRouting 執行檔**：`route_freerouting.py` 需使用本機 Java 17+ 與外部 `freerouting.jar`（缺少時自動退回匯出 `.dsn`）。
+- 通用符號降級之 ERC 限制與失敗／`--lock` 介入實例詳見 [docs/acceptance.md](./docs/acceptance.md)。
 
 ---
 
 ## 選配：KiCad MCP
 
-本倉庫沒包任何第三方 MCP 程式碼。需要 GUI 互動或查 LCSC 料號時，可透過腳本另外安裝 [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server)（預設釘在 `v2.9.0`，MIT，執行前會列出指令）：
-
-```bash
-python ./scripts/setup_kicad_mcp.py --check
-python ./scripts/setup_kicad_mcp.py --install --dry-run
-```
+本倉庫沒包任何第三方 MCP 程式碼。當環境已連線 [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server)（`v2.9.0`、MIT）時，Skill 會靜默呼叫它進行 GUI 微調、`refill_zones` 與 LCSC 料號查詢（選配輔助安裝檢查：`python ./scripts/setup_kicad_mcp.py --check`）。
 
 ---
 

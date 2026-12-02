@@ -24,7 +24,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Compile Python sources
-        run: python -m compileall -q scripts tests
+        run: python -m compileall -q scripts tests demo
 
       - name: README quickstart smoke test
         shell: bash
@@ -33,7 +33,8 @@ jobs:
           python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./_ci_demo
           python ./scripts/optimize_placement.py --pcb ./_ci_demo/usb_spi_mcu_2l.kicad_pcb --mode balanced --seed 42 --out-pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
           python ./scripts/audit_si_emc.py --pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
-          rm -rf ./_ci_demo
+          python ./scripts/run_pipeline.py --spec ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./_ci_pipe --skip-kicad-cli --no-require-routed
+          rm -rf ./_ci_demo ./_ci_pipe
 
       - name: Run unittest suite
         run: python -m unittest discover -s tests -v
