@@ -4,6 +4,12 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-02
+
+### Added
+- **Constraint-Aware Placement & Legalization**: Extended `resources/contract.schema.json`, `scripts/_scaffold/contract.py`, `scripts/_placement/`, and `scripts/optimize_placement.py` with native `.kicad_pcb` `(zone (keepout ...))` layer-aware avoidance, `placement.groups` / `--group` edge-to-edge proximity constraints, `--contract`/`--spec`, adaptive solver budgets, deterministic post-processing legalization (`scripts/_placement/legalizer.py`, bringing 200-component benchmark overlaps to `0`), and optional `--grid-mm` grid snapping.
+- **Bidirectional ECO Incremental Sync (`scripts/sync_eco.py`)**: Added `scripts/_eco/` (`forward.py`, `reverse.py`, `common.py`) and `scripts/sync_eco.py` for non-destructive `design.json` → KiCad forward ECO (preserving existing net IDs, unchanged component poses/locks, and surviving-net tracks/arcs/vias/filled pours, with `.bak` backups and `eco_diff.json`) and `.kicad_pcb` → `design.json` reverse ECO (syncing poses, locks, board outline, and keepouts while preserving `fab`/`placement`/`verification`/BOM metadata and 1-layer DIY `board.layers`).
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

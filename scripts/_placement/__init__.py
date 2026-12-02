@@ -9,6 +9,7 @@ from .evaluator import (
     _count_cross_internal,
     _edges_cross_pair,
     _eval_net,
+    _eval_proximity_group,
     _pair_overlap,
     evaluate_state,
 )
@@ -19,6 +20,7 @@ from .geometry import (
     _arc_geometry,
     _chain_polylines,
     _comp_geom,
+    _comp_keepout,
     _comp_outline,
     _dist_point_to_segment,
     _extract_courtyard_primitives,
@@ -33,7 +35,9 @@ from .geometry import (
     _sample_arc_points,
     _segment_intersects_box_liang_barsky,
     _union_side_bboxes,
+    bbox_edge_gap,
     bbox_inside_outlines,
+    bbox_intersects_polygon,
     clamp_to_board,
     comp_bbox,
     comp_side_bboxes,
@@ -41,21 +45,32 @@ from .geometry import (
     pad_world_xy,
     point_in_outlines,
     segments_intersect,
+    snap_to_grid,
 )
+from .legalizer import legalize_placement
 from .problem import _find_fp_node_fallback, apply_placement_to_ast, extract_placement_problem
-from .solvers import run_force_directed, run_genetic_algorithm, run_simulated_annealing
+from .solvers import (
+    adaptive_solver_budget,
+    run_force_directed,
+    run_genetic_algorithm,
+    run_simulated_annealing,
+)
 
 __all__ = [
     "IncrementalEvaluator",
     "IncrementalPlacementEvaluator",
     "MODE_WEIGHTS",
+    "adaptive_solver_budget",
     "apply_placement_to_ast",
+    "bbox_edge_gap",
     "bbox_inside_outlines",
+    "bbox_intersects_polygon",
     "clamp_to_board",
     "comp_bbox",
     "comp_side_bboxes",
     "evaluate_state",
     "extract_placement_problem",
+    "legalize_placement",
     "local_to_board_xy",
     "pad_world_xy",
     "point_in_outlines",
@@ -63,4 +78,5 @@ __all__ = [
     "run_genetic_algorithm",
     "run_simulated_annealing",
     "segments_intersect",
+    "snap_to_grid",
 ]

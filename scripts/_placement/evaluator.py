@@ -6,13 +6,44 @@ import math
 
 from _sexp import is_gnd_name
 
-from .geometry import _comp_geom, _comp_outline, pad_world_xy, segments_intersect
+from .geometry import (
+    _comp_geom,
+    _comp_keepout,
+    _comp_outline,
+    bbox_edge_gap,
+    pad_world_xy,
+    segments_intersect,
+)
 
 MODE_WEIGHTS = {
-    "balanced": {"hpwl": 1.0, "cross": 12.0, "area": 0.08, "overlap": 5000.0},
-    "zero-jumper": {"hpwl": 0.8, "cross": 35.0, "area": 0.03, "overlap": 6000.0},
-    "compact": {"hpwl": 1.2, "cross": 8.0, "area": 0.25, "overlap": 6000.0},
+    "balanced": {"hpwl": 1.0, "cross": 12.0, "area": 0.08, "overlap": 5000.0, "group": 150.0},
+    "zero-jumper": {"hpwl": 0.8, "cross": 35.0, "area": 0.03, "overlap": 6000.0, "group": 150.0},
+    "compact": {"hpwl": 1.2, "cross": 8.0, "area": 0.25, "overlap": 6000.0, "group": 150.0},
 }
+
+
+def _eval_proximity_group(
+    group: dict,
+    bboxes: list[tuple[float, float, float, float]],
+    comps: list[dict],
+) -> tuple[int, float]:
+    """Count excess edge-to-edge gap violations and smooth penalty for a proximity group."""
+    a_idx = group["anchor_idx"]
+    max_dist = group["max_dist_mm"]
+    weight = group.get("weight", 1.0)
+    a_box = bboxes[a_idx]
+    a_locked = comps[a_idx]["locked"]
+    hits = 0
+    pen = 0.0
+    for m_idx in group["member_indices"]:
+        if a_locked and comps[m_idx]["locked"]:
+            continue
+        gap = bbox_edge_gap(a_box, bboxes[m_idx])
+        excess = gap - max_dist
+        if excess > 1e-6:
+            hits += 1
+            pen += weight * (1.0 + excess + 0.1 * excess * excess)
+    return hits, pen
 
 
 def _pair_overlap(
@@ -131,6 +162,8 @@ class IncrementalEvaluator:
         self.comps: list[dict] = problem["components"]
         self.board: tuple[float, float, float, float] = problem["board"]
         self.outline_polygons: list[list[tuple[float, float]]] = problem.get("outline_polygons", [])
+        self.keepout_zones: list[dict] = problem.get("keepout_zones", [])
+        self.proximity_groups: list[dict] = problem.get("proximity_groups", [])
         self.weights = weights
         self.n = len(self.comps)
         self.state: list[tuple[float, float, float]] = list(init_state)
@@ -143,6 +176,13 @@ class IncrementalEvaluator:
                     comp_net_sets[comp_idx].add(net_idx)
         self.comp_nets: list[tuple[int, ...]] = [tuple(sorted(s)) for s in comp_net_sets]
 
+        comp_group_sets: list[set[int]] = [set() for _ in range(self.n)]
+        for g_idx, grp in enumerate(self.proximity_groups):
+            comp_group_sets[grp["anchor_idx"]].add(g_idx)
+            for m_idx in grp["member_indices"]:
+                comp_group_sets[m_idx].add(g_idx)
+        self.comp_groups: list[tuple[int, ...]] = [tuple(sorted(s)) for s in comp_group_sets]
+
         mov = [i for i, c in enumerate(self.comps) if not c["locked"]]
         self.mov_indices: list[int] = mov if mov else list(range(self.n))
         self.mov_set: set[int] = set(self.mov_indices)
@@ -151,6 +191,8 @@ class IncrementalEvaluator:
         self.bboxes: list[tuple[float, float, float, float]] = []
         self.outline_hits: list[int] = []
         self.outline_pens: list[float] = []
+        self.keepout_hits: list[int] = []
+        self.keepout_pens: list[float] = []
         for c, (x, y, r) in zip(self.comps, self.state):
             sb, bb = _comp_geom(c, x, y, r)
             self.side_bboxes.append(sb)
@@ -158,9 +200,23 @@ class IncrementalEvaluator:
             ohit, open_val = _comp_outline(c, bb, self.board, self.outline_polygons)
             self.outline_hits.append(ohit)
             self.outline_pens.append(open_val)
+            khit, kpen_val = _comp_keepout(c, sb, self.keepout_zones)
+            self.keepout_hits.append(khit)
+            self.keepout_pens.append(kpen_val)
 
         self.outline_violations = sum(self.outline_hits)
         self.outline_pen = math.fsum(self.outline_pens)
+        self.keepout_violations = sum(self.keepout_hits)
+        self.keepout_pen = math.fsum(self.keepout_pens)
+
+        self.group_hits: list[int] = []
+        self.group_pens: list[float] = []
+        for grp in self.proximity_groups:
+            ghit, gpen = _eval_proximity_group(grp, self.bboxes, self.comps)
+            self.group_hits.append(ghit)
+            self.group_pens.append(gpen)
+        self.group_violations = sum(self.group_hits)
+        self.group_pen = math.fsum(self.group_pens)
 
         self.active_overlaps: dict[tuple[int, int], float] = {}
         for i in range(self.n):
@@ -195,11 +251,14 @@ class IncrementalEvaluator:
         ev.comps = self.comps
         ev.board = self.board
         ev.outline_polygons = self.outline_polygons
+        ev.keepout_zones = self.keepout_zones
+        ev.proximity_groups = self.proximity_groups
         ev.weights = self.weights
         ev.n = self.n
         ev.state = list(self.state)
         ev.active_nets = self.active_nets
         ev.comp_nets = self.comp_nets
+        ev.comp_groups = self.comp_groups
         ev.mov_indices = self.mov_indices
         ev.mov_set = self.mov_set
         ev.side_bboxes = list(self.side_bboxes)
@@ -208,6 +267,14 @@ class IncrementalEvaluator:
         ev.outline_pens = list(self.outline_pens)
         ev.outline_violations = self.outline_violations
         ev.outline_pen = self.outline_pen
+        ev.keepout_hits = list(self.keepout_hits)
+        ev.keepout_pens = list(self.keepout_pens)
+        ev.keepout_violations = self.keepout_violations
+        ev.keepout_pen = self.keepout_pen
+        ev.group_hits = list(self.group_hits)
+        ev.group_pens = list(self.group_pens)
+        ev.group_violations = self.group_violations
+        ev.group_pen = self.group_pen
         ev.active_overlaps = dict(self.active_overlaps)
         ev.net_hpwl = list(self.net_hpwl)
         ev.net_edges = list(self.net_edges)
@@ -226,10 +293,16 @@ class IncrementalEvaluator:
         old_outline = {k: (self.outline_hits[k], self.outline_pens[k]) for k in effective}
         old_outline_violations = self.outline_violations
         old_outline_pen = self.outline_pen
+        old_keepout = {k: (self.keepout_hits[k], self.keepout_pens[k]) for k in effective}
+        old_keepout_violations = self.keepout_violations
+        old_keepout_pen = self.keepout_pen
+        old_group_violations = self.group_violations
+        old_group_pen = self.group_pen
         old_area = self.area
         old_crossings = self.crossings
 
         dirty_net_set: set[int] = set()
+        dirty_group_set: set[int] = set()
         area_dirty = False
         for k, (nx, ny, nrot) in effective.items():
             self.state[k] = (nx, ny, nrot)
@@ -240,13 +313,29 @@ class IncrementalEvaluator:
             self.outline_violations += ohit - self.outline_hits[k]
             self.outline_hits[k] = ohit
             self.outline_pens[k] = open_val
+            khit, kpen_val = _comp_keepout(self.comps[k], sb, self.keepout_zones)
+            self.keepout_violations += khit - self.keepout_hits[k]
+            self.keepout_hits[k] = khit
+            self.keepout_pens[k] = kpen_val
             dirty_net_set.update(self.comp_nets[k])
+            dirty_group_set.update(self.comp_groups[k])
             if k in self.mov_set:
                 area_dirty = True
 
         self.outline_pen = math.fsum(self.outline_pens)
+        self.keepout_pen = math.fsum(self.keepout_pens)
         if area_dirty:
             self.area = self._compute_area()
+
+        dirty_groups = sorted(dirty_group_set)
+        old_groups = {g_idx: (self.group_hits[g_idx], self.group_pens[g_idx]) for g_idx in dirty_groups}
+        if dirty_groups:
+            for g_idx in dirty_groups:
+                ghit, gpen = _eval_proximity_group(self.proximity_groups[g_idx], self.bboxes, self.comps)
+                self.group_violations += ghit - self.group_hits[g_idx]
+                self.group_hits[g_idx] = ghit
+                self.group_pens[g_idx] = gpen
+            self.group_pen = math.fsum(self.group_pens)
 
         old_overlaps: dict[tuple[int, int], float | None] = {}
         changed_set = set(effective.keys())
@@ -293,6 +382,12 @@ class IncrementalEvaluator:
             "old_outline": old_outline,
             "old_outline_violations": old_outline_violations,
             "old_outline_pen": old_outline_pen,
+            "old_keepout": old_keepout,
+            "old_keepout_violations": old_keepout_violations,
+            "old_keepout_pen": old_keepout_pen,
+            "old_groups": old_groups,
+            "old_group_violations": old_group_violations,
+            "old_group_pen": old_group_pen,
             "old_overlaps": old_overlaps,
             "old_net_hpwl": old_net_hpwl,
             "old_net_edges": old_net_edges,
@@ -314,6 +409,16 @@ class IncrementalEvaluator:
             self.outline_pens[k] = open_val
         self.outline_violations = undo["old_outline_violations"]
         self.outline_pen = undo["old_outline_pen"]
+        for k, (khit, kpen_val) in undo["old_keepout"].items():
+            self.keepout_hits[k] = khit
+            self.keepout_pens[k] = kpen_val
+        self.keepout_violations = undo["old_keepout_violations"]
+        self.keepout_pen = undo["old_keepout_pen"]
+        for g_idx, (ghit, gpen) in undo["old_groups"].items():
+            self.group_hits[g_idx] = ghit
+            self.group_pens[g_idx] = gpen
+        self.group_violations = undo["old_group_violations"]
+        self.group_pen = undo["old_group_pen"]
         for pair, prev in undo["old_overlaps"].items():
             if prev is None:
                 self.active_overlaps.pop(pair, None)
@@ -330,12 +435,21 @@ class IncrementalEvaluator:
         hpwl = math.fsum(self.net_hpwl)
         overlaps = len(self.active_overlaps)
         overlap_pen = math.fsum(self.active_overlaps[k] for k in sorted(self.active_overlaps))
+        group_w = self.weights.get("group", 150.0)
         score = (
             self.weights["hpwl"] * hpwl
             + self.weights["cross"] * self.crossings
             + self.weights["area"] * self.area
             + self.weights["overlap"]
-            * (overlaps + 0.05 * overlap_pen + self.outline_violations + 0.05 * self.outline_pen)
+            * (
+                overlaps
+                + 0.05 * overlap_pen
+                + self.outline_violations
+                + 0.05 * self.outline_pen
+                + self.keepout_violations
+                + 0.05 * self.keepout_pen
+            )
+            + group_w * self.group_pen
         )
         return {
             "hpwl": hpwl,
@@ -345,6 +459,10 @@ class IncrementalEvaluator:
             "overlap_pen": overlap_pen,
             "outline_violations": self.outline_violations,
             "outline_pen": self.outline_pen,
+            "keepout_violations": self.keepout_violations,
+            "keepout_pen": self.keepout_pen,
+            "group_violations": self.group_violations,
+            "group_pen": self.group_pen,
             "score": score,
         }
 
@@ -356,6 +474,8 @@ class IncrementalEvaluator:
             "bbox_area_mm2": round(raw["area"], 1),
             "overlaps": raw["overlaps"],
             "outline_violations": raw["outline_violations"],
+            "keepout_violations": raw["keepout_violations"],
+            "group_violations": raw["group_violations"],
             "score": round(raw["score"], 2),
         }
 
@@ -372,17 +492,23 @@ def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weigh
             "bbox_area_mm2": 0.0,
             "overlaps": 0,
             "outline_violations": 0,
+            "keepout_violations": 0,
+            "group_violations": 0,
             "score": 0.0,
         }
 
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons", [])
+    keepout_zones = problem.get("keepout_zones", [])
+    proximity_groups = problem.get("proximity_groups", [])
     net_pins = problem["net_pins"]
 
     side_bboxes: list[dict[str, tuple[float, float, float, float]]] = []
     bboxes: list[tuple[float, float, float, float]] = []
     outline_hits: list[int] = []
     outline_pens: list[float] = []
+    keepout_hits: list[int] = []
+    keepout_pens: list[float] = []
     for c, (x, y, r) in zip(comps, state):
         sb, bb = _comp_geom(c, x, y, r)
         side_bboxes.append(sb)
@@ -390,9 +516,23 @@ def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weigh
         ohit, open_val = _comp_outline(c, bb, board, outline_polygons)
         outline_hits.append(ohit)
         outline_pens.append(open_val)
+        khit, kpen_val = _comp_keepout(c, sb, keepout_zones)
+        keepout_hits.append(khit)
+        keepout_pens.append(kpen_val)
 
     outline_violations = sum(outline_hits)
     outline_pen = math.fsum(outline_pens)
+    keepout_violations = sum(keepout_hits)
+    keepout_pen = math.fsum(keepout_pens)
+
+    group_hits: list[int] = []
+    group_pens: list[float] = []
+    for grp in proximity_groups:
+        ghit, gpen = _eval_proximity_group(grp, bboxes, comps)
+        group_hits.append(ghit)
+        group_pens.append(gpen)
+    group_violations = sum(group_hits)
+    group_pen = math.fsum(group_pens)
 
     overlaps = 0
     overlap_pens: list[float] = []
@@ -419,11 +559,21 @@ def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weigh
     bbox_h = max(b[3] for b in mov_boxes) - min(b[1] for b in mov_boxes)
     area = bbox_w * bbox_h
 
+    group_w = weights.get("group", 150.0)
     score = (
         weights["hpwl"] * hpwl
         + weights["cross"] * crossings
         + weights["area"] * area
-        + weights["overlap"] * (overlaps + 0.05 * overlap_pen + outline_violations + 0.05 * outline_pen)
+        + weights["overlap"]
+        * (
+            overlaps
+            + 0.05 * overlap_pen
+            + outline_violations
+            + 0.05 * outline_pen
+            + keepout_violations
+            + 0.05 * keepout_pen
+        )
+        + group_w * group_pen
     )
     return {
         "hpwl_mm": round(hpwl, 2),
@@ -431,5 +581,7 @@ def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weigh
         "bbox_area_mm2": round(area, 1),
         "overlaps": overlaps,
         "outline_violations": outline_violations,
+        "keepout_violations": keepout_violations,
+        "group_violations": group_violations,
         "score": round(score, 2),
     }

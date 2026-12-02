@@ -27,8 +27,19 @@ from .geometry import (
 )
 
 
-def extract_placement_problem(pcb_path: Path, lock_refs: set[str]) -> dict:
-    """Parse a .kicad_pcb file into board outline, component courtyards, and net pin map."""
+def _keepout_rule_status(ko_sub: list, key: str) -> str | None:
+    sub = find_sub(ko_sub, key)
+    if sub is not None and len(sub) >= 2:
+        return str(sub[1]).strip().lower()
+    return None
+
+
+def extract_placement_problem(
+    pcb_path: Path,
+    lock_refs: set[str],
+    proximity_groups: list[dict] | None = None,
+) -> dict:
+    """Parse a .kicad_pcb file into board outline, keepouts, component courtyards, and net pin map."""
     root = parse_sexp(pcb_path.read_text(encoding="utf-8", errors="ignore"))
     if not root:
         raise ValueError(f"Empty or invalid PCB S-expression: {pcb_path}")
@@ -38,6 +49,7 @@ def extract_placement_problem(pcb_path: Path, lock_refs: set[str]) -> dict:
     open_polylines: list[list[tuple[float, float]]] = []
     raw_edge_pts: list[tuple[float, float]] = []
     components: list[dict] = []
+    keepout_zones: list[dict] = []
 
     for root_idx, item in enumerate(root):
         if not isinstance(item, list) or not item:
@@ -247,6 +259,68 @@ def extract_placement_problem(pcb_path: Path, lock_refs: set[str]) -> dict:
                     "locked": locked,
                 }
             )
+        elif tag == "zone":
+            ko_sub = find_sub(item, "keepout")
+            if ko_sub is None:
+                continue
+            fp_rule = _keepout_rule_status(ko_sub, "footprints")
+            pad_rule = _keepout_rule_status(ko_sub, "pads")
+            trk_rule = _keepout_rule_status(ko_sub, "tracks")
+            blocks_placement = (
+                fp_rule == "not_allowed"
+                or pad_rule == "not_allowed"
+                or (fp_rule is None and pad_rule is None and trk_rule != "allowed")
+            )
+            if not blocks_placement:
+                continue
+
+            raw_layers: list[str] = []
+            layer_sub = find_sub(item, "layer")
+            if layer_sub and len(layer_sub) >= 2:
+                raw_layers.append(str(layer_sub[1]))
+            layers_sub = find_sub(item, "layers")
+            if layers_sub:
+                for tok in layers_sub[1:]:
+                    ltok = str(tok)
+                    if ltok not in raw_layers:
+                        raw_layers.append(ltok)
+            if not raw_layers or "*.Cu" in raw_layers:
+                ko_sides = frozenset(("F.Cu", "B.Cu"))
+            else:
+                ko_sides = frozenset(ly for ly in raw_layers if ly in ("F.Cu", "B.Cu"))
+            if not ko_sides:
+                continue
+
+            poly_sub = find_sub(item, "polygon")
+            pts = _extract_poly_pts(find_sub(poly_sub, "pts") if poly_sub is not None else None, max_sagitta_mm=0.02)
+            if len(pts) < 3:
+                continue
+
+            k_bbox = (
+                min(p[0] for p in pts),
+                min(p[1] for p in pts),
+                max(p[0] for p in pts),
+                max(p[1] for p in pts),
+            )
+            k_centroid = (
+                sum(p[0] for p in pts) / len(pts),
+                sum(p[1] for p in pts) / len(pts),
+            )
+            name_sub = find_sub(item, "name")
+            zname = (
+                str(name_sub[1]).strip()
+                if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip()
+                else f"KEEPOUT_{len(keepout_zones) + 1}"
+            )
+            keepout_zones.append(
+                {
+                    "name": zname,
+                    "sides": ko_sides,
+                    "polygon": pts,
+                    "bbox": k_bbox,
+                    "centroid": k_centroid,
+                }
+            )
 
     if open_polylines:
         closed_polygons.extend(_chain_polylines(open_polylines))
@@ -270,10 +344,45 @@ def extract_placement_problem(pcb_path: Path, lock_refs: set[str]) -> dict:
     outline_anchor = _find_interior_anchor(closed_polygons, board)
 
     net_pins: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
+    ref_to_idx: dict[str, int] = {}
     for idx, c in enumerate(components):
+        if c["ref"] and c["ref"] not in ref_to_idx:
+            ref_to_idx[c["ref"]] = idx
         for p in c["pads"]:
             if p["net"]:
                 net_pins[p["net"]].append((idx, p["lx"], p["ly"]))
+
+    resolved_groups: list[dict] = []
+    unresolved_group_refs: list[str] = []
+    for grp in proximity_groups or ():
+        anchor_ref = str(grp.get("anchor", "")).strip()
+        if not anchor_ref or anchor_ref not in ref_to_idx:
+            if anchor_ref and anchor_ref not in unresolved_group_refs:
+                unresolved_group_refs.append(anchor_ref)
+            continue
+        anchor_idx = ref_to_idx[anchor_ref]
+        member_indices: list[int] = []
+        for raw_m in grp.get("members", ()):
+            m_ref = str(raw_m).strip()
+            if not m_ref:
+                continue
+            m_idx = ref_to_idx.get(m_ref)
+            if m_idx is None:
+                if m_ref not in unresolved_group_refs:
+                    unresolved_group_refs.append(m_ref)
+                continue
+            if m_idx != anchor_idx and m_idx not in member_indices:
+                member_indices.append(m_idx)
+        if member_indices:
+            resolved_groups.append(
+                {
+                    "anchor_idx": anchor_idx,
+                    "anchor_ref": anchor_ref,
+                    "member_indices": tuple(member_indices),
+                    "max_dist_mm": float(grp.get("max_dist_mm", 5.0)),
+                    "weight": float(grp.get("weight", 1.0)),
+                }
+            )
 
     return {
         "root": root,
@@ -282,6 +391,10 @@ def extract_placement_problem(pcb_path: Path, lock_refs: set[str]) -> dict:
         "outline_anchor": outline_anchor,
         "components": components,
         "net_pins": net_pins,
+        "keepout_zones": keepout_zones,
+        "proximity_groups": resolved_groups,
+        "unresolved_group_refs": unresolved_group_refs,
+        "ref_to_idx": ref_to_idx,
     }
 
 

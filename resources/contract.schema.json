@@ -233,7 +233,36 @@
         }
       }
     },
-    "placement": { "type": ["object", "null"] },
+    "placement": {
+      "type": ["object", "null"],
+      "description": "Placement solver preferences, optional snap grid, and component proximity groups.",
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "enum": ["balanced", "zero-jumper", "compact", null],
+          "default": "balanced"
+        },
+        "seed": { "type": ["integer", "null"], "default": 42 },
+        "grid_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "groups": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "required": ["anchor", "members"],
+            "properties": {
+              "anchor": { "type": "string", "minLength": 1 },
+              "members": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "max_dist_mm": { "type": "number", "exclusiveMinimum": 0, "default": 5.0 },
+              "weight": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 }
+            }
+          }
+        }
+      }
+    },
     "routing": { "type": ["object", "null"] },
     "routes": { "type": ["array", "null"] },
     "buses": { "type": ["array", "null"] },

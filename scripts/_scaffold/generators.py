@@ -314,9 +314,10 @@ def _build_kicad_sch_with_meta(
     sch_uuids: dict[str, str] | None = None,
     symbols_dirs: list[Path] | None = None,
     no_kicad_lib: bool = False,
+    root_uuid: str | None = None,
 ) -> tuple[list, dict[str, str], dict[str, dict[str, str]], list[str]]:
     """Construct .kicad_sch AST along with resolved pin maps and symbol fallback notes."""
-    root_uuid = str(uuid.uuid4())
+    root_uuid = root_uuid or str(uuid.uuid4())
     project = contract["project"]
     components = contract["components"]
     ref_to_sch_uuid: dict[str, str] = dict(sch_uuids) if sch_uuids else {}

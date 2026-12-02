@@ -28,12 +28,14 @@ if __package__ == "scripts":
         _arc_geometry,
         _chain_polylines,
         _comp_geom,
+        _comp_keepout,
         _comp_outline,
         _count_cross_between,
         _count_cross_internal,
         _dist_point_to_segment,
         _edges_cross_pair,
         _eval_net,
+        _eval_proximity_group,
         _extract_courtyard_primitives,
         _extract_poly_pts,
         _find_fp_node_fallback,
@@ -48,13 +50,17 @@ if __package__ == "scripts":
         _sample_arc_points,
         _segment_intersects_box_liang_barsky,
         _union_side_bboxes,
+        adaptive_solver_budget,
         apply_placement_to_ast,
+        bbox_edge_gap,
         bbox_inside_outlines,
+        bbox_intersects_polygon,
         clamp_to_board,
         comp_bbox,
         comp_side_bboxes,
         evaluate_state,
         extract_placement_problem,
+        legalize_placement,
         local_to_board_xy,
         pad_world_xy,
         point_in_outlines,
@@ -62,6 +68,7 @@ if __package__ == "scripts":
         run_genetic_algorithm,
         run_simulated_annealing,
         segments_intersect,
+        snap_to_grid,
     )
     from ._sexp import (  # noqa: F401
         dump_sexp,
@@ -84,12 +91,14 @@ else:
         _arc_geometry,
         _chain_polylines,
         _comp_geom,
+        _comp_keepout,
         _comp_outline,
         _count_cross_between,
         _count_cross_internal,
         _dist_point_to_segment,
         _edges_cross_pair,
         _eval_net,
+        _eval_proximity_group,
         _extract_courtyard_primitives,
         _extract_poly_pts,
         _find_fp_node_fallback,
@@ -104,13 +113,17 @@ else:
         _sample_arc_points,
         _segment_intersects_box_liang_barsky,
         _union_side_bboxes,
+        adaptive_solver_budget,
         apply_placement_to_ast,
+        bbox_edge_gap,
         bbox_inside_outlines,
+        bbox_intersects_polygon,
         clamp_to_board,
         comp_bbox,
         comp_side_bboxes,
         evaluate_state,
         extract_placement_problem,
+        legalize_placement,
         local_to_board_xy,
         pad_world_xy,
         point_in_outlines,
@@ -118,6 +131,7 @@ else:
         run_genetic_algorithm,
         run_simulated_annealing,
         segments_intersect,
+        snap_to_grid,
     )
     from _sexp import (  # noqa: F401
         dump_sexp,
@@ -139,14 +153,103 @@ def _fmt_angle(deg: float) -> int | float:
     return r
 
 
+def _parse_cli_group(spec: str) -> dict:
+    parts = [p.strip() for p in spec.split(":")]
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        raise ValueError(
+            f"Invalid --group '{spec}'; expected ANCHOR:M1,M2 or ANCHOR:M1,M2:MAX_DIST_MM"
+        )
+    anchor = parts[0]
+    members = [m.strip() for m in parts[1].split(",") if m.strip()]
+    if not members:
+        raise ValueError(f"Invalid --group '{spec}'; members list is empty")
+    max_dist = 5.0
+    if len(parts) == 3 and parts[2]:
+        ok_d, d_val = _is_finite_float(parts[2])
+        if not ok_d or d_val <= 0.0:
+            raise ValueError(f"Invalid --group max_dist_mm '{parts[2]}'; must be > 0")
+        max_dist = d_val
+    return {"anchor": anchor, "members": members, "max_dist_mm": max_dist, "weight": 1.0}
+
+
+def _parse_contract_placement(contract_path: Path) -> tuple[str | None, int | None, float | None, list[dict]]:
+    raw = json.loads(contract_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError("Contract root must be a JSON object")
+    placement = raw.get("placement")
+    if placement is None:
+        return None, None, None, []
+    if not isinstance(placement, dict):
+        raise ValueError("Contract 'placement' must be an object")
+
+    c_mode: str | None = None
+    if placement.get("mode") is not None:
+        m = str(placement["mode"]).strip().lower()
+        if m not in MODE_WEIGHTS:
+            raise ValueError(f"Invalid placement.mode '{m}' in contract")
+        c_mode = m
+
+    c_seed: int | None = None
+    if placement.get("seed") is not None:
+        s = placement["seed"]
+        if isinstance(s, bool) or not isinstance(s, int):
+            raise ValueError("Contract 'placement.seed' must be an integer")
+        c_seed = s
+
+    c_grid: float | None = None
+    if placement.get("grid_mm") is not None:
+        ok_g, g_val = _is_finite_float(placement["grid_mm"])
+        if not ok_g or g_val <= 0.0:
+            raise ValueError("Contract 'placement.grid_mm' must be > 0")
+        c_grid = g_val
+
+    groups: list[dict] = []
+    raw_groups = placement.get("groups") or []
+    if not isinstance(raw_groups, list):
+        raise ValueError("Contract 'placement.groups' must be a list")
+    for idx, grp in enumerate(raw_groups):
+        if not isinstance(grp, dict):
+            raise ValueError(f"Contract 'placement.groups[{idx}]' must be an object")
+        anchor = str(grp.get("anchor", "")).strip()
+        members = [str(m).strip() for m in (grp.get("members") or []) if str(m).strip()]
+        if not anchor or not members:
+            raise ValueError(f"Contract 'placement.groups[{idx}]' requires anchor and non-empty members")
+        ok_d, d_val = _is_finite_float(grp.get("max_dist_mm", 5.0))
+        if not ok_d or d_val <= 0.0:
+            raise ValueError(f"Contract 'placement.groups[{idx}].max_dist_mm' must be > 0")
+        ok_w, w_val = _is_finite_float(grp.get("weight", 1.0))
+        if not ok_w or w_val <= 0.0:
+            raise ValueError(f"Contract 'placement.groups[{idx}].weight' must be > 0")
+        groups.append({"anchor": anchor, "members": members, "max_dist_mm": d_val, "weight": w_val})
+    return c_mode, c_seed, c_grid, groups
+
+
+def _is_state_on_grid(comps: list[dict], state: list[tuple[float, float, float]], grid_mm: float) -> bool:
+    for c, (x, y, _) in zip(comps, state):
+        if c["locked"]:
+            continue
+        if abs(x - snap_to_grid(x, grid_mm)) > 1e-6 or abs(y - snap_to_grid(y, grid_mm)) > 1e-6:
+            return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Benchmark multiple PCB placement algorithms for shortest path & min crossings."
     )
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
-    parser.add_argument("--mode", choices=sorted(MODE_WEIGHTS.keys()), default="zero-jumper")
+    parser.add_argument("--contract", "--spec", dest="contract", help="Optional design.json / contract path for placement.groups & defaults")
+    parser.add_argument("--mode", choices=sorted(MODE_WEIGHTS.keys()), default=None)
     parser.add_argument("--lock", default="", help="Comma-separated component references to lock (e.g. U1,J_PWR,H1)")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default 42)")
+    parser.add_argument(
+        "--group",
+        action="append",
+        default=[],
+        help="Proximity group ANCHOR:M1,M2[:MAX_DIST_MM] (repeatable)",
+    )
+    parser.add_argument("--grid-mm", type=float, default=None, help="Optional placement snap grid in mm (must be > 0)")
+    parser.add_argument("--no-legalize", action="store_true", help="Disable deterministic post-processing legalization")
+    parser.add_argument("--seed", type=int, default=None, help="Deterministic PRNG seed (default 42)")
     parser.add_argument("--out-json", help="Optional path to save benchmark & winner placement deltas")
     parser.add_argument("--out-pcb", help="Optional path to write updated .kicad_pcb with winning placement")
     parser.add_argument(
@@ -166,23 +269,64 @@ def main() -> int:
         print(f"[FAIL] PCB not found: {pcb_path}")
         return 1
 
+    contract_mode: str | None = None
+    contract_seed: int | None = None
+    contract_grid: float | None = None
+    proximity_groups: list[dict] = []
+    if args.contract:
+        contract_path = Path(args.contract).resolve()
+        if not contract_path.is_file():
+            print(f"[FAIL] Contract file not found: {contract_path}")
+            return 1
+        try:
+            contract_mode, contract_seed, contract_grid, c_groups = _parse_contract_placement(contract_path)
+            proximity_groups.extend(c_groups)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"[FAIL] Failed to parse contract placement config: {exc}")
+            return 1
+
+    for raw_grp in args.group:
+        try:
+            proximity_groups.append(_parse_cli_group(raw_grp))
+        except ValueError as exc:
+            print(f"[FAIL] {exc}")
+            return 1
+
+    eff_mode = args.mode or contract_mode or "zero-jumper"
+    eff_seed = args.seed if args.seed is not None else (contract_seed if contract_seed is not None else 42)
+    eff_grid_mm = args.grid_mm if args.grid_mm is not None else contract_grid
+    if eff_grid_mm is not None:
+        ok_g, g_val = _is_finite_float(eff_grid_mm)
+        if not ok_g or g_val <= 0.0:
+            print(f"[FAIL] --grid-mm must be a finite number > 0, got {eff_grid_mm!r}")
+            return 1
+        eff_grid_mm = g_val
+
     t0 = time.monotonic()
     lock_refs = {r.strip() for r in args.lock.split(",") if r.strip()}
     try:
-        problem = extract_placement_problem(pcb_path, lock_refs)
+        problem = extract_placement_problem(pcb_path, lock_refs, proximity_groups=proximity_groups or None)
     except (OSError, ValueError) as exc:
         print(f"[FAIL] Failed to parse PCB S-expression: {exc}")
         return 1
 
-    weights = MODE_WEIGHTS[args.mode]
-    rng = random.Random(args.seed)
+    weights = MODE_WEIGHTS[eff_mode]
+    rng = random.Random(eff_seed)
 
     comps = problem["components"]
     base_state = [(c["x"], c["y"], c["rot"]) for c in comps]
 
     fd_state = run_force_directed(problem, base_state, weights)
-    sa_state = run_simulated_annealing(problem, base_state, weights, rng)
+    if not args.no_legalize:
+        fd_state = legalize_placement(problem, fd_state, weights, grid_mm=eff_grid_mm)
+
+    sa_state = run_simulated_annealing(problem, base_state, weights, rng, grid_mm=eff_grid_mm)
+    if not args.no_legalize:
+        sa_state = legalize_placement(problem, sa_state, weights, grid_mm=eff_grid_mm)
+
     ga_state = run_genetic_algorithm(problem, [base_state, fd_state, sa_state], weights, rng)
+    if not args.no_legalize:
+        ga_state = legalize_placement(problem, ga_state, weights, grid_mm=eff_grid_mm)
 
     candidates = [
         ("Baseline (Original)", base_state),
@@ -196,7 +340,11 @@ def main() -> int:
         metrics = evaluate_state(problem, st, weights)
         results.append({"algorithm": name, **metrics, "state": st})
 
-    winner = min(results, key=lambda r: r["score"])
+    if eff_grid_mm is not None and not args.no_legalize and not _is_state_on_grid(comps, base_state, eff_grid_mm):
+        on_grid_cands = [r for r in results[1:] if _is_state_on_grid(comps, r["state"], eff_grid_mm)]
+        winner = min(on_grid_cands or results[1:], key=lambda r: r["score"])
+    else:
+        winner = min(results, key=lambda r: r["score"])
     base_metrics = results[0]
 
     deltas = []
@@ -205,7 +353,7 @@ def main() -> int:
         dy = round(w_st[1] - b_st[1], 2)
         drot = _fmt_angle(w_st[2] - b_st[2])
         dist = math.hypot(dx, dy)
-        if dist >= 0.5 or drot != 0:
+        if dist >= 0.5 or drot != 0 or (eff_grid_mm is not None and (abs(w_st[0] - b_st[0]) > 1e-4 or abs(w_st[1] - b_st[1]) > 1e-4)):
             deltas.append(
                 {
                     "ref": c["ref"],
@@ -219,19 +367,30 @@ def main() -> int:
 
     elapsed = round(time.monotonic() - t0, 2)
     locked_cnt = sum(1 for c in comps if c["locked"])
-    print(f"Placement Benchmark ({pcb_path.name} | mode={args.mode} | seed={args.seed} | comps={len(comps)}, locked={locked_cnt} | {elapsed}s)")
-    print(f"{'Algorithm':<22} {'HPWL(mm)':>10} {'Crossings':>10} {'Area(mm2)':>11} {'Overlaps':>9} {'OutViol':>8} {'Score':>10}")
-    print("-" * 85)
+    grid_tag = f" | grid={eff_grid_mm}mm" if eff_grid_mm is not None else ""
+    print(
+        f"Placement Benchmark ({pcb_path.name} | mode={eff_mode} | seed={eff_seed}{grid_tag} | "
+        f"comps={len(comps)}, locked={locked_cnt}, keepouts={len(problem.get('keepout_zones', []))}, "
+        f"groups={len(problem.get('proximity_groups', []))} | {elapsed}s)"
+    )
+    print(
+        f"{'Algorithm':<22} {'HPWL(mm)':>9} {'Cross':>7} {'Area(mm2)':>10} {'Overlaps':>8} "
+        f"{'OutViol':>7} {'KeepViol':>8} {'GrpViol':>7} {'Score':>10}"
+    )
+    print("-" * 97)
     for r in results:
         mark = " *WIN*" if r["algorithm"] == winner["algorithm"] else ""
         print(
-            f"{r['algorithm']:<22} {r['hpwl_mm']:>10.1f} {r['crossings']:>10d} "
-            f"{r['bbox_area_mm2']:>11.1f} {r['overlaps']:>9d} {r['outline_violations']:>8d} {r['score']:>10.1f}{mark}"
+            f"{r['algorithm']:<22} {r['hpwl_mm']:>9.1f} {r['crossings']:>7d} "
+            f"{r['bbox_area_mm2']:>10.1f} {r['overlaps']:>8d} {r['outline_violations']:>7d} "
+            f"{r['keepout_violations']:>8d} {r['group_violations']:>7d} {r['score']:>10.1f}{mark}"
         )
 
     hpwl_diff = base_metrics["hpwl_mm"] - winner["hpwl_mm"]
     cross_diff = base_metrics["crossings"] - winner["crossings"]
     print(f"\nWinner: {winner['algorithm']} (HPWL delta: {hpwl_diff:+.1f} mm, Crossings delta: {cross_diff:+d})")
+    if problem.get("unresolved_group_refs"):
+        print(f"[INFO] Unresolved proximity group ref(s): {', '.join(problem['unresolved_group_refs'])}")
     if deltas:
         print("Top suggested component moves/rotations (apply via KiCad MCP or Python generator):")
         for d in deltas[:10]:
@@ -259,8 +418,11 @@ def main() -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "pcb": str(pcb_path),
-            "mode": args.mode,
-            "seed": args.seed,
+            "mode": eff_mode,
+            "seed": eff_seed,
+            "grid_mm": eff_grid_mm,
+            "keepout_zones_count": len(problem.get("keepout_zones", [])),
+            "proximity_groups_count": len(problem.get("proximity_groups", [])),
             "dry_run": bool(args.dry_run),
             "wrote_pcb": wrote_pcb,
             "backup_pcb": backup_pcb,

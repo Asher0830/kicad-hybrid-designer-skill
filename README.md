@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.0-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.1-green.svg)](./CHANGELOG.md)
 
 [繁體中文版 README](./README.zh-TW.md)
 
@@ -50,12 +50,12 @@ cd kicad-hybrid-designer-skill
 No `pip install` and no config files required—just Python 3.10+:
 
 ```bash
-# 1. Preview placement moves without modifying the original file (--lock fixes mechanical parts)
+# 1. Preview constraint-aware placement without modifying the original file (--lock fixes mechanical parts)
 python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
-  --lock J_PWR,USB1,H1,H2,H3,H4 --dry-run
+  --lock J_PWR,USB1,H1,H2,H3,H4 --group U1:C1,C2:4.0 --grid-mm 0.5 --dry-run
 
-# 2. Write a new placed PCB (in-place overwrites automatically save a .bak backup)
+# 2. Write a new placed PCB (in-place overwrites automatically save a .bak backup; 0-overlap legalization enabled)
 python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
@@ -94,31 +94,35 @@ python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu
 # Calculate 6-layer JLC06161H-3313 impedance or sync fab rules from design.json
 python ./scripts/calc_impedance.py --stackup jlc-6l-3313 --json
 python ./scripts/calc_impedance.py --contract design.json --emit-dru board.kicad_dru --emit-pro board.kicad_pro
+# Bidirectional ECO incremental sync (preserves existing copper tracks/vias/filled zones and engineering metadata)
+python ./scripts/sync_eco.py --direction reverse --spec design.json --pcb board.placed.kicad_pcb
+python ./scripts/sync_eco.py --direction forward --spec design.json --pcb board.placed.kicad_pcb --diff-json eco_diff.json
 ```
 
 - **Official `.kicad_sym` Single-Unit Symbols**: Automatically discovers local KiCad symbol libraries, resolves `(extends ...)` inheritance, maps contract pin numbers or unique symbol pin names to PCB pads, and inserts `power:PWR_FLAG` to prevent false `power_pin_not_driven` ERC errors. Multi-unit symbols (`unit > 1`) or missing libraries gracefully fall back to generic boxes.
+- **Constraint-Aware Placement & Bidirectional ECO**: `optimize_placement.py` automatically avoids native `.kicad_pcb` `(zone (keepout ...))` polygons, enforces `placement.groups` / `--group` edge-to-edge proximity, snaps to optional `--grid-mm`, and runs deterministic post-processing legalization to eliminate residual overlaps. `sync_eco.py` incrementally syncs `design.json` ↔ KiCad without wiping existing layouts or routing.
 
 ---
 
 ## Limitations (When NOT to Use)
 
 - Does not run SPICE circuit simulation or 3D EM field solving (use a proper field solver above 6 GHz).
-- `optimize_placement.py` does **not** keep decoupling caps near ICs, avoid RF keepout zones, or handle thermal/creepage constraints—lock those parts first with `--lock`.
+- `optimize_placement.py` avoids native keepout zones and supports `placement.groups` proximity, but does **not** perform thermal copper spreading or high-voltage creepage analysis—lock critical thermal/HV parts with `--lock`.
 - 4-layer high-speed and motor/SMPS rules are basic guardrails only; when using FreeRouting, route and lock critical high-speed and power loops by hand first.
 
 ---
 
 ## Placement Benchmark (Synthetic 2-Pin SMD Boards)
 
-Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`:
+Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42` (with adaptive solver budgets & deterministic legalization):
 
 | Components | Runtime | HPWL Delta | Crossings | Overlaps |
 | :---: | :---: | :---: | :---: | :---: |
-| 50 | 2.99 s | -91.3% | 225 → 11 | 2 → 0 |
-| 100 | 8.85 s | -90.7% | 1286 → 44 | 7 → 0 |
-| 200 | 33.87 s | -89.4% | 4807 → 198 | 40 → 24 |
+| 50 | 2.44 s | -78.9% | 264 → 5 | 17 → 0 |
+| 100 | 5.63 s | -84.6% | 1014 → 13 | 27 → 0 |
+| 200 | 13.77 s | -87.9% | 3689 → 43 | 59 → 0 |
 
-> Note: Dense 200-component boards can leave residual overlaps under default iteration budgets; benchmarks on real open-source KiCad boards are planned for a future update.
+> Note: Benchmarks on real open-source KiCad boards are planned for a future update.
 
 ---
 

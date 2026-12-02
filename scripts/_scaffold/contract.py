@@ -21,6 +21,8 @@ CANONICAL_NETCLASSES: tuple[str, ...] = (
 )
 CANONICAL_NETCLASS_SET: frozenset[str] = frozenset(CANONICAL_NETCLASSES)
 
+PLACEMENT_MODES: tuple[str, ...] = ("balanced", "zero-jumper", "compact")
+
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
@@ -154,6 +156,83 @@ def _copper_layer_names(layer_count: int) -> list[str]:
     if layer_count == 4:
         return ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
     return ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"]
+
+
+def _normalize_placement(raw_placement: Any) -> dict[str, Any]:
+    if not isinstance(raw_placement, dict):
+        raise ValueError("Contract 'placement' must be an object")
+    out: dict[str, Any] = {}
+    if raw_placement.get("mode") is not None:
+        raw_mode = raw_placement["mode"]
+        if not isinstance(raw_mode, str) or not raw_mode.strip():
+            raise ValueError("Contract 'placement.mode' must be a non-empty string")
+        mode = raw_mode.strip().lower()
+        if mode not in PLACEMENT_MODES:
+            raise ValueError(
+                f"Invalid 'placement.mode' {raw_mode!r}; allowed: {', '.join(PLACEMENT_MODES)}"
+            )
+        out["mode"] = mode
+    if raw_placement.get("seed") is not None:
+        raw_seed = raw_placement["seed"]
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+            raise ValueError(f"Contract 'placement.seed' must be an integer, got {raw_seed!r}")
+        out["seed"] = raw_seed
+    if raw_placement.get("grid_mm") is not None:
+        out["grid_mm"] = _rf(_require_positive_float(raw_placement["grid_mm"], "placement.grid_mm"))
+    if raw_placement.get("groups") is not None:
+        raw_groups = raw_placement["groups"]
+        if not isinstance(raw_groups, list):
+            raise ValueError("Contract 'placement.groups' must be a list")
+        groups: list[dict[str, Any]] = []
+        for idx, grp in enumerate(raw_groups):
+            if not isinstance(grp, dict):
+                raise ValueError(f"Contract 'placement.groups[{idx}]' must be an object")
+            raw_anchor = grp.get("anchor")
+            if not isinstance(raw_anchor, str) or not raw_anchor.strip():
+                raise ValueError(f"Contract 'placement.groups[{idx}].anchor' must be a non-empty string")
+            anchor = raw_anchor.strip()
+
+            raw_members = grp.get("members")
+            if not isinstance(raw_members, list) or not raw_members:
+                raise ValueError(f"Contract 'placement.groups[{idx}].members' must be a non-empty list")
+            members: list[str] = []
+            for m_idx, raw_m in enumerate(raw_members):
+                if not isinstance(raw_m, str) or not raw_m.strip():
+                    raise ValueError(
+                        f"Contract 'placement.groups[{idx}].members[{m_idx}]' must be a non-empty string"
+                    )
+                m_ref = raw_m.strip()
+                if m_ref == anchor:
+                    raise ValueError(
+                        f"Contract 'placement.groups[{idx}]' anchor '{anchor}' cannot appear in its own members"
+                    )
+                if m_ref not in members:
+                    members.append(m_ref)
+
+            raw_max_dist = grp.get("max_dist_mm", 5.0)
+            max_dist = _rf(
+                _require_positive_float(
+                    5.0 if raw_max_dist is None else raw_max_dist,
+                    f"placement.groups[{idx}].max_dist_mm",
+                )
+            )
+            raw_weight = grp.get("weight", 1.0)
+            weight = _rf(
+                _require_positive_float(
+                    1.0 if raw_weight is None else raw_weight,
+                    f"placement.groups[{idx}].weight",
+                )
+            )
+            groups.append(
+                {
+                    "anchor": anchor,
+                    "members": members,
+                    "max_dist_mm": max_dist,
+                    "weight": weight,
+                }
+            )
+        out["groups"] = groups
+    return out
 
 
 def validate_and_normalize_contract(raw: Any, default_project: str = "board") -> dict[str, Any]:
@@ -688,7 +767,9 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
         "pours": pours,
         "fab": fab,
     }
-    for opt_key in ("placement", "routing", "routes", "buses", "verification"):
+    if "placement" in raw and raw["placement"] is not None:
+        normalized_out["placement"] = _normalize_placement(raw["placement"])
+    for opt_key in ("routing", "routes", "buses", "verification"):
         if opt_key in raw and raw[opt_key] is not None:
             normalized_out[opt_key] = raw[opt_key]
     return normalized_out

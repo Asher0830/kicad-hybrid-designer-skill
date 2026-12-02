@@ -9,22 +9,88 @@ from collections import defaultdict
 from _sexp import is_gnd_name
 
 from .evaluator import IncrementalEvaluator
-from .geometry import clamp_to_board, comp_side_bboxes
+from .geometry import (
+    _union_side_bboxes,
+    bbox_edge_gap,
+    bbox_intersects_polygon,
+    clamp_to_board,
+    comp_side_bboxes,
+    snap_to_grid,
+)
+
+
+def adaptive_solver_budget(num_movable: int) -> dict[str, int]:
+    """Scale FD/SA/GA iteration budgets by movable component count."""
+    n = max(0, int(num_movable))
+    if n <= 40:
+        return {
+            "fd_steps": 80,
+            "sa_iters": 500,
+            "ga_pop_size": 18,
+            "ga_generations": 28,
+        }
+    return {
+        "fd_steps": min(160, max(80, int(60 + 0.5 * n))),
+        "sa_iters": min(3000, max(500, n * 12)),
+        "ga_pop_size": 18 if n <= 60 else (14 if n <= 120 else 10),
+        "ga_generations": 28 if n <= 60 else (18 if n <= 120 else 12),
+    }
+
+
+def _spatial_candidate_pairs(
+    bboxes: list[tuple[float, float, float, float]],
+    margin: float = 0.5,
+) -> list[tuple[int, int]]:
+    n = len(bboxes)
+    if n <= 40:
+        return [(i, j) for i in range(n) for j in range(i + 1, n)]
+    widths = [max(0.5, b[2] - b[0]) for b in bboxes]
+    heights = [max(0.5, b[3] - b[1]) for b in bboxes]
+    widths.sort()
+    heights.sort()
+    med_dim = max(widths[n // 2], heights[n // 2])
+    cell = max(4.0, med_dim * 2.0 + 2.0 * margin)
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, (x1, y1, x2, y2) in enumerate(bboxes):
+        gx0 = math.floor((x1 - margin) / cell)
+        gx1 = math.floor((x2 + margin) / cell)
+        gy0 = math.floor((y1 - margin) / cell)
+        gy1 = math.floor((y2 + margin) / cell)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid[(gx, gy)].append(idx)
+    pairs: set[tuple[int, int]] = set()
+    for bucket in grid.values():
+        m = len(bucket)
+        if m < 2:
+            continue
+        for a_i in range(m):
+            ia = bucket[a_i]
+            for b_i in range(a_i + 1, m):
+                ib = bucket[b_i]
+                pairs.add((ia, ib) if ia < ib else (ib, ia))
+    return sorted(pairs)
 
 
 def run_force_directed(
     problem: dict,
     base_state: list[tuple[float, float, float]],
     weights: dict,
-    steps: int = 80,
+    steps: int | None = None,
 ) -> list[tuple[float, float, float]]:
     comps = problem["components"]
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons")
     outline_anchor = problem.get("outline_anchor")
+    keepout_zones = problem.get("keepout_zones", [])
+    proximity_groups = problem.get("proximity_groups", [])
     state = list(base_state)
     if not comps:
         return state
+
+    if steps is None:
+        movable_cnt = sum(1 for c in comps if not c["locked"])
+        steps = adaptive_solver_budget(movable_cnt)["fd_steps"]
 
     adj: dict[tuple[int, int], float] = defaultdict(float)
     for net_name, pins in problem["net_pins"].items():
@@ -50,31 +116,88 @@ def run_force_directed(
             forces[j][1] -= w * dy * 0.25
 
         side_bboxes = [comp_side_bboxes(c, *s) for c, s in zip(comps, state)]
-        for i in range(n):
+        bboxes = [_union_side_bboxes(sb) for sb in side_bboxes]
+
+        for grp in proximity_groups:
+            a_idx = grp["anchor_idx"]
+            max_dist = grp["max_dist_mm"]
+            gw = grp.get("weight", 1.0)
+            a_box = bboxes[a_idx]
+            a_locked = comps[a_idx]["locked"]
+            for m_idx in grp["member_indices"]:
+                if a_locked and comps[m_idx]["locked"]:
+                    continue
+                gap = bbox_edge_gap(a_box, bboxes[m_idx])
+                target_gap = 0.8 * max_dist
+                if gap > target_gap:
+                    dx = state[a_idx][0] - state[m_idx][0]
+                    dy = state[a_idx][1] - state[m_idx][1]
+                    dist = math.hypot(dx, dy)
+                    if dist > 1e-6:
+                        pull = min(12.0, (gap - target_gap) * 1.8 * gw)
+                        ux, uy = dx / dist, dy / dist
+                        if a_locked:
+                            forces[m_idx][0] += pull * ux
+                            forces[m_idx][1] += pull * uy
+                        else:
+                            forces[m_idx][0] += 0.85 * pull * ux
+                            forces[m_idx][1] += 0.85 * pull * uy
+                            forces[a_idx][0] -= 0.15 * pull * ux
+                            forces[a_idx][1] -= 0.15 * pull * uy
+
+        for i, j in _spatial_candidate_pairs(bboxes, margin=0.5):
             sbi = side_bboxes[i]
-            for j in range(i + 1, n):
-                sbj = side_bboxes[j]
-                for side in ("F.Cu", "B.Cu"):
-                    bi = sbi.get(side)
-                    bj = sbj.get(side)
-                    if bi is None or bj is None:
+            sbj = side_bboxes[j]
+            for side in ("F.Cu", "B.Cu"):
+                bi = sbi.get(side)
+                bj = sbj.get(side)
+                if bi is None or bj is None:
+                    continue
+                ox = min(bi[2], bj[2]) - max(bi[0], bj[0])
+                oy = min(bi[3], bj[3]) - max(bi[1], bj[1])
+                if ox > -0.5 and oy > -0.5:
+                    acx, acy = 0.5 * (bi[0] + bi[2]), 0.5 * (bi[1] + bi[3])
+                    bcx, bcy = 0.5 * (bj[0] + bj[2]), 0.5 * (bj[1] + bj[3])
+                    dx = acx - bcx
+                    dy = acy - bcy
+                    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+                        dx, dy = 1.0, 0.5
+                    dist = math.hypot(dx, dy)
+                    push = (max(0.5, ox + 1.5) + max(0.5, oy + 1.5)) * 1.4
+                    fx, fy = push * (dx / dist), push * (dy / dist)
+                    forces[i][0] += fx
+                    forces[i][1] += fy
+                    forces[j][0] -= fx
+                    forces[j][1] -= fy
+
+        if keepout_zones:
+            for i, c in enumerate(comps):
+                if c["locked"] or c["ref"].upper().startswith("JMP"):
+                    continue
+                sbi = side_bboxes[i]
+                for kz in keepout_zones:
+                    kz_sides = kz["sides"]
+                    if not kz_sides:
                         continue
-                    ox = min(bi[2], bj[2]) - max(bi[0], bj[0])
-                    oy = min(bi[3], bj[3]) - max(bi[1], bj[1])
-                    if ox > -0.5 and oy > -0.5:
-                        acx, acy = 0.5 * (bi[0] + bi[2]), 0.5 * (bi[1] + bi[3])
-                        bcx, bcy = 0.5 * (bj[0] + bj[2]), 0.5 * (bj[1] + bj[3])
-                        dx = acx - bcx
-                        dy = acy - bcy
-                        if abs(dx) < 1e-3 and abs(dy) < 1e-3:
-                            dx, dy = 1.0, 0.5
-                        dist = math.hypot(dx, dy)
-                        push = (max(0.5, ox + 1.5) + max(0.5, oy + 1.5)) * 1.4
-                        fx, fy = push * (dx / dist), push * (dy / dist)
-                        forces[i][0] += fx
-                        forces[i][1] += fy
-                        forces[j][0] -= fx
-                        forces[j][1] -= fy
+                    kbb = kz["bbox"]
+                    for side, bb in sbi.items():
+                        if side not in kz_sides:
+                            continue
+                        ox = min(bb[2], kbb[2]) - max(bb[0], kbb[0])
+                        oy = min(bb[3], kbb[3]) - max(bb[1], kbb[1])
+                        if ox <= -0.5 or oy <= -0.5:
+                            continue
+                        if bbox_intersects_polygon(bb, kz["polygon"], kbb) or (ox > -0.5 and oy > -0.5):
+                            bcx, bcy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+                            kcx, kcy = kz["centroid"]
+                            dx, dy = bcx - kcx, bcy - kcy
+                            if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+                                dx, dy = 0.0, 1.0
+                            dist = math.hypot(dx, dy)
+                            push = (max(0.5, ox + 1.5) + max(0.5, oy + 1.5)) * 2.5
+                            forces[i][0] += push * (dx / dist)
+                            forces[i][1] += push * (dy / dist)
+                            break
 
         for i, c in enumerate(comps):
             if c["locked"]:
@@ -91,15 +214,30 @@ def run_simulated_annealing(
     start_state: list[tuple[float, float, float]],
     weights: dict,
     rng: random.Random,
-    iters: int = 500,
+    iters: int | None = None,
+    *,
+    grid_mm: float | None = None,
 ) -> list[tuple[float, float, float]]:
     comps = problem["components"]
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons")
     outline_anchor = problem.get("outline_anchor")
+    keepout_zones = problem.get("keepout_zones", [])
+    proximity_groups = problem.get("proximity_groups", [])
     movable = [i for i, c in enumerate(comps) if not c["locked"]]
     if not movable:
         return list(start_state)
+
+    if iters is None:
+        iters = adaptive_solver_budget(len(movable))["sa_iters"]
+
+    group_pairs: list[tuple[int, int, float]] = []
+    for grp in proximity_groups:
+        a_idx = grp["anchor_idx"]
+        md = grp["max_dist_mm"]
+        for m_idx in grp["member_indices"]:
+            if not comps[m_idx]["locked"]:
+                group_pairs.append((a_idx, m_idx, md))
 
     ev = IncrementalEvaluator(problem, start_state, weights)
     cur_score = ev.raw_metrics()["score"]
@@ -112,28 +250,90 @@ def run_simulated_annealing(
         move_type = rng.random()
         changes: dict[int, tuple[float, float, float]] = {}
 
-        if move_type < 0.60:
-            idx = rng.choice(movable)
-            pose = ev.state[idx]
-            scale = 8.0 * (temp / t_start) + 1.2
-            nx = pose[0] + rng.uniform(-scale, scale)
-            ny = pose[1] + rng.uniform(-scale, scale)
-            nx, ny = clamp_to_board(comps[idx], nx, ny, pose[2], board, outline_polygons, outline_anchor)
-            changes[idx] = (nx, ny, pose[2])
-        elif move_type < 0.88:
-            idx = rng.choice(movable)
-            pose = ev.state[idx]
-            nrot = rng.choice([0.0, 90.0, 180.0, 270.0])
-            nx, ny = clamp_to_board(comps[idx], pose[0], pose[1], nrot, board, outline_polygons, outline_anchor)
-            changes[idx] = (nx, ny, nrot)
-        else:
-            if len(movable) >= 2:
-                i1, i2 = rng.sample(movable, 2)
-                p1, p2 = ev.state[i1], ev.state[i2]
-                x1, y1 = clamp_to_board(comps[i1], p2[0], p2[1], p1[2], board, outline_polygons, outline_anchor)
-                x2, y2 = clamp_to_board(comps[i2], p1[0], p1[1], p2[2], board, outline_polygons, outline_anchor)
-                changes[i1] = (x1, y1, p1[2])
-                changes[i2] = (x2, y2, p2[2])
+        did_targeted = False
+        if group_pairs and move_type < 0.12:
+            a_idx, m_idx, md = rng.choice(group_pairs)
+            a_bb = ev.bboxes[a_idx]
+            m_bb = ev.bboxes[m_idx]
+            m_hw = 0.5 * (m_bb[2] - m_bb[0])
+            m_hh = 0.5 * (m_bb[3] - m_bb[1])
+            acx, acy = 0.5 * (a_bb[0] + a_bb[2]), 0.5 * (a_bb[1] + a_bb[3])
+            gap_target = rng.uniform(0.2, max(0.3, min(md, 0.85 * md)))
+            side_choice = rng.randrange(4)
+            if side_choice == 0:
+                tx = a_bb[2] + gap_target + m_hw
+                ty = rng.uniform(a_bb[1] - m_hh, a_bb[3] + m_hh)
+            elif side_choice == 1:
+                tx = a_bb[0] - gap_target - m_hw
+                ty = rng.uniform(a_bb[1] - m_hh, a_bb[3] + m_hh)
+            elif side_choice == 2:
+                tx = rng.uniform(a_bb[0] - m_hw, a_bb[2] + m_hw)
+                ty = a_bb[3] + gap_target + m_hh
+            else:
+                tx = rng.uniform(a_bb[0] - m_hw, a_bb[2] + m_hw)
+                ty = a_bb[1] - gap_target - m_hh
+            pose = ev.state[m_idx]
+            m_cx_off = (0.5 * (m_bb[0] + m_bb[2])) - pose[0]
+            m_cy_off = (0.5 * (m_bb[1] + m_bb[3])) - pose[1]
+            nx = tx - m_cx_off
+            ny = ty - m_cy_off
+            if grid_mm and step > int(0.7 * iters):
+                nx = snap_to_grid(nx, grid_mm)
+                ny = snap_to_grid(ny, grid_mm)
+            nx, ny = clamp_to_board(comps[m_idx], nx, ny, pose[2], board, outline_polygons, outline_anchor)
+            changes[m_idx] = (nx, ny, pose[2])
+            did_targeted = True
+        elif keepout_zones and ev.keepout_violations > 0 and move_type < 0.22:
+            viol_idxs = [idx for idx in movable if ev.keepout_hits[idx] > 0]
+            if viol_idxs:
+                idx = rng.choice(viol_idxs)
+                pose = ev.state[idx]
+                bb = ev.bboxes[idx]
+                kz = rng.choice(keepout_zones)
+                kbb = kz["bbox"]
+                hw = 0.5 * (bb[2] - bb[0])
+                hh = 0.5 * (bb[3] - bb[1])
+                cx_off = 0.5 * (bb[0] + bb[2]) - pose[0]
+                cy_off = 0.5 * (bb[1] + bb[3]) - pose[1]
+                exit_dir = rng.randrange(4)
+                if exit_dir == 0:
+                    nx, ny = kbb[0] - hw - 0.5 - cx_off, pose[1]
+                elif exit_dir == 1:
+                    nx, ny = kbb[2] + hw + 0.5 - cx_off, pose[1]
+                elif exit_dir == 2:
+                    nx, ny = pose[0], kbb[1] - hh - 0.5 - cy_off
+                else:
+                    nx, ny = pose[0], kbb[3] + hh + 0.5 - cy_off
+                nx, ny = clamp_to_board(comps[idx], nx, ny, pose[2], board, outline_polygons, outline_anchor)
+                changes[idx] = (nx, ny, pose[2])
+                did_targeted = True
+
+        if not did_targeted:
+            if move_type < 0.60:
+                idx = rng.choice(movable)
+                pose = ev.state[idx]
+                scale = 8.0 * (temp / t_start) + 1.2
+                nx = pose[0] + rng.uniform(-scale, scale)
+                ny = pose[1] + rng.uniform(-scale, scale)
+                if grid_mm and step > int(0.75 * iters):
+                    nx = snap_to_grid(nx, grid_mm)
+                    ny = snap_to_grid(ny, grid_mm)
+                nx, ny = clamp_to_board(comps[idx], nx, ny, pose[2], board, outline_polygons, outline_anchor)
+                changes[idx] = (nx, ny, pose[2])
+            elif move_type < 0.88:
+                idx = rng.choice(movable)
+                pose = ev.state[idx]
+                nrot = rng.choice([0.0, 90.0, 180.0, 270.0])
+                nx, ny = clamp_to_board(comps[idx], pose[0], pose[1], nrot, board, outline_polygons, outline_anchor)
+                changes[idx] = (nx, ny, nrot)
+            else:
+                if len(movable) >= 2:
+                    i1, i2 = rng.sample(movable, 2)
+                    p1, p2 = ev.state[i1], ev.state[i2]
+                    x1, y1 = clamp_to_board(comps[i1], p2[0], p2[1], p1[2], board, outline_polygons, outline_anchor)
+                    x2, y2 = clamp_to_board(comps[i2], p1[0], p1[1], p2[2], board, outline_polygons, outline_anchor)
+                    changes[i1] = (x1, y1, p1[2])
+                    changes[i2] = (x2, y2, p2[2])
 
         undo = ev.apply_moves(changes)
         cand_score = ev.raw_metrics()["score"]
@@ -153,8 +353,8 @@ def run_genetic_algorithm(
     seeds: list[list[tuple[float, float, float]]],
     weights: dict,
     rng: random.Random,
-    pop_size: int = 18,
-    generations: int = 28,
+    pop_size: int | None = None,
+    generations: int | None = None,
 ) -> list[tuple[float, float, float]]:
     comps = problem["components"]
     board = problem["board"]
@@ -163,6 +363,12 @@ def run_genetic_algorithm(
     movable = [i for i, c in enumerate(comps) if not c["locked"]]
     if not movable:
         return list(seeds[0])
+
+    budget = adaptive_solver_budget(len(movable))
+    if pop_size is None:
+        pop_size = budget["ga_pop_size"]
+    if generations is None:
+        generations = budget["ga_generations"]
 
     seed_evs = [IncrementalEvaluator(problem, s, weights) for s in seeds]
     scored: list[tuple[float, list[tuple[float, float, float]], IncrementalEvaluator]] = []

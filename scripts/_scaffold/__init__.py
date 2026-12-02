@@ -3,6 +3,7 @@
 from .contract import (
     CANONICAL_NETCLASSES,
     CANONICAL_NETCLASS_SET,
+    PLACEMENT_MODES,
     UUID4_RE,
     _KEEPOUT_KEYS,
     _REF_LIB_DEFAULTS,
@@ -53,6 +54,7 @@ from .symbols import (
 __all__ = [
     "CANONICAL_NETCLASSES",
     "CANONICAL_NETCLASS_SET",
+    "PLACEMENT_MODES",
     "UUID4_RE",
     "adapt_footprint_ast",
     "build_kicad_pcb",

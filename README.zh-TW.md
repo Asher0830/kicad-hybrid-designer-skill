@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.0-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.1-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 
@@ -50,12 +50,12 @@ cd kicad-hybrid-designer-skill
 不用裝套件、不用寫設定檔，有 Python 3.10+ 就能用：
 
 ```bash
-# 1. 擺件預覽（不改原檔；--lock 鎖住機構件與連接器）
+# 1. 約束感知擺件預覽（不改原檔；--lock 鎖機構件、--group 緊貼約束、--grid-mm 格點對齊）
 python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
-  --lock J_PWR,USB1,H1,H2,H3,H4 --dry-run
+  --lock J_PWR,USB1,H1,H2,H3,H4 --group U1:C1,C2:4.0 --grid-mm 0.5 --dry-run
 
-# 2. 輸出新檔（原地覆寫會自動備份 .bak）
+# 2. 輸出新檔（原地覆寫自動備份 .bak，預設啟用 0 重疊合法化後處理）
 python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
@@ -94,31 +94,35 @@ python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu
 # 計算 JLCPCB 6 層 JLC06161H-3313 阻抗或直接從 design.json 產出合併規則
 python ./scripts/calc_impedance.py --stackup jlc-6l-3313 --json
 python ./scripts/calc_impedance.py --contract design.json --emit-dru board.kicad_dru --emit-pro board.kicad_pro
+# 雙向 ECO 增量同步（保留既有銅線／過孔／鋪銅與工程規格不洗掉）
+python ./scripts/sync_eco.py --direction reverse --spec design.json --pcb board.placed.kicad_pcb
+python ./scripts/sync_eco.py --direction forward --spec design.json --pcb board.placed.kicad_pcb --diff-json eco_diff.json
 ```
 
 - **官方 `.kicad_sym` 單單元符號**：自動掃描本機 KiCad 符號庫、展開 `(extends ...)` 繼承、支援以腳號或符號腳名對映並同步至 PCB 焊盤，且自動補掛 `power:PWR_FLAG` 避免 `power_pin_not_driven` 誤報；遇到多單元符號（`unit > 1`）或本機找不到庫時優雅降級為通用方塊。
+- **約束感知擺件 ＋ 雙向 ECO 同步**：`optimize_placement.py` 會自動避開 `.kicad_pcb` 原生 `(zone (keepout ...))` 禁區、依 `placement.groups`／`--group` 拉近退耦電容與晶振、支援 `--grid-mm` 格點對齊與確定性合法化消除重疊；`sync_eco.py` 支援 `design.json` ↔ KiCad 雙向增量同步而不洗掉既有佈局與走線。
 
 ---
 
 ## 限制（不適合什麼情況）
 
 - 不做 SPICE 電路模擬，也不做 3D 電磁場模擬（> 6 GHz 射頻請用專業場解算器）。
-- `optimize_placement.py` **不會**自動把退耦電容拉近 IC、不避天線區、不管散熱或爬電距離，這些零件請先用 `--lock` 鎖定。
+- `optimize_placement.py` 已支援避開原生禁區與 `placement.groups` 親近約束，但仍**不管**熱分佈散熱銅皮或高壓爬電距離，此類關鍵零件請先用 `--lock` 鎖定。
 - 4 層高速板與馬達/電源規則只當基本防呆；接 FreeRouting 時，關鍵高速線與功率迴路仍須先手拉鎖住。
 
 ---
 
 ## 擺件速度實測（合成 2-pin SMD 板）
 
-Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`：
+Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`（含自適應步數與確定性合法化）：
 
 | 元件數 | 耗時 | HPWL 變化 | 交叉數 | 重疊數 |
 | :---: | :---: | :---: | :---: | :---: |
-| 50 | 2.99 s | -91.3% | 225 → 11 | 2 → 0 |
-| 100 | 8.85 s | -90.7% | 1286 → 44 | 7 → 0 |
-| 200 | 33.87 s | -89.4% | 4807 → 198 | 40 → 24 |
+| 50 | 2.44 s | -78.9% | 264 → 5 | 17 → 0 |
+| 100 | 5.63 s | -84.6% | 1014 → 13 | 27 → 0 |
+| 200 | 13.77 s | -87.9% | 3689 → 43 | 59 → 0 |
 
-> 註：200 元件高密度板在預設步數下會殘留重疊；真實開源板實測預計後續補上。
+> 註：真實開源板實測預計後續補上。
 
 ---
 

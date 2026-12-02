@@ -738,3 +738,99 @@ def segments_intersect(p1: tuple[float, float], p2: tuple[float, float], p3: tup
     d3 = ccw(p3, p4, p1)
     d4 = ccw(p3, p4, p2)
     return (d1 * d2 < -1e-6) and (d3 * d4 < -1e-6)
+
+
+def bbox_edge_gap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Return Euclidean edge-to-edge gap (0.0 if touching or overlapping) between two AABBs."""
+    dx = max(0.0, a[0] - b[2], b[0] - a[2])
+    dy = max(0.0, a[1] - b[3], b[1] - a[3])
+    return math.hypot(dx, dy)
+
+
+def bbox_intersects_polygon(
+    bbox: tuple[float, float, float, float],
+    poly: list[tuple[float, float]],
+    poly_bbox: tuple[float, float, float, float] | None = None,
+    eps: float = 1e-5,
+) -> bool:
+    """Return True if an axis-aligned `bbox` has interior intersection with closed `poly`."""
+    m = len(poly)
+    if m < 3:
+        return False
+    ax1, ay1, ax2, ay2 = bbox
+    if poly_bbox is not None:
+        if (
+            ax2 <= poly_bbox[0] + eps
+            or ax1 >= poly_bbox[2] - eps
+            or ay2 <= poly_bbox[1] + eps
+            or ay1 >= poly_bbox[3] - eps
+        ):
+            return False
+
+    dx = ax2 - ax1
+    dy = ay2 - ay1
+    cx, cy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    if dx > 2.0 * eps and dy > 2.0 * eps:
+        ix1, iy1, ix2, iy2 = ax1 + eps, ay1 + eps, ax2 - eps, ay2 - eps
+        for pt in ((cx, cy), (ix1, iy1), (ix2, iy1), (ix2, iy2), (ix1, iy2)):
+            if point_in_outlines(pt, [poly], eps=0.0):
+                return True
+        for vx, vy in poly:
+            if ix1 < vx < ix2 and iy1 < vy < iy2:
+                return True
+        for k in range(m):
+            if _segment_intersects_box_liang_barsky(poly[k], poly[(k + 1) % m], ix1, iy1, ix2, iy2):
+                return True
+        return False
+
+    if point_in_outlines((cx, cy), [poly], eps=0.0):
+        return True
+    for k in range(m):
+        if _segment_intersects_box_liang_barsky(poly[k], poly[(k + 1) % m], ax1, ay1, ax2, ay2):
+            return True
+    return False
+
+
+def _comp_keepout(
+    c: dict,
+    side_bboxes: dict[str, tuple[float, float, float, float]],
+    keepout_zones: list[dict],
+) -> tuple[int, float]:
+    """Count placement keepout zone intrusions and smooth penetration for a single component."""
+    if not keepout_zones or c["locked"] or c["ref"].upper().startswith("JMP"):
+        return 0, 0.0
+    hits = 0
+    pen = 0.0
+    for kz in keepout_zones:
+        kz_sides = kz["sides"]
+        if not kz_sides:
+            continue
+        poly = kz["polygon"]
+        poly_bb = kz["bbox"]
+        best_side_pen = 0.0
+        zone_hit = False
+        for side, bb in side_bboxes.items():
+            if side not in kz_sides:
+                continue
+            if bbox_intersects_polygon(bb, poly, poly_bb):
+                zone_hit = True
+                ox = max(0.0, min(bb[2], poly_bb[2]) - max(bb[0], poly_bb[0]))
+                oy = max(0.0, min(bb[3], poly_bb[3]) - max(bb[1], poly_bb[1]))
+                side_pen = max(1e-3, min(ox, oy) + 0.1 * ox * oy)
+                if side_pen > best_side_pen:
+                    best_side_pen = side_pen
+        if zone_hit:
+            hits += 1
+            pen += best_side_pen
+    return hits, pen
+
+
+def snap_to_grid(val: float, grid_mm: float | None) -> float:
+    """Snap `val` to nearest multiple of `grid_mm` when `grid_mm > 0`."""
+    if grid_mm is None or grid_mm <= 0.0:
+        return float(val)
+    snapped = round(round(float(val) / grid_mm) * grid_mm, 6)
+    return 0.0 if snapped == 0.0 else snapped
