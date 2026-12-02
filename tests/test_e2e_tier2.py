@@ -324,12 +324,11 @@ class TestTier2F3GateSmtBoundaries(unittest.TestCase):
 
 
 class TestTier2F4DruBoundaries(unittest.TestCase):
-    def test_t2_f4_01_no_legacy_wildcard_equality_in_dru_or_docs(self) -> None:
+    def test_t2_f4_01_native_libeval_glob_wildcards_in_power_motor_dru(self) -> None:
         pwr_dru = (RESOURCES_DIR / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
-        self.assertNotIn("== 'SW*'", pwr_dru)
-        self.assertNotIn("== 'MOTOR*'", pwr_dru)
-        self.assertIn(".matches('^SW.*')", pwr_dru)
-        self.assertIn(".matches('^MOTOR.*')", pwr_dru)
+        self.assertIn("== 'SW*'", pwr_dru)
+        self.assertIn("== 'MOTOR*'", pwr_dru)
+        self.assertNotIn(".matches(", pwr_dru)
 
     def test_t2_f4_02_power_motor_emc_dru_has_power_and_logic_clauses(self) -> None:
         pwr_dru = (RESOURCES_DIR / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")

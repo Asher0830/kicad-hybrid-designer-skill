@@ -1,21 +1,21 @@
 (version 1)
 
-# Power Electronics, SMPS Buck & Motor Driver EMC Rules (KiCad 9/10)
+# Power Electronics, SMPS Buck & Motor Driver EMC Rules (KiCad 8/9/10)
 # Prevents motor/switching noise coupling into 3.3V logic and sensors
 
 (rule "Motor & VM High-Current Trace Width"
-  (condition "A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName.matches('^MOTOR.*')")
+  (condition "A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'MOTOR*'")
   (constraint track_width (min 1.5mm))
 )
 
-(rule "Motor/SMPS to 3V3 Logic Clearance"
-  (condition "(A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName.matches('^SW.*') || A.NetName.matches('^MOTOR.*')) && (B.NetName == '3V3' || B.NetName == '+3V3' || B.NetClass == 'LOGIC')")
-  (constraint clearance (min 0.8mm))
+(rule "SMPS Switching Node Compact Keepout Clearance"
+  (condition "A.NetName == 'SW*'")
+  (constraint clearance (min 0.5mm))
 )
 
-(rule "SMPS Switching Node Compact Keepout Clearance"
-  (condition "A.NetName.matches('^SW.*')")
-  (constraint clearance (min 0.5mm))
+(rule "Motor/SMPS to 3V3 Logic Clearance"
+  (condition "(A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'SW*' || A.NetName == 'MOTOR*') && (B.NetName == '3V3' || B.NetName == '+3V3' || B.NetClass == 'LOGIC')")
+  (constraint clearance (min 0.8mm))
 )
 
 (rule "Board Edge High-Voltage Margin"

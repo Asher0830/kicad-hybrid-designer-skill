@@ -419,12 +419,11 @@ class TestTier1F4NetClassDru(unittest.TestCase):
         text = (RESOURCES_DIR / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
         forms = _sexp.parse_sexp_all(text)
         self.assertEqual(forms[0], ["version", "1"])
-        self.assertIn("A.NetName.matches('^MOTOR.*')", text)
-        self.assertIn("A.NetName.matches('^SW.*')", text)
+        self.assertIn("A.NetName == 'MOTOR*'", text)
+        self.assertIn("A.NetName == 'SW*'", text)
         self.assertIn("A.NetClass == 'POWER'", text)
         self.assertIn("B.NetClass == 'LOGIC'", text)
-        self.assertNotIn("== 'SW*'", text)
-        self.assertNotIn("== 'MOTOR*'", text)
+        self.assertNotIn(".matches(", text)
 
 
 class TestTier1F5CalcImpedance(unittest.TestCase):

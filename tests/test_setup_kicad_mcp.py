@@ -109,16 +109,149 @@ class TestSetupKicadMcp(unittest.TestCase):
     def test_rejects_invalid_repo_scheme(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(setup_kicad_mcp, "check_environment", return_value={"missing_prerequisites": []}):
-                with self.assertRaises(ValueError):
-                    setup_kicad_mcp.install_or_update_mcp(
-                        mode="install",
-                        install_dir=Path(tmp) / "mcp_dir",
-                        repo="file:///etc/passwd",
-                        branch="stable",
-                        skip_pip=True,
-                        yes=True,
-                        dry_run=True,
-                    )
+                for bad_repo in (
+                    "file:///etc/passwd",
+                    "http://github.com/mixelpixx/KiCAD-MCP-Server.git",
+                    "ssh://git@github.com/mixelpixx/KiCAD-MCP-Server.git",
+                    "git@github.com:mixelpixx/KiCAD-MCP-Server.git",
+                    "https://github.com/bad repo",
+                ):
+                    with self.subTest(repo=bad_repo):
+                        with self.assertRaises(ValueError):
+                            setup_kicad_mcp.install_or_update_mcp(
+                                mode="install",
+                                install_dir=Path(tmp) / "mcp_dir",
+                                repo=bad_repo,
+                                branch="stable",
+                                skip_pip=True,
+                                yes=True,
+                                dry_run=True,
+                            )
+
+    def test_update_plans_detached_head_safe_fetch_and_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp_dir"
+            planned = setup_kicad_mcp._plan_steps(
+                mode="update",
+                target=target,
+                repo=setup_kicad_mcp.DEFAULT_MCP_REPO,
+                branch="v2.9.0",
+                skip_pip=True,
+                dry_run=True,
+            )
+            cmds = [" ".join(cmd) for cmd, _ in planned]
+            self.assertTrue(any("git fetch --depth 1 origin v2.9.0" in c for c in cmds))
+            self.assertTrue(any("git checkout FETCH_HEAD" in c for c in cmds))
+            self.assertFalse(any("git pull" in c for c in cmds))
+
+    def test_pinned_commit_verification_success_and_mismatch_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp_dir"
+            pinned_sha = setup_kicad_mcp.PINNED_REF_COMMITS["v2.9.0"]
+
+            def fake_run_ok(cmd: list[str], cwd: Path | None, dry_run: bool, executed: list[dict]) -> int:
+                if cmd[:2] == ["git", "clone"]:
+                    target.mkdir(parents=True, exist_ok=True)
+                executed.append({"cmd": cmd, "returncode": 0})
+                return 0
+
+            with mock.patch.object(setup_kicad_mcp, "check_environment", return_value={"missing_prerequisites": []}):
+                with mock.patch.object(setup_kicad_mcp, "_run_step", side_effect=fake_run_ok):
+                    with mock.patch.object(setup_kicad_mcp, "_verify_pinned_commit", return_value=(True, pinned_sha)):
+                        rc, payload = setup_kicad_mcp.install_or_update_mcp(
+                            mode="install",
+                            install_dir=target,
+                            repo=setup_kicad_mcp.DEFAULT_MCP_REPO,
+                            branch="v2.9.0",
+                            skip_pip=True,
+                            yes=True,
+                            dry_run=False,
+                        )
+            self.assertEqual(rc, 0)
+            self.assertTrue(payload["commit_verified"])
+            self.assertEqual(payload["verified_commit"], pinned_sha)
+
+            target_bad = Path(tmp) / "mcp_bad"
+
+            def fake_run_bad(cmd: list[str], cwd: Path | None, dry_run: bool, executed: list[dict]) -> int:
+                if cmd[:2] == ["git", "clone"]:
+                    (target_bad / ".git").mkdir(parents=True, exist_ok=True)
+                executed.append({"cmd": cmd, "returncode": 0})
+                return 0
+
+            with mock.patch.object(setup_kicad_mcp, "check_environment", return_value={"missing_prerequisites": []}):
+                with mock.patch.object(setup_kicad_mcp, "_run_step", side_effect=fake_run_bad):
+                    with mock.patch.object(
+                        setup_kicad_mcp,
+                        "_verify_pinned_commit",
+                        return_value=(False, "Pinned commit mismatch"),
+                    ):
+                        rc_bad, payload_bad = setup_kicad_mcp.install_or_update_mcp(
+                            mode="install",
+                            install_dir=target_bad,
+                            repo=setup_kicad_mcp.DEFAULT_MCP_REPO,
+                            branch="v2.9.0",
+                            skip_pip=True,
+                            yes=True,
+                            dry_run=False,
+                        )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("Pinned commit mismatch", payload_bad["reason"])
+            self.assertFalse(target_bad.exists())
+
+    def test_cross_platform_find_kicad_cli_and_write_config_uninstall(self) -> None:
+        mac_cli = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"
+        with mock.patch.object(setup_kicad_mcp.shutil, "which", return_value=None):
+            with mock.patch.object(
+                setup_kicad_mcp.glob,
+                "glob",
+                side_effect=lambda p: [mac_cli] if "Applications" in p else [],
+            ):
+                with mock.patch.object(Path, "is_file", return_value=True):
+                    self.assertEqual(setup_kicad_mcp.find_kicad_cli(), mac_cli)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            install_dir = tdir / "KiCAD-MCP-Server"
+            (install_dir / ".git").mkdir(parents=True, exist_ok=True)
+            (install_dir / "dist").mkdir(parents=True, exist_ok=True)
+            (install_dir / "dist" / "index.js").write_text("// stub", encoding="utf-8")
+
+            cfg_path = tdir / "client_mcp.json"
+            cfg_path.write_text(
+                json.dumps({"mcpServers": {"other_tool": {"command": "python", "args": ["-m", "other"]}}, "theme": "dark"}),
+                encoding="utf-8",
+            )
+
+            wres = setup_kicad_mcp.write_mcp_config(cfg_path, install_dir)
+            self.assertEqual(wres["status"], "ok")
+            self.assertTrue((tdir / "client_mcp.json.bak").is_file())
+            merged = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["theme"], "dark")
+            self.assertIn("other_tool", merged["mcpServers"])
+            self.assertIn("kicad", merged["mcpServers"])
+
+            # Uninstall requires consent in non-interactive mode without --yes
+            rc_abort, payload_abort = setup_kicad_mcp.uninstall_mcp(install_dir, config_path=cfg_path, yes=False, dry_run=False)
+            self.assertEqual(rc_abort, 2)
+            self.assertEqual(payload_abort["status"], "aborted")
+            self.assertTrue(install_dir.exists())
+
+            # Uninstall with yes=True removes install_dir and mcpServers.kicad while keeping other_tool
+            rc_ok, payload_ok = setup_kicad_mcp.uninstall_mcp(install_dir, config_path=cfg_path, yes=True, dry_run=False)
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(payload_ok["removed"])
+            self.assertFalse(install_dir.exists())
+            after_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIn("other_tool", after_cfg["mcpServers"])
+            self.assertNotIn("kicad", after_cfg["mcpServers"])
+
+            # Refuse unsafe directory missing KiCAD-MCP-Server markers
+            unsafe_dir = tdir / "random_user_dir"
+            unsafe_dir.mkdir()
+            rc_unsafe, _ = setup_kicad_mcp.uninstall_mcp(unsafe_dir, yes=True, dry_run=False)
+            self.assertEqual(rc_unsafe, 1)
+            self.assertTrue(unsafe_dir.exists())
 
 
 if __name__ == "__main__":

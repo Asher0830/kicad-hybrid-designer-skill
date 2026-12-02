@@ -4,6 +4,21 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **SI-006 Opt-in Differential Pair Via Audit & Gate Routing Completeness**: Added `SI-006` (`--forbid-diff-vias`) to `scripts/audit_si_emc.py`, `--require-routed` (`unconnected_items == 0` check), `--mode jlcpcb-6l-highspeed` (auto-enabling `SI-006`), optional `--sch` (PCB-only mode), and `--keepout` / `--waive-rule` forwarding in `scripts/kicad_gate.py`.
+- **MCP Security Baseline & Config Management**: Added HTTPS-only repo validation, pinned `v2.9.0` commit SHA verification, `--expected-commit`, `--write-config` (non-destructive merge + `.bak`), and `--uninstall` (with safety checks & read-only `.git` cleanup) to `scripts/setup_kicad_mcp.py`.
+- **Contract v2, Declarative Pours & 6-Layer Stackup**: Extended `resources/contract.schema.json` and `scripts/_scaffold/contract.py` / `generators.py` with `fab`, `pours` (copper zones), `lcsc`, `mpn`, `datasheet`, and `nc`; added JLCPCB 6-layer `jlc-6l-3313` stackup, `compute_fab_rules()`, `--contract`, `--merge-dru`, and `--emit-pro` to `scripts/calc_impedance.py`.
+- **Official `.kicad_sym` Single-Unit Symbols & `PWR_FLAG`**: Added `scripts/_scaffold/symbols.py` to discover local `.kicad_sym` libraries, flatten `(extends ...)` inheritance, map pin numbers or unique symbol pin names to both schematic and PCB, auto-insert `power:PWR_FLAG` for undriven `power_in` nets, and gracefully fall back for multi-unit (`unit > 1`) or missing symbols.
+- **Deep Pre-Flight Validation (`--validate --deep [--strict]`)**: Added `scripts/_scaffold/deep_validate.py` for Pin-to-Pad consistency (`VAL-P2P-001..004`, handling alphanumeric pins, thermal EP pads, and NPTH holes) and beginner subcircuit sanity checks (`VAL-CKT-001..006`).
+- **CI Security Scanning**: Added `bandit` and GitHub CodeQL Python security jobs to `.github/workflows/ci.yml`.
+
+### Fixed
+- **MCP `--update` on Detached HEAD**: Changed `scripts/setup_kicad_mcp.py` `--update` flow from `git pull --ff-only` to `git fetch --depth 1` + `git checkout FETCH_HEAD` and added cross-platform macOS/Linux `find_kicad_cli()` discovery paths.
+- **KiCad 10 LIBEVAL `.kicad_dru` Compatibility**: Updated `resources/power_motor_emc.kicad_dru` to use native LIBEVAL glob wildcards (`A.NetName == 'SW*'`, `A.NetName == 'MOTOR*'`) and ordered the stricter `0.8 mm` rule after the `0.5 mm` general rule; added live `kicad-cli pcb drc` validation for `power_motor_emc.kicad_dru`.
+- **SI-002 / SI-005 Audit Accuracy**: Updated `scripts/audit_si_emc.py` so `SI-002` filters false positives using companion `.kicad_pro` NetClasses and `SI-005` enforces layer-aware polygon checks on native `.kicad_pcb` `(zone (keepout ...))` blocks.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

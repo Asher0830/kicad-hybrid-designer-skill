@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1.0-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.0-green.svg)](./CHANGELOG.md)
 
 [繁體中文版 README](./README.zh-TW.md)
 
@@ -60,25 +60,43 @@ python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
 
-# 3. Run static SI/EMC checks (use --waive-rule SI-004:reason to waive false positives)
+# 3. Run static SI/EMC checks (reads native PCB keepout zones & .kicad_pro NetClasses; --forbid-diff-vias enables SI-006)
 python ./scripts/audit_si_emc.py --pcb board.placed.kicad_pcb --keepout 40,0,60,20
 
-# 4. Run KiCad CLI ERC/DRC & single-sided checks (requires KiCad 8–10; add --export-dir for PDF/Gerbers)
+# 4. Run KiCad CLI ERC/DRC & gate checks (--sch is optional for PCB-only checks; add --require-routed to enforce 0 unconnected items)
 python ./scripts/kicad_gate.py \
   --sch board.kicad_sch --pcb board.placed.kicad_pcb \
-  --mode diy-water-wash --si-audit --report-dir ./reports
+  --mode diy-water-wash --si-audit --require-routed --report-dir ./reports
 ```
+
+### Static SI / EMC Audit Rules (`audit_si_emc.py`)
+
+| Rule ID | Severity | Check | Notes / Waiver Target |
+| :--- | :--- | :--- | :--- |
+| `SI-001` | warning | Acute / 90° trace bends (`<= 92°` bend or `< 85°` junction) | Waivable via `--waive-rule SI-001[@NET]:REASON` |
+| `SI-002` | error | Differential pair intra-pair skew (segments + arcs + via Z-length) | Uses companion `.kicad_pro` NetClasses to suppress non-diff false positives |
+| `SI-003` | warning | High-speed signal via without nearby `GND` return via | Default search radius `2.0 mm` |
+| `SI-004` | warning | Non-bulk decoupling cap pad-to-IC distance (`> 15.0 mm`) | Bulk caps `>= 4.7 uF` excluded |
+| `SI-005` | error | Copper trace/arc entering keepout | Supports both `--keepout x1,y1,x2,y2` and native `.kicad_pcb` `(zone (keepout ...))` polygons/layers |
+| `SI-006` | warning | Via placed on high-speed differential pair (`--forbid-diff-vias`) | Opt-in; auto-enabled in `kicad_gate.py --mode jlcpcb-6l-highspeed` |
 
 ---
 
-## Optional: Scaffold from JSON
+## Optional: Scaffold from JSON (Contract v2)
 
-To let an AI generate `.kicad_sch` / `.kicad_pcb` skeletons from a hardware spec, see [`resources/contract.schema.json`](./resources/contract.schema.json):
+To let an AI generate `.kicad_sch` / `.kicad_pcb` / `.kicad_pro` / `.kicad_dru` skeletons from a hardware spec, see [`resources/contract.schema.json`](./resources/contract.schema.json):
 
 ```bash
-python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate
+# Schema + Pin-to-Pad + beginner subcircuit pre-flight check (--strict fails on warnings)
+python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate --deep
 python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./demo_out
+
+# Calculate 6-layer JLC06161H-3313 impedance or sync fab rules from design.json
+python ./scripts/calc_impedance.py --stackup jlc-6l-3313 --json
+python ./scripts/calc_impedance.py --contract design.json --emit-dru board.kicad_dru --emit-pro board.kicad_pro
 ```
+
+- **Official `.kicad_sym` Single-Unit Symbols**: Automatically discovers local KiCad symbol libraries, resolves `(extends ...)` inheritance, maps contract pin numbers or unique symbol pin names to PCB pads, and inserts `power:PWR_FLAG` to prevent false `power_pin_not_driven` ERC errors. Multi-unit symbols (`unit > 1`) or missing libraries gracefully fall back to generic boxes.
 
 ---
 

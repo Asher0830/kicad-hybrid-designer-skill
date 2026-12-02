@@ -315,6 +315,40 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
         if not isinstance(raw_locked, bool):
             raise ValueError(f"Component '{ref}' locked must be a boolean")
 
+        raw_lcsc = comp.get("lcsc", "")
+        if raw_lcsc is not None and not isinstance(raw_lcsc, str):
+            raise ValueError(f"Component '{ref}' lcsc must be a string")
+        lcsc = "" if raw_lcsc is None else raw_lcsc.strip()
+
+        raw_mpn = comp.get("mpn", "")
+        if raw_mpn is not None and not isinstance(raw_mpn, str):
+            raise ValueError(f"Component '{ref}' mpn must be a string")
+        mpn = "" if raw_mpn is None else raw_mpn.strip()
+
+        raw_ds = comp.get("datasheet", "")
+        if raw_ds is not None and not isinstance(raw_ds, str):
+            raise ValueError(f"Component '{ref}' datasheet must be a string")
+        datasheet = "" if raw_ds is None else raw_ds.strip()
+
+        raw_nc = comp.get("nc", [])
+        if raw_nc is None:
+            raw_nc = []
+        if not isinstance(raw_nc, list):
+            raise ValueError(f"Component '{ref}' nc must be a list of pin identifiers")
+        nc_list: list[str] = []
+        for nc_idx, nc_item in enumerate(raw_nc):
+            if isinstance(nc_item, bool) or not isinstance(nc_item, (str, int)):
+                raise ValueError(f"Component '{ref}' nc[{nc_idx}] must be a string or integer")
+            nc_key = str(nc_item).strip()
+            if not nc_key:
+                raise ValueError(f"Component '{ref}' nc[{nc_idx}] must not be empty")
+            if pins.get(nc_key):
+                raise ValueError(
+                    f"Component '{ref}' pin '{nc_key}' is both connected to '{pins[nc_key]}' and listed in 'nc'"
+                )
+            if nc_key not in nc_list:
+                nc_list.append(nc_key)
+
         components.append(
             {
                 "ref": ref,
@@ -328,6 +362,10 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
                 "pins": pins,
                 "dnp": raw_dnp,
                 "locked": raw_locked,
+                "lcsc": lcsc,
+                "mpn": mpn,
+                "datasheet": datasheet,
+                "nc": nc_list,
             }
         )
 
@@ -504,6 +542,119 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
             }
         )
 
+    raw_pours = raw.get("pours", [])
+    if raw_pours is None:
+        raw_pours = []
+    if not isinstance(raw_pours, list):
+        raise ValueError("Contract 'pours' must be a list")
+
+    if board["outline"] == "poly":
+        default_pour_pts = [[_rf(px), _rf(py)] for px, py in board["outline_points_mm"]]
+    else:
+        bx0, by0 = board["origin_mm"]
+        default_pour_pts = [
+            [_rf(bx0), _rf(by0)],
+            [_rf(bx0 + board["width_mm"]), _rf(by0)],
+            [_rf(bx0 + board["width_mm"]), _rf(by0 + board["height_mm"])],
+            [_rf(bx0), _rf(by0 + board["height_mm"])],
+        ]
+
+    pours: list[dict[str, Any]] = []
+    for idx, pour in enumerate(raw_pours):
+        if not isinstance(pour, dict):
+            raise ValueError(f"Contract 'pours[{idx}]' must be an object")
+        raw_pnet = pour.get("net")
+        if not isinstance(raw_pnet, str) or not raw_pnet.strip():
+            raise ValueError(f"Contract 'pours[{idx}].net' must be a non-empty string")
+        pnet = raw_pnet.strip()
+        raw_player = pour.get("layer")
+        if not isinstance(raw_player, str) or not raw_player.strip():
+            raise ValueError(f"Contract 'pours[{idx}].layer' must be a non-empty string")
+        player = raw_player.strip()
+        if player not in board_copper_layers:
+            raise ValueError(
+                f"Contract 'pours[{idx}].layer' ({player!r}) invalid for {board['layers']}-layer board; "
+                f"allowed: {', '.join(board_copper_layers)}"
+            )
+
+        pclearance = _require_positive_float(pour.get("clearance_mm", 0.3), f"pours[{idx}].clearance_mm")
+        pmin_thick = _require_positive_float(pour.get("min_thickness_mm", 0.25), f"pours[{idx}].min_thickness_mm")
+        ptgap = _require_positive_float(pour.get("thermal_gap_mm", 0.5), f"pours[{idx}].thermal_gap_mm")
+        ptbridge = _require_positive_float(pour.get("thermal_bridge_width_mm", 0.5), f"pours[{idx}].thermal_bridge_width_mm")
+
+        raw_prio = pour.get("priority", 0)
+        if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or raw_prio < 0:
+            raise ValueError(f"Contract 'pours[{idx}].priority' must be a non-negative integer, got {raw_prio!r}")
+
+        raw_ppts = pour.get("points_mm")
+        if raw_ppts is None:
+            ppts = [list(pt) for pt in default_pour_pts]
+        else:
+            if not isinstance(raw_ppts, list) or len(raw_ppts) < 3:
+                raise ValueError(f"Contract 'pours[{idx}].points_mm' must have >= 3 points")
+            ppts = [
+                [_rf(px), _rf(py)]
+                for px, py in (_parse_xy_entry(pt, f"pours[{idx}].points_mm[{pi}]") for pi, pt in enumerate(raw_ppts))
+            ]
+
+        pours.append(
+            {
+                "net": pnet,
+                "layer": player,
+                "clearance_mm": _rf(pclearance),
+                "priority": raw_prio,
+                "min_thickness_mm": _rf(pmin_thick),
+                "thermal_gap_mm": _rf(ptgap),
+                "thermal_bridge_width_mm": _rf(ptbridge),
+                "points_mm": ppts,
+            }
+        )
+
+    raw_fab = raw.get("fab")
+    fab: dict[str, Any] | None = None
+    if raw_fab is not None:
+        if not isinstance(raw_fab, dict):
+            raise ValueError("Contract 'fab' must be an object")
+        fab = {}
+        if raw_fab.get("mode") is not None:
+            if not isinstance(raw_fab["mode"], str) or not raw_fab["mode"].strip():
+                raise ValueError("Contract 'fab.mode' must be a non-empty string")
+            fab["mode"] = raw_fab["mode"].strip().lower()
+        if raw_fab.get("stackup") is not None:
+            if not isinstance(raw_fab["stackup"], str) or not raw_fab["stackup"].strip():
+                raise ValueError("Contract 'fab.stackup' must be a non-empty string")
+            fab["stackup"] = raw_fab["stackup"].strip()
+        if raw_fab.get("power_current_a") is not None:
+            fab["power_current_a"] = _rf(_require_positive_float(raw_fab["power_current_a"], "fab.power_current_a"))
+        if raw_fab.get("temp_rise_c") is not None:
+            fab["temp_rise_c"] = _rf(_require_positive_float(raw_fab["temp_rise_c"], "fab.temp_rise_c"))
+        if raw_fab.get("copper_oz") is not None:
+            fab["copper_oz"] = _rf(_require_positive_float(raw_fab["copper_oz"], "fab.copper_oz"))
+        if raw_fab.get("impedance") is not None:
+            raw_imp = raw_fab["impedance"]
+            if not isinstance(raw_imp, dict):
+                raise ValueError("Contract 'fab.impedance' must be an object")
+            imp_out: dict[str, Any] = {}
+            for pos_k in ("z0_ohm", "zdiff_ohm", "gap_mm", "coplanar_gap_mm"):
+                if raw_imp.get(pos_k) is not None:
+                    imp_out[pos_k] = _rf(_require_positive_float(raw_imp[pos_k], f"fab.impedance.{pos_k}"))
+            if raw_imp.get("mode") is not None:
+                imode = str(raw_imp["mode"]).strip().lower()
+                if imode not in ("microstrip", "cpwg"):
+                    raise ValueError(f"Contract 'fab.impedance.mode' must be 'microstrip' or 'cpwg', got {imode!r}")
+                imp_out["mode"] = imode
+            if raw_imp.get("solder_mask_thickness_mm") is not None:
+                tsm = _require_finite_float(raw_imp["solder_mask_thickness_mm"], "fab.impedance.solder_mask_thickness_mm")
+                if tsm < 0.0:
+                    raise ValueError("Contract 'fab.impedance.solder_mask_thickness_mm' must be >= 0")
+                imp_out["solder_mask_thickness_mm"] = _rf(tsm)
+            if raw_imp.get("solder_mask_er") is not None:
+                ersm = _require_finite_float(raw_imp["solder_mask_er"], "fab.impedance.solder_mask_er")
+                if ersm < 1.0:
+                    raise ValueError("Contract 'fab.impedance.solder_mask_er' must be >= 1.0")
+                imp_out["solder_mask_er"] = _rf(ersm)
+            fab["impedance"] = imp_out
+
     net_to_id: dict[str, int] = {"": 0}
     next_id = 1
 
@@ -521,8 +672,10 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
             _register_net(comp["pins"][pin_key])
     for hole in mounting_holes:
         _register_net(hole["net"])
+    for pour in pours:
+        _register_net(pour["net"])
 
-    return {
+    normalized_out: dict[str, Any] = {
         "project": project,
         "project_stem": project_stem,
         "board": board,
@@ -532,4 +685,10 @@ def validate_and_normalize_contract(raw: Any, default_project: str = "board") ->
         "components": components,
         "mounting_holes": mounting_holes,
         "keepouts": keepouts,
+        "pours": pours,
+        "fab": fab,
     }
+    for opt_key in ("placement", "routing", "routes", "buses", "verification"):
+        if opt_key in raw and raw[opt_key] is not None:
+            normalized_out[opt_key] = raw[opt_key]
+    return normalized_out

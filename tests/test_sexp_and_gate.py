@@ -484,6 +484,83 @@ class TestKicadGate(unittest.TestCase):
             self.assertIn("Gerber export failed", smt_errs[0])
             self.assertIn("Drill export failed", smt_errs[1])
 
+    def test_pcb_only_mode_require_routed_6l_and_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pcb_path = root / "only.kicad_pcb"
+            pcb_path.write_text("(kicad_pcb (version 20240108))", encoding="utf-8")
+            rep_dir = root / "rep"
+            exp_dir = root / "exp"
+
+            # 1. Pure --pcb mode (no --sch), --mode jlcpcb-6l-highspeed auto-triggers --forbid-diff-vias, forwards --keepout & --waive-rule
+            cmds_6l: list[list[str]] = []
+
+            def fake_run_6l(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                cmds_6l.append(cmd)
+                if cmd[1:3] == ["pcb", "drc"]:
+                    drc_path = Path(cmd[cmd.index("-o") + 1])
+                    drc_path.write_text(json.dumps({"violations": [], "unconnected_items": []}), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(kicad_gate, "find_kicad_cli", return_value="kicad-cli"):
+                with patch.object(kicad_gate, "run_cmd", side_effect=fake_run_6l):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "kicad_gate.py",
+                            "--pcb", str(pcb_path),
+                            "--mode", "jlcpcb-6l-highspeed",
+                            "--require-routed",
+                            "--keepout", "10,10,20,20",
+                            "--waive-rule", "SI-004@C1:Bulk entry",
+                            "--report-dir", str(rep_dir),
+                            "--export-dir", str(exp_dir),
+                        ],
+                    ):
+                        rc = kicad_gate.main()
+            self.assertEqual(rc, 0)
+            self.assertFalse(any(c[1:3] == ["sch", "erc"] for c in cmds_6l))
+            self.assertFalse(any(c[1:4] == ["sch", "export", "bom"] for c in cmds_6l))
+            self.assertFalse(any(c[1:4] == ["sch", "export", "pdf"] for c in cmds_6l))
+            audit_cmd = next(c for c in cmds_6l if any("audit_si_emc.py" in part for part in c))
+            self.assertIn("--forbid-diff-vias", audit_cmd)
+            self.assertIn("--keepout", audit_cmd)
+            self.assertIn("10,10,20,20", audit_cmd)
+            self.assertIn("--waive-rule", audit_cmd)
+            self.assertIn("SI-004@C1:Bulk entry", audit_cmd)
+
+            # 2. --require-routed fails when DRC JSON reports unconnected_items > 0
+            def fake_run_unrouted(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                if cmd[1:3] == ["pcb", "drc"]:
+                    drc_path = Path(cmd[cmd.index("-o") + 1])
+                    drc_path.write_text(
+                        json.dumps(
+                            {
+                                "violations": [],
+                                "unconnected_items": [{"description": "Pad 1 of R1 unconnected"}],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(kicad_gate, "find_kicad_cli", return_value="kicad-cli"):
+                with patch.object(kicad_gate, "run_cmd", side_effect=fake_run_unrouted):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "kicad_gate.py",
+                            "--pcb", str(pcb_path),
+                            "--mode", "jlcpcb-2l",
+                            "--require-routed",
+                            "--report-dir", str(root / "rep_unconn"),
+                        ],
+                    ):
+                        rc_unconn = kicad_gate.main()
+            self.assertEqual(rc_unconn, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

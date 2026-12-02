@@ -533,6 +533,9 @@ def adapt_footprint_ast(
     sch_uuid: str | None = None,
     dnp: bool = False,
     locked: bool = False,
+    lcsc: str = "",
+    mpn: str = "",
+    datasheet: str = "",
 ) -> list:
     """Adapt a parsed or parametric .kicad_mod AST for embedding in .kicad_pcb."""
     out = copy.deepcopy(fp_ast)
@@ -573,6 +576,15 @@ def adapt_footprint_ast(
                 elif pname == "Footprint":
                     child[2] = QuotedStr(fp_display)
                     seen_props.add("Footprint")
+                elif pname == "Datasheet" and datasheet:
+                    child[2] = QuotedStr(datasheet)
+                    seen_props.add("Datasheet")
+                elif pname == "LCSC" and lcsc:
+                    child[2] = QuotedStr(lcsc)
+                    seen_props.add("LCSC")
+                elif pname == "MPN" and mpn:
+                    child[2] = QuotedStr(mpn)
+                    seen_props.add("MPN")
                 if isinstance(child[1], str):
                     child[1] = QuotedStr(pname)
             _transform_child_at(find_sub(child, "at"), rot_deg, is_back)
@@ -650,6 +662,21 @@ def adapt_footprint_ast(
         extra_props.append(p)
     if "Footprint" not in seen_props:
         p = _make_property_node("Footprint", fp_display, 0.0, 0.0, fab_layer, hide=True, size=1.27)
+        if is_back:
+            _ensure_justify_mirror(p)
+        extra_props.append(p)
+    if datasheet and "Datasheet" not in seen_props:
+        p = _make_property_node("Datasheet", datasheet, 0.0, 0.0, fab_layer, hide=True, size=1.27)
+        if is_back:
+            _ensure_justify_mirror(p)
+        extra_props.append(p)
+    if lcsc and "LCSC" not in seen_props:
+        p = _make_property_node("LCSC", lcsc, 0.0, 0.0, fab_layer, hide=True, size=1.27)
+        if is_back:
+            _ensure_justify_mirror(p)
+        extra_props.append(p)
+    if mpn and "MPN" not in seen_props:
+        p = _make_property_node("MPN", mpn, 0.0, 0.0, fab_layer, hide=True, size=1.27)
         if is_back:
             _ensure_justify_mirror(p)
         extra_props.append(p)

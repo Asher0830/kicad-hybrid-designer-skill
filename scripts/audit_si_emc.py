@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import math
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -66,9 +68,17 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "category": "keepout_intrusions",
         "severity": "error",
         "basis": "RF antenna / mechanical exclusion zone clearance",
-        "description": "Copper trace or arc enters a specified keepout box",
+        "description": "Copper trace or arc enters a specified or board-native keepout zone",
+    },
+    "SI-006": {
+        "category": "diff_pair_vias",
+        "severity": "warning",
+        "basis": "High-speed differential pair impedance continuity & stub/mode-conversion avoidance",
+        "description": "High-speed differential pair transitions layers via signal via (opt-in via --forbid-diff-vias)",
     },
 }
+
+DIFF_PAIR_NETCLASSES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
 
 HS_KEYWORDS = (
     "CLK",
@@ -238,6 +248,7 @@ def extract_board_data(root: list) -> dict:
     arcs: list[dict] = []
     vias: list[dict] = []
     footprints: list[dict] = []
+    keepout_zones: list[dict] = []
     board_thickness_mm = DEFAULT_BOARD_THICKNESS_MM
     copper_layer_entries: list[tuple[int, str]] = []
 
@@ -391,6 +402,58 @@ def extract_board_data(root: list) -> dict:
                         "pads": pads,
                     }
                 )
+        elif tag == "zone":
+            ko_sub = find_sub(item, "keepout")
+            if ko_sub is None:
+                continue
+            tracks_rule = find_sub(ko_sub, "tracks")
+            if tracks_rule and len(tracks_rule) >= 2 and str(tracks_rule[1]).lower() == "allowed":
+                continue
+
+            zlayers: list[str] = []
+            layer_sub = find_sub(item, "layer")
+            if layer_sub and len(layer_sub) >= 2:
+                zlayers.append(str(layer_sub[1]))
+            layers_sub = find_sub(item, "layers")
+            if layers_sub:
+                for tok in layers_sub[1:]:
+                    ltok = str(tok)
+                    if ltok not in zlayers:
+                        zlayers.append(ltok)
+
+            poly_sub = find_sub(item, "polygon")
+            pts_sub = find_sub(poly_sub, "pts") if poly_sub is not None else None
+            pts: list[tuple[float, float]] = []
+            if pts_sub is not None:
+                for pt_node in pts_sub[1:]:
+                    if not isinstance(pt_node, list) or not pt_node:
+                        continue
+                    if pt_node[0] == "xy":
+                        xy = parse_xy(pt_node)
+                        if xy is not None:
+                            pts.append(xy)
+                    elif pt_node[0] == "arc":
+                        s_pt = parse_xy(find_sub(pt_node, "start"))
+                        m_pt = parse_xy(find_sub(pt_node, "mid"))
+                        e_pt = parse_xy(find_sub(pt_node, "end"))
+                        if s_pt and m_pt and e_pt:
+                            arc_pts = _sample_arc_points(s_pt, m_pt, e_pt, steps=16)
+                            if pts and math.hypot(pts[-1][0] - arc_pts[0][0], pts[-1][1] - arc_pts[0][1]) <= 1e-6:
+                                pts.extend(arc_pts[1:])
+                            else:
+                                pts.extend(arc_pts)
+            if len(pts) < 3:
+                continue
+
+            name_sub = find_sub(item, "name")
+            zname = str(name_sub[1]).strip() if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip() else f"KEEPOUT_{len(keepout_zones) + 1}"
+            keepout_zones.append(
+                {
+                    "name": zname,
+                    "layers": zlayers,
+                    "points": pts,
+                }
+            )
 
     copper_layer_entries.sort(key=lambda pair: pair[0])
     copper_layers = [name for _, name in copper_layer_entries]
@@ -401,6 +464,7 @@ def extract_board_data(root: list) -> dict:
         "arcs": arcs,
         "vias": vias,
         "footprints": footprints,
+        "keepout_zones": keepout_zones,
         "board_thickness_mm": board_thickness_mm,
         "copper_layers": copper_layers,
     }
@@ -500,6 +564,98 @@ def _via_z_length(
     return board_thickness_mm
 
 
+def load_netclass_map(
+    pro_path: Path | None,
+) -> tuple[dict[str, set[str]], list[tuple[str, str]]]:
+    """Load NetClass assignments and wildcard patterns from a companion .kicad_pro file."""
+    if pro_path is None or not pro_path.is_file():
+        return {}, []
+    try:
+        raw = json.loads(pro_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, []
+    net_settings = raw.get("net_settings")
+    if not isinstance(net_settings, dict):
+        return {}, []
+
+    assignments: dict[str, set[str]] = defaultdict(set)
+    raw_assign = net_settings.get("netclass_assignments")
+    if isinstance(raw_assign, dict):
+        for net_name, classes in raw_assign.items():
+            if not isinstance(net_name, str) or not net_name.strip():
+                continue
+            if isinstance(classes, str) and classes.strip():
+                assignments[net_name].add(classes.strip())
+            elif isinstance(classes, list):
+                for cls in classes:
+                    if isinstance(cls, str) and cls.strip():
+                        assignments[net_name].add(cls.strip())
+
+    patterns: list[tuple[str, str]] = []
+    raw_patterns = net_settings.get("netclass_patterns")
+    if isinstance(raw_patterns, list):
+        for entry in raw_patterns:
+            if not isinstance(entry, dict):
+                continue
+            pat = entry.get("pattern")
+            nc = entry.get("netclass")
+            if isinstance(pat, str) and pat.strip() and isinstance(nc, str) and nc.strip():
+                patterns.append((pat.strip(), nc.strip()))
+
+    return dict(assignments), patterns
+
+
+def _resolve_net_classes(
+    net_name: str,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> set[str]:
+    classes: set[str] = set()
+    if pro_netclasses and net_name in pro_netclasses:
+        classes.update(pro_netclasses[net_name])
+    if pro_patterns:
+        for pat, nc in pro_patterns:
+            if fnmatch.fnmatchcase(net_name, pat):
+                classes.add(nc)
+    return classes
+
+
+def extract_diff_pairs(
+    net_names: Iterable[str],
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Identify differential pairs by P/N or +/- suffix, optionally filtered by .kicad_pro NetClasses."""
+    candidates: dict[str, dict[str, str]] = defaultdict(dict)
+    for name in net_names:
+        if not name:
+            continue
+        m = re.match(r"^(.*?)(?:_?(P|N)|([+-]))$", name, re.IGNORECASE)
+        if m:
+            base = m.group(1)
+            pol = (m.group(2) or m.group(3)).upper()
+            pol_norm = "P" if pol in ("P", "+") else "N"
+            candidates[base][pol_norm] = name
+
+    has_pro = bool(pro_netclasses or pro_patterns)
+    pairs: dict[str, dict[str, str]] = {}
+    for base, sides in candidates.items():
+        if "P" not in sides or "N" not in sides:
+            continue
+        if has_pro:
+            cls_p = _resolve_net_classes(sides["P"], pro_netclasses, pro_patterns)
+            cls_n = _resolve_net_classes(sides["N"], pro_netclasses, pro_patterns)
+            is_diff_p = any(c.upper() in DIFF_PAIR_NETCLASSES for c in cls_p)
+            is_diff_n = any(c.upper() in DIFF_PAIR_NETCLASSES for c in cls_n)
+            if not (is_diff_p or is_diff_n) and cls_p and cls_n:
+                # Both nets explicitly assigned to non-differential NetClasses -> skip false positive
+                continue
+        pairs[base] = sides
+    return pairs
+
+
 def check_diff_skew(
     segments: list[dict],
     max_skew_mm: float,
@@ -507,6 +663,8 @@ def check_diff_skew(
     vias: list[dict] | None = None,
     board_thickness_mm: float = DEFAULT_BOARD_THICKNESS_MM,
     copper_layers: list[str] | None = None,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
 ) -> list[dict]:
     net_len: dict[str, float] = defaultdict(float)
     for s in segments:
@@ -525,30 +683,68 @@ def check_diff_skew(
         if name:
             net_len[name] += _via_z_length(v, board_thickness_mm, layer_index)
 
-    pairs: dict[str, dict[str, float]] = defaultdict(dict)
-    for name, length in net_len.items():
-        m = re.match(r"^(.*?)(?:_?(P|N)|([+-]))$", name, re.IGNORECASE)
-        if m:
-            base = m.group(1)
-            pol = (m.group(2) or m.group(3)).upper()
-            pol_norm = "P" if pol in ("P", "+") else "N"
-            pairs[base][pol_norm] = length
+    pairs = extract_diff_pairs(
+        net_len.keys(),
+        pro_netclasses=pro_netclasses,
+        pro_patterns=pro_patterns,
+    )
 
     warnings: list[dict] = []
     for base, sides in pairs.items():
-        if "P" in sides and "N" in sides:
-            skew = abs(sides["P"] - sides["N"])
-            if skew > max_skew_mm:
-                warnings.append(
-                    {
-                        "pair": base,
-                        "len_p_mm": round(sides["P"], 2),
-                        "len_n_mm": round(sides["N"], 2),
-                        "skew_mm": round(skew, 2),
-                        "limit_mm": max_skew_mm,
-                    }
-                )
+        len_p = net_len[sides["P"]]
+        len_n = net_len[sides["N"]]
+        skew = abs(len_p - len_n)
+        if skew > max_skew_mm:
+            warnings.append(
+                {
+                    "pair": base,
+                    "len_p_mm": round(len_p, 2),
+                    "len_n_mm": round(len_n, 2),
+                    "skew_mm": round(skew, 2),
+                    "limit_mm": max_skew_mm,
+                }
+            )
     return warnings
+
+
+def check_diff_pair_vias(
+    vias: list[dict],
+    segments: list[dict],
+    arcs: list[dict] | None = None,
+    *,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> list[dict]:
+    """Flag vias placed on differential pair nets (SI-006, opt-in via --forbid-diff-vias)."""
+    all_nets = (
+        {s["net"] for s in segments if s.get("net")}
+        | {a["net"] for a in (arcs or ()) if a.get("net")}
+        | {v["net"] for v in vias if v.get("net")}
+    )
+    pairs = extract_diff_pairs(
+        all_nets,
+        pro_netclasses=pro_netclasses,
+        pro_patterns=pro_patterns,
+    )
+    net_to_pair: dict[str, str] = {}
+    for base, sides in pairs.items():
+        net_to_pair[sides["P"]] = base
+        net_to_pair[sides["N"]] = base
+
+    findings: list[dict] = []
+    for v in vias:
+        net_name = v.get("net", "")
+        if net_name in net_to_pair:
+            vx, vy = v["at"]
+            findings.append(
+                {
+                    "pair": net_to_pair[net_name],
+                    "net": net_name,
+                    "via_at_mm": [round(vx, 2), round(vy, 2)],
+                    "layers": list(v.get("layers") or []),
+                }
+            )
+    return findings
 
 
 def check_return_vias(vias: list[dict], radius_mm: float) -> list[dict]:
@@ -706,10 +902,124 @@ def _sample_arc_points(
     ]
 
 
+def _point_on_segment(
+    pt: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    eps: float = 1e-6,
+) -> bool:
+    px, py = pt
+    ax, ay = a
+    bx, by = b
+    if px < min(ax, bx) - eps or px > max(ax, bx) + eps or py < min(ay, by) - eps or py > max(ay, by) + eps:
+        return False
+    dx, dy = bx - ax, by - ay
+    seg_len = math.hypot(dx, dy)
+    if seg_len <= eps:
+        return math.hypot(px - ax, py - ay) <= eps
+    cross = abs((px - ax) * dy - (py - ay) * dx) / seg_len
+    return cross <= eps
+
+
+def _point_in_polygon(
+    pt: tuple[float, float],
+    poly: list[tuple[float, float]],
+    eps: float = 1e-6,
+) -> bool:
+    m = len(poly)
+    if m < 3:
+        return False
+    for k in range(m):
+        if _point_on_segment(pt, poly[k], poly[(k + 1) % m], eps=eps):
+            return True
+    px, py = pt
+    inside = False
+    for k in range(m):
+        x1, y1 = poly[k]
+        x2, y2 = poly[(k + 1) % m]
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _segments_intersect_inclusive(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    q1: tuple[float, float],
+    q2: tuple[float, float],
+    eps: float = 1e-9,
+) -> bool:
+    if (
+        max(p1[0], p2[0]) < min(q1[0], q2[0]) - eps
+        or max(q1[0], q2[0]) < min(p1[0], p2[0]) - eps
+        or max(p1[1], p2[1]) < min(q1[1], q2[1]) - eps
+        or max(q1[1], q2[1]) < min(p1[1], p2[1]) - eps
+    ):
+        return False
+
+    def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = _orient(p1, p2, q1)
+    o2 = _orient(p1, p2, q2)
+    o3 = _orient(q1, q2, p1)
+    o4 = _orient(q1, q2, p2)
+
+    if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+        (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+    ):
+        return True
+    if abs(o1) <= eps and _point_on_segment(q1, p1, p2):
+        return True
+    if abs(o2) <= eps and _point_on_segment(q2, p1, p2):
+        return True
+    if abs(o3) <= eps and _point_on_segment(p1, q1, q2):
+        return True
+    if abs(o4) <= eps and _point_on_segment(p2, q1, q2):
+        return True
+    return False
+
+
+def _segment_intersects_polygon(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    poly: list[tuple[float, float]],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> bool:
+    if len(poly) < 3:
+        return False
+    if bbox is None:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        x_lo, y_lo, x_hi, y_hi = min(xs), min(ys), max(xs), max(ys)
+    else:
+        x_lo, y_lo, x_hi, y_hi = bbox
+    if not _segment_intersects_box_liang_barsky(p1, p2, x_lo, y_lo, x_hi, y_hi):
+        return False
+    if _point_in_polygon(p1, poly) or _point_in_polygon(p2, poly):
+        return True
+    m = len(poly)
+    for k in range(m):
+        if _segments_intersect_inclusive(p1, p2, poly[k], poly[(k + 1) % m]):
+            return True
+    return False
+
+
+def _layer_matches_zone(layer: str, zlayers: list[str]) -> bool:
+    if not zlayers:
+        return True
+    if "*.Cu" in zlayers and layer.endswith(".Cu"):
+        return True
+    return layer in zlayers
+
+
 def check_keepout(
     segments: list[dict],
     boxes: list[tuple[float, float, float, float]],
     arcs: list[dict] | None = None,
+    keepout_zones: list[dict] | None = None,
 ) -> list[dict]:
     violations: list[dict] = []
     for bx1, by1, bx2, by2 in boxes:
@@ -733,6 +1043,44 @@ def check_keepout(
                             "net": a["net"],
                             "layer": a["layer"],
                             "box": [x_lo, y_lo, x_hi, y_hi],
+                        }
+                    )
+                    break
+
+    for zone in keepout_zones or ():
+        poly = zone.get("points") or []
+        if len(poly) < 3:
+            continue
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        zbbox = (min(xs), min(ys), max(xs), max(ys))
+        zlayers = zone.get("layers") or []
+        zname = zone.get("name", "KEEPOUT")
+
+        for s in segments:
+            if not _layer_matches_zone(s["layer"], zlayers):
+                continue
+            if _segment_intersects_polygon(s["start"], s["end"], poly, bbox=zbbox):
+                violations.append(
+                    {
+                        "net": s["net"],
+                        "layer": s["layer"],
+                        "zone_name": zname,
+                        "source": "pcb_keepout_zone",
+                    }
+                )
+        for a in arcs or ():
+            if not _layer_matches_zone(a["layer"], zlayers):
+                continue
+            pts = _sample_arc_points(a["start"], a["mid"], a["end"])
+            for i in range(len(pts) - 1):
+                if _segment_intersects_polygon(pts[i], pts[i + 1], poly, bbox=zbbox):
+                    violations.append(
+                        {
+                            "net": a["net"],
+                            "layer": a["layer"],
+                            "zone_name": zname,
+                            "source": "pcb_keepout_zone",
                         }
                     )
                     break
@@ -801,7 +1149,7 @@ def _matches_waiver(finding: dict, waiver: dict[str, str]) -> bool:
         return True
     candidates = [
         str(finding.get(k, "")).lower()
-        for k in ("net", "pair", "cap", "nearest_ic", "layer")
+        for k in ("net", "pair", "cap", "nearest_ic", "layer", "zone_name")
         if finding.get(k)
     ]
     return any(target == c or target in c for c in candidates)
@@ -829,6 +1177,7 @@ def _apply_waivers(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Static SI / EMC / PI audit for KiCad .kicad_pcb files.")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
+    parser.add_argument("--pro", help="Optional path to .kicad_pro for NetClass filtering (auto-detected if adjacent)")
     parser.add_argument("--max-diff-skew-mm", type=float, default=0.5)
     parser.add_argument("--return-via-radius-mm", type=float, default=2.0)
     parser.add_argument("--max-cap-dist-mm", type=float, default=15.0)
@@ -839,6 +1188,11 @@ def main() -> int:
         help=f"Exclude bulk capacitors >= this capacitance in uF (default {DEFAULT_BULK_CAP_UF})",
     )
     parser.add_argument("--keepout", action="append", default=[], help="Keepout box 'x1,y1,x2,y2' in mm")
+    parser.add_argument(
+        "--forbid-diff-vias",
+        action="store_true",
+        help="Enable SI-006: flag vias on high-speed differential pair nets",
+    )
     parser.add_argument("--waive", help="Optional JSON file of rule waivers (each requiring rule_id and reason)")
     parser.add_argument(
         "--waive-rule",
@@ -883,6 +1237,8 @@ def main() -> int:
         return 1
 
     data = extract_board_data(root)
+    pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
+    pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
 
     acute_raw = _annotate_findings(check_acute_bends(data["segments"], arcs=data["arcs"]), "SI-001")
     skew_raw = _annotate_findings(
@@ -893,6 +1249,8 @@ def main() -> int:
             vias=data["vias"],
             board_thickness_mm=data["board_thickness_mm"],
             copper_layers=data["copper_layers"],
+            pro_netclasses=pro_netclasses,
+            pro_patterns=pro_patterns,
         ),
         "SI-002",
     )
@@ -905,14 +1263,37 @@ def main() -> int:
         ),
         "SI-004",
     )
-    keepout_raw = _annotate_findings(check_keepout(data["segments"], boxes, arcs=data["arcs"]), "SI-005")
+    keepout_raw = _annotate_findings(
+        check_keepout(
+            data["segments"],
+            boxes,
+            arcs=data["arcs"],
+            keepout_zones=data["keepout_zones"],
+        ),
+        "SI-005",
+    )
+    diff_vias_raw = (
+        _annotate_findings(
+            check_diff_pair_vias(
+                data["vias"],
+                data["segments"],
+                arcs=data["arcs"],
+                pro_netclasses=pro_netclasses,
+                pro_patterns=pro_patterns,
+            ),
+            "SI-006",
+        )
+        if args.forbid_diff_vias
+        else []
+    )
 
     acute, w_acute = _apply_waivers(acute_raw, waivers)
     skew, w_skew = _apply_waivers(skew_raw, waivers)
     ret_vias, w_ret = _apply_waivers(ret_vias_raw, waivers)
     caps, w_caps = _apply_waivers(caps_raw, waivers)
     keepout_hits, w_keepout = _apply_waivers(keepout_raw, waivers)
-    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout
+    diff_vias, w_diff_vias = _apply_waivers(diff_vias_raw, waivers)
+    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias
 
     active_nets = (
         {s["net"] for s in data["segments"] if s["net"]}
@@ -934,6 +1315,7 @@ def main() -> int:
             "missing_return_vias": len(ret_vias),
             "far_decoupling_caps": len(caps),
             "keepout_intrusions": len(keepout_hits),
+            "diff_pair_vias": len(diff_vias),
             "waived_count": len(all_waived),
         },
         "findings": {
@@ -942,6 +1324,7 @@ def main() -> int:
             "missing_return_vias": ret_vias,
             "far_decoupling_caps": caps,
             "keepout_intrusions": keepout_hits,
+            "diff_pair_vias": diff_vias,
         },
         "waived_findings": all_waived,
     }
@@ -958,13 +1341,14 @@ def main() -> int:
         + s["missing_return_vias"]
         + s["far_decoupling_caps"]
         + s["keepout_intrusions"]
+        + s["diff_pair_vias"]
     )
     print(
         f"[SI/EMC AUDIT] nets={s['nets_count']} segs={s['segments_count']} arcs={s['arcs_count']} "
         f"vias={s['vias_count']} fps={s['footprints_count']} | "
         f"90/acute={s['acute_or_90deg_bends']}, skew={s['diff_pair_skew_warnings']}, "
         f"ret_via={s['missing_return_vias']}, far_cap={s['far_decoupling_caps']}, "
-        f"keepout={s['keepout_intrusions']}, waived={s['waived_count']}"
+        f"keepout={s['keepout_intrusions']}, diff_via={s['diff_pair_vias']}, waived={s['waived_count']}"
     )
 
     if args.strict and total_warnings > 0:

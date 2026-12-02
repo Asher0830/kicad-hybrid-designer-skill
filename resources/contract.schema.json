@@ -66,6 +66,14 @@
           "layer": { "type": "string", "enum": ["F.Cu", "B.Cu"], "default": "F.Cu" },
           "dnp": { "type": "boolean", "default": false },
           "locked": { "type": "boolean", "default": false },
+          "lcsc": { "type": ["string", "null"], "description": "Optional LCSC part number (e.g., C2913202)." },
+          "mpn": { "type": ["string", "null"], "description": "Optional Manufacturer Part Number." },
+          "datasheet": { "type": ["string", "null"], "description": "Optional datasheet URL or reference." },
+          "nc": {
+            "type": ["array", "null"],
+            "description": "Explicitly declared no-connect pin numbers or symbol pin names.",
+            "items": { "type": ["string", "integer"] }
+          },
           "pins": {
             "description": "Pin-to-net mapping (object {pin: net} or ordered array of net strings / {pin, net} dicts).",
             "oneOf": [
@@ -172,6 +180,80 @@
             }
           }
         ]
+      }
+    },
+    "fab": {
+      "type": ["object", "null"],
+      "description": "Fabrication mode, stackup, controlled impedance targets, and IPC-2221 power parameters.",
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "enum": ["diy-water-wash", "jlcpcb", "jlcpcb-2l", "jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc", null]
+        },
+        "stackup": {
+          "type": ["string", "null"],
+          "enum": ["jlc-2l-0.8", "jlc-2l-1.6", "jlc-4l-3313", "jlc-4l-7628", "jlc-6l-3313", null]
+        },
+        "impedance": {
+          "type": ["object", "null"],
+          "properties": {
+            "z0_ohm": { "type": "number", "exclusiveMinimum": 0, "default": 50.0 },
+            "zdiff_ohm": { "type": "number", "exclusiveMinimum": 0, "default": 90.0 },
+            "mode": { "type": "string", "enum": ["microstrip", "cpwg"], "default": "microstrip" },
+            "gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.15 },
+            "coplanar_gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.2 },
+            "solder_mask_thickness_mm": { "type": "number", "minimum": 0, "default": 0.025 },
+            "solder_mask_er": { "type": "number", "minimum": 1, "default": 3.5 }
+          }
+        },
+        "power_current_a": { "type": "number", "exclusiveMinimum": 0, "default": 3.0 },
+        "temp_rise_c": { "type": "number", "exclusiveMinimum": 0, "default": 20.0 },
+        "copper_oz": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 }
+      }
+    },
+    "pours": {
+      "type": ["array", "null"],
+      "description": "Declarative copper pour zones (e.g., GND or power planes).",
+      "items": {
+        "type": "object",
+        "required": ["net", "layer"],
+        "properties": {
+          "net": { "type": "string", "minLength": 1 },
+          "layer": { "type": "string", "minLength": 1 },
+          "clearance_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.3 },
+          "priority": { "type": "integer", "minimum": 0, "default": 0 },
+          "min_thickness_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.25 },
+          "thermal_gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.5 },
+          "thermal_bridge_width_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.5 },
+          "points_mm": {
+            "type": ["array", "null"],
+            "minItems": 3,
+            "items": { "$ref": "#/$defs/xy_point" }
+          }
+        }
+      }
+    },
+    "placement": { "type": ["object", "null"] },
+    "routing": { "type": ["object", "null"] },
+    "routes": { "type": ["array", "null"] },
+    "buses": { "type": ["array", "null"] },
+    "verification": {
+      "type": ["object", "null"],
+      "properties": {
+        "si_audit": { "type": "boolean" },
+        "si_strict": { "type": "boolean" },
+        "waivers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["rule_id", "reason"],
+            "properties": {
+              "rule_id": { "type": "string", "minLength": 1 },
+              "target": { "type": "string" },
+              "reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
       }
     }
   },

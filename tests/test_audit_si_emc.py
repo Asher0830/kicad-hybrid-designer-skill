@@ -738,6 +738,138 @@ class TestTier5AdversarialAuditSiEmc(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertAlmostEqual(hits[0]["angle_deg"], 90.0, places=1)
 
+    def test_si002_kicad_pro_netclass_filtering_suppresses_non_diff_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "board.kicad_pcb"
+            pro = tdir / "board.kicad_pro"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (net 1 "LED_P") (net 2 "LED_N")\n'
+                '  (net 3 "USB_D_P") (net 4 "USB_D_N")\n'
+                '  (segment (start 0 0) (end 5 0) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 2) (end 15 2) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 0 5) (end 10 5) (width 0.2) (layer "F.Cu") (net 3))\n'
+                '  (segment (start 0 7) (end 12 7) (width 0.2) (layer "F.Cu") (net 4))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            pro.write_text(
+                json.dumps(
+                    {
+                        "net_settings": {
+                            "netclass_assignments": {
+                                "LED_P": ["DEFAULT"],
+                                "LED_N": ["DEFAULT"],
+                                "USB_D_P": ["USB_DIFF"],
+                                "USB_D_N": ["USB_DIFF"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_json = tdir / "audit.json"
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--out-json", str(out_json)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            skew_pairs = [item["pair"] for item in rep["findings"]["diff_pair_skew_warnings"]]
+            self.assertEqual(skew_pairs, ["USB_D"])
+
+    def test_si005_native_pcb_keepout_zone_polygon_and_layer_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "native_ko.kicad_pcb"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (net 1 "RF_SIG") (net 2 "OK_B") (net 3 "POUR_ONLY_SIG")\n'
+                '  (zone (net 0) (net_name "") (name "RF_ANT_KO") (layers "F.Cu")\n'
+                '    (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))\n'
+                '    (polygon (pts (xy 20 10) (xy 40 10) (xy 30 30))))\n'
+                '  (zone (net 0) (net_name "") (name "POUR_ONLY_KO") (layers "F.Cu" "B.Cu")\n'
+                '    (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))\n'
+                '    (polygon (pts (xy 50 10) (xy 70 10) (xy 70 30) (xy 50 30))))\n'
+                '  (segment (start 25 15) (end 35 15) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 25 15) (end 35 15) (width 0.2) (layer "B.Cu") (net 2))\n'
+                '  (segment (start 55 15) (end 65 15) (width 0.2) (layer "F.Cu") (net 3))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            out_json = tdir / "ko.json"
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--strict", "--out-json", str(out_json)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            hits = rep["findings"]["keepout_intrusions"]
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["net"], "RF_SIG")
+            self.assertEqual(hits[0]["zone_name"], "RF_ANT_KO")
+            self.assertEqual(hits[0]["source"], "pcb_keepout_zone")
+
+    def test_si006_forbid_diff_vias_bad_clean_and_waive(self) -> None:
+        bad_pcb = REPO_ROOT / "tests" / "fixtures" / "si006_diff_via_bad.kicad_pcb"
+        clean_pcb = REPO_ROOT / "tests" / "fixtures" / "si006_diff_via_clean.kicad_pcb"
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Clean fixture passes strict with --forbid-diff-vias
+            res_clean = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(clean_pcb), "--forbid-diff-vias", "--strict"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_clean.returncode, 0, msg=res_clean.stdout + res_clean.stderr)
+
+            # Bad fixture triggers 2 SI-006 findings under --forbid-diff-vias --strict
+            bad_json = tdir / "bad_si006.json"
+            res_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "audit_si_emc.py"),
+                    "--pcb", str(bad_pcb),
+                    "--forbid-diff-vias",
+                    "--strict",
+                    "--out-json", str(bad_json),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bad.returncode, 1)
+            rep = json.loads(bad_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["diff_pair_vias"], 2)
+            self.assertEqual({f["net"] for f in rep["findings"]["diff_pair_vias"]}, {"USB_D_P", "USB_D_N"})
+
+            # Targeted waiver resolves SI-006 cleanly
+            res_waived = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "audit_si_emc.py"),
+                    "--pcb", str(bad_pcb),
+                    "--forbid-diff-vias",
+                    "--waive-rule", "SI-006@USB_D:Approved layer transition with adjacent return via",
+                    "--strict",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_waived.returncode, 0, msg=res_waived.stdout + res_waived.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

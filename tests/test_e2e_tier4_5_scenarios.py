@@ -229,11 +229,12 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             imp = json.loads(_run_script("calc_impedance.py", ["--current-a", "5.0", "--temp-rise-c", "20", "--copper-oz", "1.0", "--json"]).stdout)
             self.assertGreaterEqual(imp["ipc2221_power"]["external_width_mm"], 1.5)
 
-            # Verify power_motor_emc.kicad_dru AST per LIBEVAL caveat
+            # Verify power_motor_emc.kicad_dru AST uses native LIBEVAL globs
             dru_text = (RESOURCES_DIR / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
             self.assertEqual(_sexp.parse_sexp_all(dru_text)[0], ["version", "1"])
-            self.assertIn("A.NetName.matches('^MOTOR.*')", dru_text)
-            self.assertIn("A.NetName.matches('^SW.*')", dru_text)
+            self.assertIn("A.NetName == 'MOTOR*'", dru_text)
+            self.assertIn("A.NetName == 'SW*'", dru_text)
+            self.assertNotIn(".matches(", dru_text)
 
             proj = tdir / "motor_proj"
             _run_script("scaffold_kicad.py", ["--contract", str(FIXTURES_DIR / "t4_04_motor_smps_24v.json"), "--out-dir", str(proj), "--no-kicad-lib"])
@@ -268,12 +269,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
                 glob_pcb = proj / "glob_neg.kicad_pcb"
                 shutil.copy(pcb, glob_pcb)
                 shutil.copy(proj / "bldc_motor_driver_24v.kicad_pro", proj / "glob_neg.kicad_pro")
-                glob_dru_text = (
-                    dru_text
-                    .replace(".matches('^MOTOR.*')", " == 'MOTOR*'")
-                    .replace(".matches('^SW.*')", " == 'SW*'")
-                )
-                (proj / "glob_neg.kicad_dru").write_text(glob_dru_text, encoding="utf-8")
+                (proj / "glob_neg.kicad_dru").write_text(dru_text, encoding="utf-8")
                 _inject_pcb_sexp(glob_pcb, [
                     f'(segment (start 10 52) (end 20 52) (width 0.25) (layer "F.Cu") (net {nids["SW_BUCK"]}))',
                     f'(segment (start 10 52.4) (end 20 52.4) (width 0.25) (layer "F.Cu") (net {nids["+3V3"]}))',

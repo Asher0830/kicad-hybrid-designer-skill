@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,27 @@ def find_kicad_cli() -> str | None:
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603
+
+
+def check_drc_unconnected(drc_report_path: Path) -> tuple[int, list[str]]:
+    """Inspect KiCad DRC JSON report for unconnected_items; return (count, sample_descriptions)."""
+    if not drc_report_path.is_file():
+        raise ValueError(f"DRC report JSON not found: {drc_report_path}")
+    data = json.loads(drc_report_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid DRC JSON report structure in {drc_report_path}")
+    raw_items = data.get("unconnected_items", [])
+    if not isinstance(raw_items, list):
+        raise ValueError(f"Invalid 'unconnected_items' field in {drc_report_path}")
+    samples: list[str] = []
+    for item in raw_items[:5]:
+        if isinstance(item, dict):
+            desc = str(item.get("description") or item.get("type") or "unconnected item")
+            samples.append(desc)
+        else:
+            samples.append(str(item))
+    return len(raw_items), samples
 
 
 def check_diy_water_wash(pcb_path: Path, min_trace_mm: float) -> list[str]:
@@ -134,7 +155,13 @@ def check_diy_water_wash(pcb_path: Path, min_trace_mm: float) -> list[str]:
     return errors
 
 
-def export_artifacts(kicad_cli: str, sch_path: Path, pcb_path: Path, mode: str, export_dir: Path) -> list[str]:
+def export_artifacts(
+    kicad_cli: str,
+    sch_path: Path | None,
+    pcb_path: Path,
+    mode: str,
+    export_dir: Path,
+) -> list[str]:
     errors: list[str] = []
     export_dir.mkdir(parents=True, exist_ok=True)
     stem = pcb_path.stem
@@ -188,37 +215,55 @@ def export_artifacts(kicad_cli: str, sch_path: Path, pcb_path: Path, mode: str, 
         if pos_res.returncode != 0:
             errors.append(f"CPL (pos) export failed: {pos_res.stderr.strip()}")
 
-        bom_out = export_dir / f"{stem}_bom.csv"
-        bom_res = run_cmd([
-            kicad_cli, "sch", "export", "bom",
-            "-o", str(bom_out), str(sch_path),
-        ])
-        if bom_res.returncode != 0:
-            errors.append(f"BOM export failed: {bom_res.stderr.strip()}")
+        if sch_path is not None:
+            bom_out = export_dir / f"{stem}_bom.csv"
+            bom_res = run_cmd([
+                kicad_cli, "sch", "export", "bom",
+                "-o", str(bom_out), str(sch_path),
+            ])
+            if bom_res.returncode != 0:
+                errors.append(f"BOM export failed: {bom_res.stderr.strip()}")
 
-    sch_pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
-    sch_res = run_cmd([kicad_cli, "sch", "export", "pdf", "-o", str(sch_pdf), str(sch_path)])
-    if sch_res.returncode != 0:
-        errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
+    if sch_path is not None:
+        sch_pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
+        sch_res = run_cmd([kicad_cli, "sch", "export", "pdf", "-o", str(sch_pdf), str(sch_path)])
+        if sch_res.returncode != 0:
+            errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
 
     return errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deterministic KiCad CLI ERC/DRC, SI/EMC audit, and export gate.")
-    parser.add_argument("--sch", required=True, help="Path to .kicad_sch file")
+    parser.add_argument("--sch", required=False, default=None, help="Optional path to .kicad_sch file (omit for PCB-only verification/export)")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb file")
     parser.add_argument(
         "--mode",
-        choices=["diy-water-wash", "jlcpcb", "jlcpcb-2l", "jlcpcb-4l-highspeed", "power-motor-emc"],
+        choices=[
+            "diy-water-wash",
+            "jlcpcb",
+            "jlcpcb-2l",
+            "jlcpcb-4l-highspeed",
+            "jlcpcb-6l-highspeed",
+            "power-motor-emc",
+        ],
         default="diy-water-wash",
     )
     parser.add_argument("--report-dir", required=True, help="Directory for erc_report.json, drc_report.json, and si_emc_audit.json")
     parser.add_argument("--export-dir", help="Optional directory for STEP, PDF, drill, or Gerber exports")
     parser.add_argument("--min-trace-mm", type=float, default=0.8, help="Min signal trace width for diy-water-wash")
+    parser.add_argument("--require-routed", action="store_true", help="Fail if DRC JSON reports unconnected_items > 0")
     parser.add_argument("--si-audit", action="store_true", help="Run static SI/EMC/PI audit after ERC & DRC pass")
     parser.add_argument("--si-strict", action="store_true", help="Fail if SI/EMC audit finds any warnings")
+    parser.add_argument("--forbid-diff-vias", action="store_true", help="Enable SI-006 (forbid vias on differential pairs)")
+    parser.add_argument("--keepout", action="append", default=[], help="Keepout box 'x1,y1,x2,y2' forwarded to audit_si_emc.py")
     parser.add_argument("--waive", help="Optional JSON waiver file forwarded to audit_si_emc.py")
+    parser.add_argument(
+        "--waive-rule",
+        action="append",
+        default=[],
+        help="Inline waiver 'RULE_ID:REASON' or 'RULE_ID@TARGET:REASON' forwarded to audit_si_emc.py",
+    )
     args = parser.parse_args()
 
     kicad_cli = find_kicad_cli()
@@ -226,26 +271,28 @@ def main() -> int:
         print("[FAIL] kicad-cli not found in PATH or standard KiCad install directories.")
         return 1
 
-    sch_path = Path(args.sch).resolve()
+    sch_path = Path(args.sch).resolve() if args.sch else None
     pcb_path = Path(args.pcb).resolve()
     report_dir = Path(args.report_dir).resolve()
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    if not sch_path.exists() or not pcb_path.exists():
-        print(f"[FAIL] Missing schematic or PCB file: sch={sch_path.exists()}, pcb={pcb_path.exists()}")
+    if (sch_path is not None and not sch_path.exists()) or not pcb_path.exists():
+        sch_exists = sch_path.exists() if sch_path is not None else "skipped"
+        print(f"[FAIL] Missing schematic or PCB file: sch={sch_exists}, pcb={pcb_path.exists()}")
         return 1
 
     erc_out = report_dir / "erc_report.json"
     drc_out = report_dir / "drc_report.json"
 
-    erc_res = run_cmd([
-        kicad_cli, "sch", "erc", "--format", "json",
-        "--severity-error", "--exit-code-violations",
-        "-o", str(erc_out), str(sch_path),
-    ])
-    if erc_res.returncode != 0:
-        print(f"[FAIL] KiCad ERC failed (exit {erc_res.returncode}):\n{erc_res.stdout}\n{erc_res.stderr}")
-        return 1
+    if sch_path is not None:
+        erc_res = run_cmd([
+            kicad_cli, "sch", "erc", "--format", "json",
+            "--severity-error", "--exit-code-violations",
+            "-o", str(erc_out), str(sch_path),
+        ])
+        if erc_res.returncode != 0:
+            print(f"[FAIL] KiCad ERC failed (exit {erc_res.returncode}):\n{erc_res.stdout}\n{erc_res.stderr}")
+            return 1
 
     drc_res = run_cmd([
         kicad_cli, "pcb", "drc", "--format", "json",
@@ -257,10 +304,29 @@ def main() -> int:
         return 1
 
     errors: list[str] = []
+    if args.require_routed:
+        try:
+            unconn_count, unconn_samples = check_drc_unconnected(drc_out)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"Failed to verify routed completeness from DRC report: {exc}")
+        else:
+            if unconn_count > 0:
+                detail = "; ".join(unconn_samples)
+                errors.append(
+                    f"Routing incomplete: {unconn_count} unconnected item(s) reported by KiCad DRC (--require-routed)"
+                    + (f" [{detail}]" if detail else "")
+                )
+
     if args.mode == "diy-water-wash":
         errors.extend(check_diy_water_wash(pcb_path, args.min_trace_mm))
 
-    if args.si_audit or args.si_strict or args.mode in ("jlcpcb-4l-highspeed", "power-motor-emc"):
+    enable_si_audit = (
+        args.si_audit
+        or args.si_strict
+        or args.forbid_diff_vias
+        or args.mode in ("jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc")
+    )
+    if enable_si_audit:
         audit_cmd = [
             sys.executable,
             str(SCRIPT_DIR / "audit_si_emc.py"),
@@ -269,8 +335,14 @@ def main() -> int:
         ]
         if args.si_strict:
             audit_cmd.append("--strict")
+        if args.forbid_diff_vias or args.mode == "jlcpcb-6l-highspeed":
+            audit_cmd.append("--forbid-diff-vias")
+        for ko in args.keepout:
+            audit_cmd.extend(["--keepout", ko])
         if args.waive:
             audit_cmd.extend(["--waive", str(Path(args.waive).resolve())])
+        for wr in args.waive_rule:
+            audit_cmd.extend(["--waive-rule", wr])
         audit_res = run_cmd(audit_cmd)
         if audit_res.stdout.strip():
             print(audit_res.stdout.strip())
@@ -286,7 +358,8 @@ def main() -> int:
             print(f"  - {e}")
         return 1
 
-    print(f"[PASS] KiCad gate passed (mode={args.mode}, 0 ERC/DRC errors, cli={kicad_cli}).")
+    erc_note = "0 ERC/DRC errors" if sch_path is not None else "PCB-only, 0 DRC errors"
+    print(f"[PASS] KiCad gate passed (mode={args.mode}, {erc_note}, cli={kicad_cli}).")
     return 0
 
 

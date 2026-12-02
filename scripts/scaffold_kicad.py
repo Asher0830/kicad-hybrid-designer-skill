@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -52,9 +53,15 @@ if __package__ == "scripts":
         build_kicad_pro,
         build_kicad_sch,
         build_parametric_footprint_ast,
+        build_pwr_flag_symbol_ast,
         find_footprint_dirs,
+        find_symbol_dirs,
+        load_library_symbol,
         new_uuid,
+        resolve_component_pins_with_symbol,
         resolve_footprint_file,
+        resolve_symbol_file,
+        run_deep_validation,
         scaffold_from_contract,
         validate_and_normalize_contract,
     )
@@ -98,9 +105,15 @@ else:
         build_kicad_pro,
         build_kicad_sch,
         build_parametric_footprint_ast,
+        build_pwr_flag_symbol_ast,
         find_footprint_dirs,
+        find_symbol_dirs,
+        load_library_symbol,
         new_uuid,
+        resolve_component_pins_with_symbol,
         resolve_footprint_file,
+        resolve_symbol_file,
+        run_deep_validation,
         scaffold_from_contract,
         validate_and_normalize_contract,
     )
@@ -112,6 +125,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--contract", help="Path to JSON Hardware Contract file")
     parser.add_argument("--validate", action="store_true", help="Validate contract JSON only without writing files")
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="With --validate, run Pin-to-Pad consistency & beginner subcircuit sanity checks",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="With --validate --deep, exit 1 if any unwaived warnings are found",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary (useful with --validate)")
     parser.add_argument("--out-dir", help="Output directory (mutually exclusive with --out-sch / --out-pcb)")
     parser.add_argument("--out-sch", help="Output .kicad_sch file path (must be paired with --out-pcb)")
@@ -123,9 +146,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional KiCad footprint root or .pretty directory (may be specified multiple times)",
     )
     parser.add_argument(
+        "--symbols-dir",
+        action="append",
+        dest="symbols_dirs",
+        help="Optional KiCad symbol library directory containing .kicad_sym files (may be specified multiple times)",
+    )
+    parser.add_argument(
         "--no-kicad-lib",
         action="store_true",
-        help="Skip local KiCad .kicad_mod lookup and generate parametric fallback footprints",
+        help="Skip local KiCad .kicad_mod/.kicad_sym lookup and generate parametric fallback footprints/symbols",
     )
     return parser
 
@@ -143,6 +172,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Contract file not found: {contract_path}")
         return 1
 
+    fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
+    sym_dirs = [Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None
+
     if args.validate:
         try:
             raw_data = json.loads(contract_path.read_text(encoding="utf-8-sig"))
@@ -154,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[FAIL] Invalid contract: {exc}")
             return 1
 
-        summary = {
+        summary: dict[str, Any] = {
             "valid": True,
             "project": normalized["project"],
             "layers": normalized["board"]["layers"],
@@ -162,18 +194,42 @@ def main(argv: list[str] | None = None) -> int:
             "components": len(normalized["components"]),
             "mounting_holes": len(normalized["mounting_holes"]),
             "keepouts": len(normalized["keepouts"]),
+            "pours": len(normalized["pours"]),
             "nets": len([n for n in normalized["net_to_id"] if n]),
             "netclasses": sorted(normalized["netclasses"].keys()),
         }
+
+        rc = 0
+        if args.deep:
+            deep_res = run_deep_validation(
+                normalized,
+                footprints_dirs=fp_dirs,
+                symbols_dirs=sym_dirs,
+                no_kicad_lib=bool(args.no_kicad_lib),
+            )
+            summary["deep"] = deep_res
+            if deep_res["error_count"] > 0 or (args.strict and deep_res["warning_count"] > 0):
+                summary["valid"] = False
+                rc = 1
+
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
+            tag = "[PASS]" if rc == 0 else "[FAIL]"
             print(
-                f"[PASS] Contract valid: project={summary['project']}, layers={summary['layers']}, "
+                f"{tag} Contract valid={summary['valid']}: project={summary['project']}, layers={summary['layers']}, "
                 f"components={summary['components']}, holes={summary['mounting_holes']}, "
-                f"keepouts={summary['keepouts']}, nets={summary['nets']}"
+                f"keepouts={summary['keepouts']}, pours={summary['pours']}, nets={summary['nets']}"
             )
-        return 0
+            if args.deep:
+                deep_res = summary["deep"]
+                for err in deep_res["errors"]:
+                    print(f"  [ERROR] {err['rule_id']}: {err['message']}")
+                for warn in deep_res["warnings"]:
+                    print(f"  [WARN]  {warn['rule_id']}: {warn['message']}")
+                if deep_res["waived_count"]:
+                    print(f"  [INFO]  {deep_res['waived_count']} warning(s) waived via verification.waivers")
+        return rc
 
     has_out_dir = args.out_dir is not None
     has_out_sch = args.out_sch is not None
@@ -186,8 +242,6 @@ def main(argv: list[str] | None = None) -> int:
         print("[FAIL] Provide either --out-dir <dir> or both --out-sch <path> and --out-pcb <path>.")
         return 1
 
-    fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
-
     try:
         outputs = scaffold_from_contract(
             contract_path,
@@ -195,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             out_sch=Path(args.out_sch) if has_out_sch else None,
             out_pcb=Path(args.out_pcb) if has_out_pcb else None,
             footprints_dirs=fp_dirs,
+            symbols_dirs=sym_dirs,
             no_kicad_lib=bool(args.no_kicad_lib),
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -204,8 +259,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({k: str(v) for k, v in outputs.items()}, indent=2))
     else:
-        pro_info = f", pro={outputs['pro']}" if "pro" in outputs else ""
-        print(f"[PASS] Scaffolded KiCad project: sch={outputs['sch']}, pcb={outputs['pcb']}{pro_info}")
+        extras = "".join(f", {k}={outputs[k]}" for k in ("pro", "dru") if k in outputs)
+        print(f"[PASS] Scaffolded KiCad project: sch={outputs['sch']}, pcb={outputs['pcb']}{extras}")
     return 0
 
 

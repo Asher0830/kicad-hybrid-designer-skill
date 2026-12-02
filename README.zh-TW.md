@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1.0-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.0-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 
@@ -60,25 +60,43 @@ python ./scripts/optimize_placement.py \
   --pcb board.kicad_pcb --mode zero-jumper --seed 42 \
   --lock J_PWR,USB1,H1,H2,H3,H4 --out-pcb board.placed.kicad_pcb
 
-# 3. 跑靜態 SI/EMC 檢查（可加 --waive-rule SI-004:理由 豁免誤報）
+# 3. 跑靜態 SI/EMC 檢查（自動讀取 PCB 原生 keepout 與 .kicad_pro NetClass；加 --forbid-diff-vias 啟用 SI-006）
 python ./scripts/audit_si_emc.py --pcb board.placed.kicad_pcb --keepout 40,0,60,20
 
-# 4. 跑 KiCad CLI ERC/DRC 與單面水洗檢查（需安裝 KiCad 8–10；要出底片/Gerber 再加 --export-dir）
+# 4. 跑 KiCad CLI ERC/DRC 與關卡檢查（支援純 --pcb 省略 --sch；加 --require-routed 強制未連線=0）
 python ./scripts/kicad_gate.py \
   --sch board.kicad_sch --pcb board.placed.kicad_pcb \
-  --mode diy-water-wash --si-audit --report-dir ./reports
+  --mode diy-water-wash --si-audit --require-routed --report-dir ./reports
 ```
+
+### 靜態 SI / EMC 審計規則（`audit_si_emc.py`）
+
+| 規則 ID | 嚴重度 | 檢查內容 | 備註／豁免支援 |
+| :--- | :--- | :--- | :--- |
+| `SI-001` | warning | 銳角／90° 轉角（`<= 92°` 或多叉點 `< 85°`） | 支援 `--waive-rule SI-001[@NET]:理由` |
+| `SI-002` | error | 差動對長度不匹配（含圓弧與過孔 Z 軸長） | 自動讀取 `.kicad_pro` NetClass 過濾一般訊號誤報 |
+| `SI-003` | warning | 高速過孔周邊缺 `GND` 回流孔 | 預設搜尋半徑 `2.0 mm` |
+| `SI-004` | warning | 退耦電容離 IC 過遠（`> 15.0 mm`） | 自動排除 `>= 4.7 uF` 大容量濾波電容 |
+| `SI-005` | error | 銅線／圓弧闖入禁區 | 支援 `--keepout` 與 `.kicad_pcb` 原生 `(zone (keepout ...))` 多邊形分層 |
+| `SI-006` | warning | 高速差動對打過孔換層（`--forbid-diff-vias`） | Opt-in 啟用；`kicad_gate.py --mode jlcpcb-6l-highspeed` 自動開啟 |
 
 ---
 
-## 從 JSON 開板（選用）
+## 從 JSON 開板（Contract v2，選用）
 
-想讓 AI 從規格檔直接生出 `.kicad_sch` / `.kicad_pcb`，契約格式見 [`resources/contract.schema.json`](./resources/contract.schema.json)：
+想讓 AI 從規格檔直接生出 `.kicad_sch` / `.kicad_pcb` / `.kicad_pro` / `.kicad_dru`，契約格式見 [`resources/contract.schema.json`](./resources/contract.schema.json)：
 
 ```bash
-python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate
+# 契約結構 + Pin-to-Pad 一致性 + 新手子電路深度防呆（加 --strict 連 Warning 也攔截）
+python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --validate --deep
 python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./demo_out
+
+# 計算 JLCPCB 6 層 JLC06161H-3313 阻抗或直接從 design.json 產出合併規則
+python ./scripts/calc_impedance.py --stackup jlc-6l-3313 --json
+python ./scripts/calc_impedance.py --contract design.json --emit-dru board.kicad_dru --emit-pro board.kicad_pro
 ```
+
+- **官方 `.kicad_sym` 單單元符號**：自動掃描本機 KiCad 符號庫、展開 `(extends ...)` 繼承、支援以腳號或符號腳名對映並同步至 PCB 焊盤，且自動補掛 `power:PWR_FLAG` 避免 `power_pin_not_driven` 誤報；遇到多單元符號（`unit > 1`）或本機找不到庫時優雅降級為通用方塊。
 
 ---
 

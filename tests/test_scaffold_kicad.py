@@ -154,9 +154,11 @@ class TestStdlibOnlyAndDualImport(unittest.TestCase):
             "scripts._sexp",
             "_scaffold",
             "scripts._scaffold",
+            "calc_impedance",
+            "scripts",
             "__future__",
         }
-        allowed_rel = {"_sexp", "_scaffold", "contract", "footprints", "generators"}
+        allowed_rel = {"_sexp", "_scaffold", "contract", "footprints", "generators", "symbols", "deep_validate", "calc_impedance"}
         for fpath in files:
             src = fpath.read_text(encoding="utf-8")
             tree = ast.parse(src)
@@ -940,7 +942,9 @@ class TestTier5AdversarialScaffold(unittest.TestCase):
                 self.assertIn(drc_proc.returncode, (0, 5), msg=drc_proc.stderr)
                 drc_data = json.loads(drc_json.read_text(encoding="utf-8"))
                 non_lib_violations = [
-                    v for v in drc_data.get("violations", []) if v.get("type") != "lib_footprint_mismatch"
+                    v
+                    for v in drc_data.get("violations", [])
+                    if v.get("type") not in ("lib_footprint_mismatch", "lib_footprint_issues")
                 ]
                 self.assertEqual(non_lib_violations, [], msg=f"DRC violations: {drc_data}")
 

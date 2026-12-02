@@ -19,6 +19,7 @@ from .contract import (
     new_uuid,
     validate_and_normalize_contract,
 )
+from .deep_validate import run_deep_validation
 from .footprints import (
     _ensure_justify_mirror,
     _ensure_uuid_child,
@@ -41,6 +42,13 @@ from .generators import (
     build_kicad_sch,
     scaffold_from_contract,
 )
+from .symbols import (
+    build_pwr_flag_symbol_ast,
+    find_symbol_dirs,
+    load_library_symbol,
+    resolve_component_pins_with_symbol,
+    resolve_symbol_file,
+)
 
 __all__ = [
     "CANONICAL_NETCLASSES",
@@ -51,9 +59,15 @@ __all__ = [
     "build_kicad_pro",
     "build_kicad_sch",
     "build_parametric_footprint_ast",
+    "build_pwr_flag_symbol_ast",
     "find_footprint_dirs",
+    "find_symbol_dirs",
+    "load_library_symbol",
     "new_uuid",
+    "resolve_component_pins_with_symbol",
     "resolve_footprint_file",
+    "resolve_symbol_file",
+    "run_deep_validation",
     "scaffold_from_contract",
     "validate_and_normalize_contract",
 ]

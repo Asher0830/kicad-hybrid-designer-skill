@@ -149,14 +149,11 @@ class TestNetClassContractAndDru(unittest.TestCase):
         self.assertIn("A.NetClass == 'DIFF_PAIR'", hs_dru)
 
         pwr_dru = (dru_dir / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
-        self.assertIn("A.NetName.matches('^SW.*')", pwr_dru)
-        self.assertIn("A.NetName.matches('^MOTOR.*')", pwr_dru)
+        self.assertIn("A.NetName == 'SW*'", pwr_dru)
+        self.assertIn("A.NetName == 'MOTOR*'", pwr_dru)
         self.assertIn("A.NetClass == 'POWER'", pwr_dru)
         self.assertIn("B.NetClass == 'LOGIC'", pwr_dru)
-        self.assertNotIn("SW*", pwr_dru)
-        self.assertNotIn("MOTOR*", pwr_dru)
-        self.assertNotIn("== 'SW*", pwr_dru)
-        self.assertNotIn("== 'MOTOR*", pwr_dru)
+        self.assertNotIn(".matches(", pwr_dru)
 
     def test_kicad_cli_drc_validation_on_compatible_dru_files(self) -> None:
         kicad_cli = _find_kicad_cli()
@@ -231,7 +228,46 @@ class TestNetClassContractAndDru(unittest.TestCase):
         self.assertIn("Power Rail Separation", hs_descs)
         self.assertIn("3W Crosstalk", hs_descs)
 
-        # 3. calc_impedance.py --emit-dru must compile & flag Computed rules
+        # 3. power_motor_emc.kicad_dru must compile cleanly & flag SW*/MOTOR* rules natively
+        pwr_board_sexp = """(kicad_pcb (version 20240108) (generator "unittest")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (net 0 "")
+  (net 1 "SW_BUCK")
+  (net 2 "MOTOR_A")
+  (net 3 "+3V3")
+  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+  (segment (start 5 5) (end 20 5) (width 0.25) (layer "F.Cu") (net 2))
+  (segment (start 5 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 5 10.35) (end 20 10.35) (width 0.25) (layer "F.Cu") (net 3))
+)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / "pwr_board.kicad_pcb").write_text(pwr_board_sexp, encoding="utf-8")
+            (tdir / "pwr_board.kicad_pro").write_text(pro_json, encoding="utf-8")
+            (tdir / "pwr_board.kicad_dru").write_text(
+                (REPO_ROOT / "resources" / "power_motor_emc.kicad_dru").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            pwr_drc = tdir / "pwr_drc.json"
+            pwr_proc = subprocess.run(
+                [kicad_cli, "pcb", "drc", "--format", "json", "-o", str(pwr_drc), str(tdir / "pwr_board.kicad_pcb")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertIn(pwr_proc.returncode, (0, 5), msg=f"kicad-cli failed: {pwr_proc.stderr}")
+            pwr_report = json.loads(pwr_drc.read_text(encoding="utf-8"))
+            pwr_descs = " | ".join(v.get("description", "") for v in pwr_report.get("violations", []))
+            self.assertIn("Motor & VM High-Current", pwr_descs)
+            self.assertIn("Motor/SMPS to 3V3 Logic Clearance", pwr_descs)
+
+        # 4. calc_impedance.py --emit-dru must compile & flag Computed rules
         with tempfile.TemporaryDirectory() as tmp:
             emit_path = Path(tmp) / "emitted.kicad_dru"
             res = subprocess.run(
@@ -439,6 +475,74 @@ class TestCalcImpedanceCpwgAndSolderMask(unittest.TestCase):
             self.assertEqual(res_bad.returncode, 1)
             self.assertIn("[FAIL]", res_bad.stdout)
             self.assertNotIn("Traceback", res_bad.stderr)
+
+    def test_jlc_6l_3313_and_contract_merge_dru_emit_pro(self) -> None:
+        script = str(SCRIPTS_DIR / "calc_impedance.py")
+        res_6l = subprocess.run(
+            [sys.executable, script, "--stackup", "jlc-6l-3313", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_6l.returncode, 0, msg=res_6l.stderr)
+        data_6l = json.loads(res_6l.stdout)
+        self.assertEqual(data_6l["stackup"], "jlc-6l-3313")
+        self.assertAlmostEqual(data_6l["params"]["er"], 4.10)
+        self.assertAlmostEqual(data_6l["params"]["h_mm"], 0.0994)
+        self.assertAlmostEqual(data_6l["single_ended"]["actual_ohm"], 50.0, delta=0.1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            contract_path = tdir / "design.json"
+            contract_path.write_text(
+                json.dumps(
+                    {
+                        "project": "hs6_board",
+                        "board": {"layers": 6, "width_mm": 80, "height_mm": 60},
+                        "fab": {
+                            "mode": "jlcpcb-6l-highspeed",
+                            "stackup": "jlc-6l-3313",
+                            "impedance": {"z0_ohm": 50, "zdiff_ohm": 90, "mode": "cpwg", "gap_mm": 0.15},
+                            "power_current_a": 4.0,
+                        },
+                        "netclasses": {
+                            "POWER": ["GND", "+3V3"],
+                            "USB_DIFF": ["USB_D_P", "USB_D_N"],
+                            "ETH_DIFF": ["ETH_TX_P", "ETH_TX_N"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dru = tdir / "hs6_board.kicad_dru"
+            out_pro = tdir / "hs6_board.kicad_pro"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--contract", str(contract_path),
+                    "--emit-dru", str(out_dru),
+                    "--emit-pro", str(out_pro),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            dru_text = out_dru.read_text(encoding="utf-8")
+            forms = parse_sexp_all(dru_text)
+            self.assertEqual(forms[0], ["version", "1"])
+            self.assertEqual(sum(1 for f in forms if f[0] == "version"), 1)
+            self.assertIn("High-Speed 3W Crosstalk Clearance", dru_text)
+            self.assertIn("Computed 50-Ohm Single-Ended", dru_text)
+
+            pro_data = json.loads(out_pro.read_text(encoding="utf-8"))
+            by_name = {c["name"]: c for c in pro_data["net_settings"]["classes"]}
+            self.assertIn("Default", by_name)
+            self.assertIn("track_width", by_name["POWER"])
+            self.assertIn("diff_pair_gap", by_name["USB_DIFF"])
+            self.assertIn("diff_pair_width", by_name["ETH_DIFF"])
 
 
 if __name__ == "__main__":
