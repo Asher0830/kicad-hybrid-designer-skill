@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import glob
+import glob  # noqa: F401 - re-exported for test mocking compatibility
 import json
-import shutil
+import shutil  # noqa: F401 - re-exported for test mocking compatibility
 import subprocess
 import sys
 from pathlib import Path
@@ -16,40 +16,32 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from ._kicad_env import find_kicad_cli
     from ._pipeline.fab_pack import build_fab_pack
     from ._sexp import find_sub, parse_sexp
 else:
+    from _kicad_env import find_kicad_cli
     from _pipeline.fab_pack import build_fab_pack
     from _sexp import find_sub, parse_sexp
 
 
-def find_kicad_cli() -> str | None:
-    found = shutil.which("kicad-cli")
-    if found:
-        return found
-    patterns = [
-        # macOS standard KiCad.app bundles & Homebrew
-        "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
-        "/Applications/KiCad*/KiCad.app/Contents/MacOS/kicad-cli",
-        "/opt/homebrew/bin/kicad-cli",
-        # Linux standard package & snap locations
-        "/usr/bin/kicad-cli",
-        "/usr/local/bin/kicad-cli",
-        "/snap/bin/kicad-cli",
-        # Windows standard & per-user installers
-        r"C:\Program Files\KiCad\*\bin\kicad-cli.exe",
-        r"C:\Users\*\AppData\Local\Programs\KiCad\*\bin\kicad-cli.exe",
-    ]
-    for pat in patterns:
-        matches = sorted(glob.glob(pat), reverse=True)
-        for cand in matches:
-            if Path(cand).is_file():
-                return cand
-    return None
+DEFAULT_CMD_TIMEOUT_SEC = 120.0
 
 
-def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603
+def run_cmd(
+    cmd: list[str],
+    *,
+    timeout: float | None = DEFAULT_CMD_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)  # nosec B603
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            cmd,
+            returncode=124,
+            stdout=exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
+            stderr=f"Command timed out after {timeout}s: {' '.join(cmd)}",
+        )
 
 
 def check_drc_unconnected(drc_report_path: Path) -> tuple[int, list[str]]:

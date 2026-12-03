@@ -350,11 +350,14 @@ def generate_jlcpcb_cpl(
         for ref, info in sorted(merged.items(), key=lambda kv: _natural_ref_key(kv[0])):
             if ref in excluded_refs or info["dnp"]:
                 continue
+            y_up = -float(info["y_mm"])
+            if abs(y_up) < 1e-9:
+                y_up = 0.0
             rows.append(
                 [
                     ref,
                     f"{float(info['x_mm']):.4f}mm",
-                    f"{float(info['y_mm']):.4f}mm",
+                    f"{y_up:.4f}mm",
                     _normalize_cpl_side(info["layer"]),
                     _fmt_rot_deg(float(info["rot_deg"])),
                 ]
@@ -368,11 +371,15 @@ def generate_jlcpcb_cpl(
         writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
         writer.writerows(rows)
 
-    return {
+    cpl_meta: dict[str, Any] = {
         "path": str(out_csv),
         "rows": len(rows),
         "source": source,
+        "orientation_note": "Verify SMT component rotations in JLCPCB 3D assembly preview before ordering.",
     }
+    if source == "pcb_ast":
+        cpl_meta["y_axis_inverted"] = True
+    return cpl_meta
 
 
 def generate_diy_jumper_checklist(

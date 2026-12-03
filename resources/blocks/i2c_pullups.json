@@ -1,0 +1,33 @@
+{
+  "block_name": "i2c_pullups",
+  "description": "Standard 4.7k I2C SDA/SCL pull-up resistor pair",
+  "netclasses": {
+    "POWER": [
+      "+3V3"
+    ]
+  },
+  "components": [
+    {
+      "ref": "R_I2C_SDA",
+      "value": "4.7k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23162",
+      "pins": {
+        "1": "+3V3",
+        "2": "I2C_SDA"
+      }
+    },
+    {
+      "ref": "R_I2C_SCL",
+      "value": "4.7k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23162",
+      "pins": {
+        "1": "+3V3",
+        "2": "I2C_SCL"
+      }
+    }
+  ]
+}

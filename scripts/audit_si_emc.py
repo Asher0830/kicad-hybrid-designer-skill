@@ -622,6 +622,9 @@ def _resolve_net_classes(
     return classes
 
 
+_NON_DIFF_BASE_NO_SEP = frozenset({"E", "I", "VI", "CS", "BT", "PI", "O", "R", "S", "T"})
+
+
 def extract_diff_pairs(
     net_names: Iterable[str],
     pro_netclasses: dict[str, set[str]] | None = None,
@@ -629,15 +632,20 @@ def extract_diff_pairs(
 ) -> dict[str, dict[str, str]]:
     """Identify differential pairs by P/N or +/- suffix, optionally filtered by .kicad_pro NetClasses."""
     candidates: dict[str, dict[str, str]] = defaultdict(dict)
+    has_sep: dict[str, bool] = {}
     for name in net_names:
         if not name:
             continue
-        m = re.match(r"^(.*?)(?:_?(P|N)|([+-]))$", name, re.IGNORECASE)
+        m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
         if m:
             base = m.group(1)
-            pol = (m.group(2) or m.group(3)).upper()
+            if not base:
+                continue
+            explicit_sep = bool(m.group(2) or m.group(4))
+            pol = (m.group(3) or m.group(4) or m.group(5)).upper()
             pol_norm = "P" if pol in ("P", "+") else "N"
             candidates[base][pol_norm] = name
+            has_sep[base] = has_sep.get(base, False) or explicit_sep
 
     has_pro = bool(pro_netclasses or pro_patterns)
     pairs: dict[str, dict[str, str]] = {}
@@ -649,8 +657,14 @@ def extract_diff_pairs(
             cls_n = _resolve_net_classes(sides["N"], pro_netclasses, pro_patterns)
             is_diff_p = any(c.upper() in DIFF_PAIR_NETCLASSES for c in cls_p)
             is_diff_n = any(c.upper() in DIFF_PAIR_NETCLASSES for c in cls_n)
-            if not (is_diff_p or is_diff_n) and cls_p and cls_n:
-                # Both nets explicitly assigned to non-differential NetClasses -> skip false positive
+            # In KiCad .kicad_pro, DEFAULT nets are omitted from netclass_assignments.
+            # Skip pairs where neither side belongs to a differential NetClass.
+            if not (is_diff_p or is_diff_n):
+                continue
+        else:
+            if not has_sep.get(base, False) and (
+                len(base) < 2 or base.upper() in _NON_DIFF_BASE_NO_SEP
+            ):
                 continue
         pairs[base] = sides
     return pairs
@@ -1174,7 +1188,7 @@ def _apply_waivers(
     return active, waived
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static SI / EMC / PI audit for KiCad .kicad_pcb files.")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
     parser.add_argument("--pro", help="Optional path to .kicad_pro for NetClass filtering (auto-detected if adjacent)")
@@ -1202,7 +1216,7 @@ def main() -> int:
     )
     parser.add_argument("--out-json", help="Optional path to save full JSON audit report")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 if any unwaived SI/EMC finding remains")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     pcb_path = Path(args.pcb).resolve()
     if not pcb_path.exists():

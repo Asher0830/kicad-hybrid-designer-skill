@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -147,7 +150,7 @@ def build_kicad_pcb(
                 layer=comp["layer"],
                 pins=comp_pins,
                 net_to_id=net_to_id,
-                sch_uuid=sch_uuids.get(comp["ref"]) if sch_uuids else None,
+                sch_uuid=comp.get("sch_path") or (sch_uuids.get(comp["ref"]) if sch_uuids else None),
                 dnp=comp["dnp"],
                 locked=comp["locked"],
                 lcsc=comp.get("lcsc", ""),
@@ -680,8 +683,20 @@ def build_kicad_pro(
 
 def _write_utf8_no_bom(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def scaffold_from_contract(
@@ -693,12 +708,13 @@ def scaffold_from_contract(
     footprints_dirs: list[Path] | None = None,
     symbols_dirs: list[Path] | None = None,
     no_kicad_lib: bool = False,
+    preserve_sch: bool = False,
     meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Read JSON Hardware Contract and write .kicad_sch, .kicad_pcb, optional .kicad_pro, and optional .kicad_dru."""
     raw_text = contract_path.read_text(encoding="utf-8-sig")
     raw_data = json.loads(raw_text)
-    contract = validate_and_normalize_contract(raw_data, default_project=contract_path.stem)
+    contract = validate_and_normalize_contract(raw_data, default_project=contract_path.stem, base_dir=contract_path.parent)
 
     if out_dir is not None:
         stem = contract["project_stem"]
@@ -727,8 +743,15 @@ def scaffold_from_contract(
         resolved_pins_by_ref=resolved_pins_by_ref,
     )
 
-    _write_utf8_no_bom(sch_path, dump_sexp(sch_ast) + "\n")
+    eff_preserve_sch = bool(preserve_sch or str(contract.get("source_of_truth") or "").lower() == "schematic")
+    sch_sha_before = hashlib.sha256(sch_path.read_bytes()).hexdigest() if (eff_preserve_sch and sch_path.is_file()) else None
+    if not eff_preserve_sch:
+        _write_utf8_no_bom(sch_path, dump_sexp(sch_ast) + "\n")
     _write_utf8_no_bom(pcb_path, dump_sexp(pcb_ast) + "\n")
+    if sch_sha_before is not None:
+        sch_sha_after = hashlib.sha256(sch_path.read_bytes()).hexdigest()
+        if sch_sha_after != sch_sha_before:
+            raise RuntimeError(f"Preserve-schematic invariant violated for {sch_path}")
 
     fab_rules: dict[str, Any] | None = None
     if contract.get("fab"):

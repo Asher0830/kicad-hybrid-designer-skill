@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -357,55 +358,18 @@ def _keepouts_canonical_signature(keepouts: list[dict[str, Any]]) -> list[dict[s
     return sig
 
 
-def run_forward_eco(
-    spec_path: Path,
-    pcb_path: Path,
-    *,
-    sch_path: Path | None = None,
-    pcb_only: bool = False,
-    sync_poses: bool = False,
-    keep_orphan_copper: bool = False,
-    footprints_dirs: list[Path] | None = None,
-    symbols_dirs: list[Path] | None = None,
-    no_kicad_lib: bool = False,
-    dry_run: bool = False,
-    no_backup: bool = False,
-) -> dict[str, Any]:
-    """Incrementally sync `design.json` into `.kicad_pcb` (and `.kicad_sch`/`.pro`/`.dru`), preserving routing."""
-    raw_spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    contract = validate_and_normalize_contract(raw_spec, default_project=spec_path.stem)
+def _sha256_file(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(pcb_root, list) or not pcb_root or pcb_root[0] != "kicad_pcb":
-        raise ValueError(f"Invalid .kicad_pcb S-expression: {pcb_path}")
 
-    if pcb_only:
-        eff_sch_path: Path | None = None
-    elif sch_path is not None:
-        eff_sch_path = sch_path
-    else:
-        cand_sch = pcb_path.with_suffix(".kicad_sch")
-        eff_sch_path = cand_sch if cand_sch.is_file() else None
-
-    existing_nets = extract_pcb_nets(pcb_root)
-    existing_sch_root_uuid, existing_sch_uuids = _extract_existing_sch_meta(eff_sch_path)
-
-    # Supplement sch_uuids from existing PCB footprints if schematic wasn't read
-    for item in pcb_root:
-        if isinstance(item, list) and item and item[0] == "footprint":
-            info = extract_footprint_info(item, existing_nets)
-            if info["ref"] and info["sch_uuid"] and info["ref"] not in existing_sch_uuids:
-                existing_sch_uuids[info["ref"]] = info["sch_uuid"]
-
-    sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = _build_kicad_sch_with_meta(
-        contract,
-        sch_uuids=existing_sch_uuids,
-        symbols_dirs=symbols_dirs,
-        no_kicad_lib=no_kicad_lib,
-        root_uuid=existing_sch_root_uuid,
-    )
-
-    # Reconcile net IDs without shifting any surviving net IDs
+def _reconcile_net_ids(
+    existing_nets: dict[int, str],
+    contract: dict[str, Any],
+    resolved_pins_by_ref: dict[str, dict[str, str]],
+) -> tuple[dict[str, int], list[str], set[int], list[str]]:
+    """Reconcile target nets with existing PCB net IDs without shifting surviving net IDs."""
     existing_name_to_id = {name: nid for nid, name in existing_nets.items() if name}
     target_net_names: list[str] = []
     seen_target_nets: set[str] = set()
@@ -432,427 +396,14 @@ def run_forward_eco(
     removed_nets = sorted(n for n in existing_name_to_id if n not in eco_net_to_id)
     removed_net_ids = {existing_name_to_id[n] for n in removed_nets}
     added_nets = sorted(n for n in eco_net_to_id if n and n not in existing_name_to_id)
+    return eco_net_to_id, removed_nets, removed_net_ids, added_nets
 
-    # Copper preservation / orphan pruning for deleted nets
-    copper_preserved = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
-    copper_pruned = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
-    copper_reassigned = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
 
-    # Build target components + mounting holes map
-    targets: dict[str, dict[str, Any]] = {}
-    target_order: list[str] = []
-    for comp in contract["components"]:
-        ref = comp["ref"]
-        targets[ref] = {
-            "kind": "component",
-            "data": comp,
-            "pins": resolved_pins_by_ref.get(ref, comp["pins"]),
-        }
-        target_order.append(ref)
-    for hole in contract["mounting_holes"]:
-        ref = hole["ref"]
-        targets[ref] = {
-            "kind": "mounting_hole",
-            "data": hole,
-            "pins": {"1": hole["net"]} if hole["net"] else {},
-        }
-        target_order.append(ref)
-
-    search_fp_dirs = [] if no_kicad_lib else find_footprint_dirs(footprints_dirs)
-    fp_lib_cache: dict[str, list | None] = {}
-
-    added_refs: list[str] = []
-    removed_refs: list[str] = []
-    updated_entries: list[dict[str, Any]] = []
-    unchanged_refs: list[str] = []
-    matched_refs: set[str] = set()
-
-    new_root: list[Any] = []
-    first_net_idx: int | None = None
-    last_fp_out_idx: int | None = None
-    explicit_pours = "pours" in raw_spec and raw_spec["pours"] is not None
-    explicit_keepouts = "keepouts" in raw_spec and raw_spec["keepouts"] is not None
-
-    for item in pcb_root:
-        if not isinstance(item, list) or not item:
-            new_root.append(item)
-            continue
-        tag = item[0]
-        if tag == "net":
-            if first_net_idx is None:
-                first_net_idx = len(new_root)
-            continue
-
-        if tag in ("segment", "arc", "via"):
-            net_sub = find_sub(item, "net")
-            nid = 0
-            if net_sub and len(net_sub) >= 2:
-                try:
-                    nid = int(net_sub[1])
-                except (TypeError, ValueError):
-                    nid = 0
-            if nid in removed_net_ids:
-                if keep_orphan_copper:
-                    net_sub[1] = 0  # type: ignore[index]
-                    copper_reassigned[tag] += 1
-                    new_root.append(item)
-                else:
-                    copper_pruned[tag] += 1
-            else:
-                copper_preserved[tag] += 1
-                new_root.append(item)
-            continue
-
-        if tag == "zone" and find_sub(item, "keepout") is None:
-            net_sub = find_sub(item, "net")
-            nid = 0
-            if net_sub and len(net_sub) >= 2:
-                try:
-                    nid = int(net_sub[1])
-                except (TypeError, ValueError):
-                    nid = 0
-            if nid in removed_net_ids:
-                if keep_orphan_copper:
-                    if net_sub is not None and len(net_sub) >= 2:
-                        net_sub[1] = 0
-                    nn_sub = find_sub(item, "net_name")
-                    if nn_sub is not None and len(nn_sub) >= 2:
-                        nn_sub[1] = QuotedStr("")
-                    copper_reassigned["pour_zone"] += 1
-                    new_root.append(item)
-                else:
-                    copper_pruned["pour_zone"] += 1
-            else:
-                new_root.append(item)
-            continue
-
-        if tag == "footprint":
-            info = extract_footprint_info(item, existing_nets)
-            ref = info["ref"]
-            if not ref or ref == "REF**":
-                last_fp_out_idx = len(new_root)
-                new_root.append(item)
-                continue
-            if ref not in targets:
-                removed_refs.append(ref)
-                continue
-
-            matched_refs.add(ref)
-            t_entry = targets[ref]
-            t_data = t_entry["data"]
-            t_pins = t_entry["pins"]
-            is_hole = t_entry["kind"] == "mounting_hole"
-
-            t_fp = t_data["footprint"]
-            fp_changed = bool(t_fp and t_fp != info["footprint"])
-            changes: list[str] = []
-
-            if fp_changed:
-                changes.append("footprint")
-                use_x = t_data["x_mm"] if sync_poses else info["x_mm"]
-                use_y = t_data["y_mm"] if sync_poses else info["y_mm"]
-                use_rot = t_data["rot_deg"] if sync_poses else info["rot_deg"]
-                use_layer = t_data["layer"] if sync_poses else info["layer"]
-                use_locked = t_data["locked"] if sync_poses else info["locked"]
-                if sync_poses and (
-                    abs(t_data["x_mm"] - info["x_mm"]) > 1e-4
-                    or abs(t_data["y_mm"] - info["y_mm"]) > 1e-4
-                    or abs((t_data["rot_deg"] - info["rot_deg"]) % 360.0) > 1e-4
-                ):
-                    changes.append("pose")
-                base_ast = _load_fp_base_ast(
-                    t_fp,
-                    t_pins,
-                    is_mounting_hole=is_hole,
-                    drill_mm=t_data.get("drill_mm", 3.2),
-                    pad_mm=t_data.get("pad_mm"),
-                    search_dirs=search_fp_dirs,
-                    no_kicad_lib=no_kicad_lib,
-                    lib_cache=fp_lib_cache,
-                )
-                replaced = adapt_footprint_ast(
-                    base_ast,
-                    fp_spec=t_fp,
-                    ref=ref,
-                    value=t_data["value"],
-                    x_mm=use_x,
-                    y_mm=use_y,
-                    rot_deg=use_rot,
-                    layer=use_layer,
-                    pins=t_pins,
-                    net_to_id=eco_net_to_id,
-                    sch_uuid=(ref_to_sch_uuid.get(ref) or info["sch_uuid"] or None) if not is_hole else None,
-                    dnp=t_data.get("dnp", False),
-                    locked=use_locked,
-                    lcsc=t_data.get("lcsc", ""),
-                    mpn=t_data.get("mpn", ""),
-                    datasheet=t_data.get("datasheet", ""),
-                )
-                last_fp_out_idx = len(new_root)
-                new_root.append(replaced)
-            else:
-                if sync_poses and t_data["layer"] != info["layer"]:
-                    changes.extend(["layer", "pose"])
-                    base_ast = _load_fp_base_ast(
-                        t_fp or info["footprint"],
-                        t_pins,
-                        is_mounting_hole=is_hole,
-                        drill_mm=t_data.get("drill_mm", 3.2),
-                        pad_mm=t_data.get("pad_mm"),
-                        search_dirs=search_fp_dirs,
-                        no_kicad_lib=no_kicad_lib,
-                        lib_cache=fp_lib_cache,
-                    )
-                    replaced = adapt_footprint_ast(
-                        base_ast,
-                        fp_spec=t_fp or info["footprint"],
-                        ref=ref,
-                        value=t_data["value"],
-                        x_mm=t_data["x_mm"],
-                        y_mm=t_data["y_mm"],
-                        rot_deg=t_data["rot_deg"],
-                        layer=t_data["layer"],
-                        pins=t_pins,
-                        net_to_id=eco_net_to_id,
-                        sch_uuid=(ref_to_sch_uuid.get(ref) or info["sch_uuid"] or None) if not is_hole else None,
-                        dnp=t_data.get("dnp", False),
-                        locked=t_data["locked"],
-                        lcsc=t_data.get("lcsc", ""),
-                        mpn=t_data.get("mpn", ""),
-                        datasheet=t_data.get("datasheet", ""),
-                    )
-                    last_fp_out_idx = len(new_root)
-                    new_root.append(replaced)
-                else:
-                    fp_node = copy.deepcopy(item)
-                    is_back = info["layer"] == "B.Cu"
-                    if _patch_footprint_property(fp_node, "Value", t_data["value"], is_back=is_back):
-                        changes.append("value")
-                    if not is_hole:
-                        for prop_k, spec_k in (("Datasheet", "datasheet"), ("LCSC", "lcsc"), ("MPN", "mpn")):
-                            new_pv = t_data.get(spec_k, "")
-                            if new_pv != info[spec_k]:
-                                if _patch_footprint_property(
-                                    fp_node, prop_k, new_pv, is_back=is_back, create_if_missing=bool(new_pv)
-                                ):
-                                    changes.append(spec_k)
-                        if _patch_footprint_dnp(fp_node, bool(t_data.get("dnp", False))):
-                            changes.append("dnp")
-                        if eff_sch_path is not None and ref in ref_to_sch_uuid:
-                            new_sch_u = ref_to_sch_uuid[ref]
-                            if new_sch_u and new_sch_u != info["sch_uuid"]:
-                                psub = find_sub(fp_node, "path")
-                                if psub is not None and len(psub) >= 2:
-                                    psub[1] = QuotedStr(f"/{new_sch_u}")
-                                else:
-                                    fp_node.append(["path", QuotedStr(f"/{new_sch_u}")])
-                                changes.append("sch_uuid")
-
-                    # Patch pad nets surgically in place
-                    pads_changed = False
-                    for pad in find_all_sub(fp_node, "pad"):
-                        pnum = str(pad[1]).strip() if len(pad) >= 2 else ""
-                        ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
-                        if not pnum or ptype == "np_thru_hole":
-                            continue
-                        new_net = t_pins.get(pnum, "")
-                        new_nid = eco_net_to_id.get(new_net, 0) if new_net else 0
-                        pnet = find_sub(pad, "net")
-                        old_nid = 0
-                        old_net = ""
-                        if pnet is not None:
-                            try:
-                                old_nid = int(pnet[1]) if len(pnet) >= 2 else 0
-                            except (TypeError, ValueError):
-                                old_nid = 0
-                            old_net = str(pnet[2]) if len(pnet) >= 3 else existing_nets.get(old_nid, "")
-                        if old_nid != new_nid or old_net != new_net:
-                            if pnet is not None:
-                                pnet[:] = ["net", new_nid, QuotedStr(new_net)]
-                            else:
-                                pad.append(["net", new_nid, QuotedStr(new_net)])
-                            pads_changed = True
-                    if pads_changed:
-                        changes.append("pins")
-
-                    if sync_poses:
-                        if _patch_footprint_pose_in_place(
-                            fp_node,
-                            x_mm=t_data["x_mm"],
-                            y_mm=t_data["y_mm"],
-                            rot_deg=t_data["rot_deg"],
-                            locked=t_data["locked"],
-                        ):
-                            changes.append("pose")
-
-                    last_fp_out_idx = len(new_root)
-                    new_root.append(fp_node)
-
-            if changes:
-                updated_entries.append({"ref": ref, "changes": changes})
-            else:
-                unchanged_refs.append(ref)
-            continue
-
-        new_root.append(item)
-
-    # Insert newly added footprints & mounting holes
-    new_fp_nodes: list[list] = []
-    for ref in target_order:
-        if ref in matched_refs:
-            continue
-        added_refs.append(ref)
-        t_entry = targets[ref]
-        t_data = t_entry["data"]
-        t_pins = t_entry["pins"]
-        is_hole = t_entry["kind"] == "mounting_hole"
-        fp_spec = t_data["footprint"]
-        base_ast = _load_fp_base_ast(
-            fp_spec,
-            t_pins,
-            is_mounting_hole=is_hole,
-            drill_mm=t_data.get("drill_mm", 3.2),
-            pad_mm=t_data.get("pad_mm"),
-            search_dirs=search_fp_dirs,
-            no_kicad_lib=no_kicad_lib,
-            lib_cache=fp_lib_cache,
-        )
-        new_fp_nodes.append(
-            adapt_footprint_ast(
-                base_ast,
-                fp_spec=fp_spec,
-                ref=ref,
-                value=t_data["value"],
-                x_mm=t_data["x_mm"],
-                y_mm=t_data["y_mm"],
-                rot_deg=t_data["rot_deg"],
-                layer=t_data["layer"],
-                pins=t_pins,
-                net_to_id=eco_net_to_id,
-                sch_uuid=ref_to_sch_uuid.get(ref) if not is_hole else None,
-                dnp=t_data.get("dnp", False),
-                locked=t_data["locked"],
-                lcsc=t_data.get("lcsc", ""),
-                mpn=t_data.get("mpn", ""),
-                datasheet=t_data.get("datasheet", ""),
-            )
-        )
-
-    # Re-insert reconciled `(net ...)` nodes
-    net_nodes = [["net", nid, QuotedStr(nname)] for nname, nid in sorted(eco_net_to_id.items(), key=lambda kv: kv[1])]
-    if first_net_idx is None:
-        insert_net_at = 1
-        for idx, it in enumerate(new_root):
-            if isinstance(it, list) and it and it[0] in ("version", "generator", "generator_version", "general", "paper", "layers", "setup"):
-                insert_net_at = idx + 1
-    else:
-        insert_net_at = first_net_idx
-
-    new_root[insert_net_at:insert_net_at] = net_nodes
-    if last_fp_out_idx is not None and last_fp_out_idx >= insert_net_at:
-        last_fp_out_idx += len(net_nodes)
-
-    if new_fp_nodes:
-        if last_fp_out_idx is not None:
-            insert_fp_at = last_fp_out_idx + 1
-        else:
-            insert_fp_at = insert_net_at + len(net_nodes)
-        new_root[insert_fp_at:insert_fp_at] = new_fp_nodes
-
-    # Board outline & thickness sync (only mutate Edge.Cuts if changed)
-    board_changed = False
-    pcb_outline = extract_pcb_board_outline(new_root)
-    if pcb_outline.get("thickness_mm") is None or abs(float(pcb_outline["thickness_mm"]) - contract["board"]["thickness_mm"]) > 1e-4:
-        gen_sub = find_sub(new_root, "general")
-        if gen_sub is not None:
-            thick_sub = find_sub(gen_sub, "thickness")
-            if thick_sub is not None and len(thick_sub) >= 2:
-                thick_sub[1] = contract["board"]["thickness_mm"]
-            else:
-                gen_sub.append(["thickness", contract["board"]["thickness_mm"]])
-            board_changed = True
-
-    if not _board_outline_matches(pcb_outline, contract["board"]):
-        filtered_root: list[Any] = []
-        edge_insert_idx: int | None = None
-        for idx, it in enumerate(new_root):
-            if (
-                isinstance(it, list)
-                and it
-                and it[0] in ("gr_rect", "gr_poly", "gr_circle", "gr_line", "gr_arc")
-                and find_sub(it, "layer") is not None
-                and len(find_sub(it, "layer") or []) >= 2
-                and str((find_sub(it, "layer") or ["", ""])[1]) == "Edge.Cuts"
-            ):
-                if edge_insert_idx is None:
-                    edge_insert_idx = len(filtered_root)
-                continue
-            filtered_root.append(it)
-        if edge_insert_idx is None:
-            edge_insert_idx = insert_net_at + len(net_nodes)
-        edge_nodes = _build_edge_cuts_nodes(contract["board"])
-        filtered_root[edge_insert_idx:edge_insert_idx] = edge_nodes
-        new_root = filtered_root
-        board_changed = True
-
-    # Keepouts sync (only when explicitly present in raw design.json)
-    keepouts_changed = False
-    if explicit_keepouts:
-        existing_ko = extract_pcb_keepouts(new_root)
-        if _keepouts_canonical_signature(existing_ko) != _keepouts_canonical_signature(contract["keepouts"]):
-            new_root = [
-                it
-                for it in new_root
-                if not (isinstance(it, list) and it and it[0] == "zone" and find_sub(it, "keepout") is not None)
-            ]
-            for ko in contract["keepouts"]:
-                new_root.append(_build_keepout_zone_node(ko))
-            keepouts_changed = True
-
-    # Pours sync (only when explicitly present in raw design.json; preserves unchanged pours & filled_polygon)
-    pours_changed = False
-    if explicit_pours:
-        existing_pours = extract_pcb_pours(new_root, existing_nets)
-        by_key_existing: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
-        for r_idx, pmeta in existing_pours:
-            by_key_existing.setdefault((pmeta["net"], pmeta["layer"]), []).append((r_idx, pmeta))
-
-        remove_zone_indices = {r_idx for r_idx, _ in existing_pours}
-        pours_to_append: list[list] = []
-        used_existing_indices: set[int] = set()
-
-        for pour in contract["pours"]:
-            key = (pour["net"], pour["layer"])
-            cand_list = [entry for entry in by_key_existing.get(key, []) if entry[0] not in used_existing_indices]
-            matched_idx: int | None = None
-            for r_idx, pmeta in cand_list:
-                pts_match = len(pmeta["points_mm"]) == len(pour["points_mm"]) and all(
-                    abs(a[0] - b[0]) <= 1e-3 and abs(a[1] - b[1]) <= 1e-3
-                    for a, b in zip(pmeta["points_mm"], pour["points_mm"])
-                )
-                if (
-                    pts_match
-                    and pmeta["priority"] == pour["priority"]
-                    and abs(pmeta["clearance_mm"] - pour["clearance_mm"]) <= 1e-4
-                ):
-                    matched_idx = r_idx
-                    break
-            if matched_idx is not None:
-                used_existing_indices.add(matched_idx)
-                remove_zone_indices.discard(matched_idx)
-                copper_preserved["pour_zone"] += 1
-            else:
-                pours_to_append.append(_build_pour_zone_node(pour, eco_net_to_id))
-                pours_changed = True
-
-        if remove_zone_indices:
-            pours_changed = True
-            new_root = [it for idx, it in enumerate(new_root) if idx not in remove_zone_indices]
-        new_root.extend(pours_to_append)
-    else:
-        copper_preserved["pour_zone"] = len(extract_pcb_pours(new_root, existing_nets))
-
-    # Sync .kicad_pro & .kicad_dru
+def _prepare_pro_and_dru(
+    pcb_path: Path,
+    contract: dict[str, Any],
+) -> tuple[Path, dict[str, Any] | None, Path | None, dict[str, Any] | None]:
+    """Build updated .kicad_pro data and optional fab_rules/.kicad_dru path."""
     fab_rules: dict[str, Any] | None = None
     if contract.get("fab"):
         if __package__ == "scripts._eco":
@@ -877,60 +428,518 @@ def run_forward_eco(
             pro_data = fresh_pro
 
     dru_path = pcb_path.with_suffix(".kicad_dru") if fab_rules is not None else None
+    return pro_path, pro_data, dru_path, fab_rules
 
+
+def _write_eco_outputs(
+    *,
+    pcb_path: Path,
+    new_root: list[Any],
+    eff_sch_path: Path | None,
+    sch_ast: list[Any],
+    pro_path: Path,
+    pro_data: dict[str, Any] | None,
+    dru_path: Path | None,
+    fab_rules: dict[str, Any] | None,
+    preserve_sch: bool,
+    dry_run: bool,
+    no_backup: bool,
+) -> tuple[list[str], list[str]]:
+    """Back up and atomically write Forward ECO outputs while enforcing preserve_sch."""
     backups: list[str] = []
     written_files: list[str] = []
-    if not dry_run:
-        if not no_backup:
-            for target_f in (pcb_path, eff_sch_path, pro_path if pro_data is not None else None, dru_path):
-                if target_f is not None:
-                    bak = backup_file(target_f)
-                    if bak is not None:
-                        backups.append(str(bak))
+    if dry_run:
+        return backups, written_files
 
-        write_utf8_no_bom(pcb_path, dump_sexp(new_root) + "\n")
-        written_files.append(str(pcb_path))
+    write_sch_target = None if preserve_sch else eff_sch_path
+    if not no_backup:
+        for target_f in (pcb_path, write_sch_target, pro_path if pro_data is not None else None, dru_path):
+            if target_f is not None:
+                bak = backup_file(target_f)
+                if bak is not None:
+                    backups.append(str(bak))
 
-        if eff_sch_path is not None:
-            write_utf8_no_bom(eff_sch_path, dump_sexp(sch_ast) + "\n")
-            written_files.append(str(eff_sch_path))
+    write_utf8_no_bom(pcb_path, dump_sexp(new_root) + "\n")
+    written_files.append(str(pcb_path))
 
-        if pro_data is not None:
-            write_utf8_no_bom(pro_path, json.dumps(pro_data, indent=2) + "\n")
-            written_files.append(str(pro_path))
+    if write_sch_target is not None:
+        write_utf8_no_bom(write_sch_target, dump_sexp(sch_ast) + "\n")
+        written_files.append(str(write_sch_target))
 
-        if dru_path is not None and fab_rules is not None:
-            write_utf8_no_bom(dru_path, fab_rules["merged_dru"])
-            written_files.append(str(dru_path))
+    if pro_data is not None:
+        write_utf8_no_bom(pro_path, json.dumps(pro_data, indent=2) + "\n")
+        written_files.append(str(pro_path))
+
+    if dru_path is not None and fab_rules is not None:
+        write_utf8_no_bom(dru_path, fab_rules["merged_dru"])
+        written_files.append(str(dru_path))
+
+    return backups, written_files
+
+
+def _filter_or_prune_copper(
+    item: list[Any],
+    tag: str,
+    removed_net_ids: set[int],
+    keep_orphan_copper: bool,
+    copper_preserved: dict[str, int],
+    copper_pruned: dict[str, int],
+    copper_reassigned: dict[str, int],
+) -> list[Any] | None:
+    """Preserve, reassign to net 0, or prune a copper item (`segment`, `arc`, `via`, `zone`)."""
+    net_sub = find_sub(item, "net")
+    nid = 0
+    if net_sub and len(net_sub) >= 2:
+        try:
+            nid = int(net_sub[1])
+        except (TypeError, ValueError):
+            nid = 0
+    if tag == "zone":
+        if nid in removed_net_ids:
+            if keep_orphan_copper:
+                if net_sub is not None and len(net_sub) >= 2:
+                    net_sub[1] = 0
+                nn_sub = find_sub(item, "net_name")
+                if nn_sub is not None and len(nn_sub) >= 2:
+                    nn_sub[1] = QuotedStr("")
+                copper_reassigned["pour_zone"] += 1
+                return item
+            copper_pruned["pour_zone"] += 1
+            return None
+        return item
+
+    if nid in removed_net_ids:
+        if keep_orphan_copper:
+            net_sub[1] = 0  # type: ignore[index]
+            copper_reassigned[tag] += 1
+            return item
+        copper_pruned[tag] += 1
+        return None
+    copper_preserved[tag] += 1
+    return item
+
+
+def _sync_existing_footprint(
+    item: list[Any],
+    info: dict[str, Any],
+    t_entry: dict[str, Any],
+    *,
+    existing_nets: dict[int, str],
+    eco_net_to_id: dict[str, int],
+    ref_to_sch_uuid: dict[str, str],
+    eff_sch_path: Path | None,
+    sync_poses: bool,
+    search_fp_dirs: list[Path],
+    no_kicad_lib: bool,
+    fp_lib_cache: dict[str, list | None],
+) -> tuple[list[Any], list[str]]:
+    """Reconcile an existing `.kicad_pcb` footprint against its target Contract entry."""
+    ref = info["ref"]
+    t_data, t_pins = t_entry["data"], t_entry["pins"]
+    is_hole = t_entry["kind"] == "mounting_hole"
+    t_fp = t_data["footprint"]
+    fp_changed = bool(t_fp and t_fp != info["footprint"])
+    changes: list[str] = []
+
+    if fp_changed or (sync_poses and t_data["layer"] != info["layer"]):
+        if fp_changed:
+            changes.append("footprint")
+            use_x = t_data["x_mm"] if sync_poses else info["x_mm"]
+            use_y = t_data["y_mm"] if sync_poses else info["y_mm"]
+            use_rot = t_data["rot_deg"] if sync_poses else info["rot_deg"]
+            use_layer = t_data["layer"] if sync_poses else info["layer"]
+            use_locked = t_data["locked"] if sync_poses else info["locked"]
+            if sync_poses and (
+                abs(t_data["x_mm"] - info["x_mm"]) > 1e-4
+                or abs(t_data["y_mm"] - info["y_mm"]) > 1e-4
+                or abs((t_data["rot_deg"] - info["rot_deg"]) % 360.0) > 1e-4
+            ):
+                changes.append("pose")
+        else:
+            changes.extend(["layer", "pose"])
+            use_x, use_y, use_rot, use_layer, use_locked = (
+                t_data["x_mm"], t_data["y_mm"], t_data["rot_deg"], t_data["layer"], t_data["locked"]
+            )
+        base_ast = _load_fp_base_ast(
+            t_fp or info["footprint"], t_pins, is_mounting_hole=is_hole,
+            drill_mm=t_data.get("drill_mm", 3.2), pad_mm=t_data.get("pad_mm"),
+            search_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, lib_cache=fp_lib_cache,
+        )
+        replaced = adapt_footprint_ast(
+            base_ast, fp_spec=t_fp or info["footprint"], ref=ref, value=t_data["value"],
+            x_mm=use_x, y_mm=use_y, rot_deg=use_rot, layer=use_layer, pins=t_pins,
+            net_to_id=eco_net_to_id,
+            sch_uuid=(t_data.get("sch_path") or ref_to_sch_uuid.get(ref) or info["sch_uuid"] or None) if not is_hole else None,
+            dnp=t_data.get("dnp", False), locked=use_locked,
+            lcsc=t_data.get("lcsc", ""), mpn=t_data.get("mpn", ""), datasheet=t_data.get("datasheet", ""),
+        )
+        return replaced, changes
+
+    fp_node = copy.deepcopy(item)
+    is_back = info["layer"] == "B.Cu"
+    if _patch_footprint_property(fp_node, "Value", t_data["value"], is_back=is_back):
+        changes.append("value")
+    if not is_hole:
+        for prop_k, spec_k in (("Datasheet", "datasheet"), ("LCSC", "lcsc"), ("MPN", "mpn")):
+            new_pv = t_data.get(spec_k, "")
+            if new_pv != info[spec_k] and _patch_footprint_property(fp_node, prop_k, new_pv, is_back=is_back, create_if_missing=bool(new_pv)):
+                changes.append(spec_k)
+        if _patch_footprint_dnp(fp_node, bool(t_data.get("dnp", False))):
+            changes.append("dnp")
+        new_sch_path_raw = t_data.get("sch_path") or (ref_to_sch_uuid.get(ref) if eff_sch_path is not None else None)
+        if new_sch_path_raw:
+            norm_new_path = new_sch_path_raw if new_sch_path_raw.startswith("/") else f"/{new_sch_path_raw}"
+            psub = find_sub(fp_node, "path")
+            cur_path = str(psub[1]).strip() if psub is not None and len(psub) >= 2 else ""
+            if cur_path != norm_new_path:
+                if psub is not None and len(psub) >= 2:
+                    psub[1] = QuotedStr(norm_new_path)
+                else:
+                    fp_node.append(["path", QuotedStr(norm_new_path)])
+                changes.append("sch_uuid")
+
+    if _patch_footprint_pads(fp_node, t_pins, eco_net_to_id, existing_nets):
+        changes.append("pins")
+    if sync_poses and _patch_footprint_pose_in_place(fp_node, x_mm=t_data["x_mm"], y_mm=t_data["y_mm"], rot_deg=t_data["rot_deg"], locked=t_data["locked"]):
+        changes.append("pose")
+    return fp_node, changes
+
+
+def _patch_footprint_pads(
+    fp_node: list[Any],
+    t_pins: dict[str, str],
+    eco_net_to_id: dict[str, int],
+    existing_nets: dict[int, str],
+) -> bool:
+    """Update pad net assignments in place and return True if any pad changed."""
+    pads_changed = False
+    for pad in find_all_sub(fp_node, "pad"):
+        pnum = str(pad[1]).strip() if len(pad) >= 2 else ""
+        ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
+        if not pnum or ptype == "np_thru_hole":
+            continue
+        new_net = t_pins.get(pnum, "")
+        new_nid = eco_net_to_id.get(new_net, 0) if new_net else 0
+        pnet = find_sub(pad, "net")
+        old_nid = 0
+        old_net = ""
+        if pnet is not None:
+            try:
+                old_nid = int(pnet[1]) if len(pnet) >= 2 else 0
+            except (TypeError, ValueError):
+                old_nid = 0
+            old_net = str(pnet[2]) if len(pnet) >= 3 else existing_nets.get(old_nid, "")
+        if old_nid != new_nid or old_net != new_net:
+            if pnet is not None:
+                pnet[:] = ["net", new_nid, QuotedStr(new_net)]
+            else:
+                pad.append(["net", new_nid, QuotedStr(new_net)])
+            pads_changed = True
+    return pads_changed
+
+
+def _sync_outline_keepouts_pours(
+    new_root: list[Any],
+    *,
+    contract: dict[str, Any],
+    existing_nets: dict[int, str],
+    eco_net_to_id: dict[str, int],
+    insert_net_at: int,
+    net_nodes_len: int,
+    explicit_keepouts: bool,
+    explicit_pours: bool,
+    copper_preserved: dict[str, int],
+) -> tuple[list[Any], bool, bool, bool]:
+    """Sync board thickness/Edge.Cuts, keepouts, and copper pours on `new_root`."""
+    board_changed = False
+    pcb_outline = extract_pcb_board_outline(new_root)
+    if pcb_outline.get("thickness_mm") is None or abs(float(pcb_outline["thickness_mm"]) - contract["board"]["thickness_mm"]) > 1e-4:
+        gen_sub = find_sub(new_root, "general")
+        if gen_sub is not None:
+            thick_sub = find_sub(gen_sub, "thickness")
+            if thick_sub is not None and len(thick_sub) >= 2:
+                thick_sub[1] = contract["board"]["thickness_mm"]
+            else:
+                gen_sub.append(["thickness", contract["board"]["thickness_mm"]])
+            board_changed = True
+
+    if not _board_outline_matches(pcb_outline, contract["board"]):
+        filtered_root: list[Any] = []
+        edge_insert_idx: int | None = None
+        for it in new_root:
+            if (
+                isinstance(it, list) and it and it[0] in ("gr_rect", "gr_poly", "gr_circle", "gr_line", "gr_arc")
+                and find_sub(it, "layer") is not None and len(find_sub(it, "layer") or []) >= 2
+                and str((find_sub(it, "layer") or ["", ""])[1]) == "Edge.Cuts"
+            ):
+                if edge_insert_idx is None:
+                    edge_insert_idx = len(filtered_root)
+                continue
+            filtered_root.append(it)
+        if edge_insert_idx is None:
+            edge_insert_idx = insert_net_at + net_nodes_len
+        filtered_root[edge_insert_idx:edge_insert_idx] = _build_edge_cuts_nodes(contract["board"])
+        new_root = filtered_root
+        board_changed = True
+
+    keepouts_changed = False
+    if explicit_keepouts:
+        existing_ko = extract_pcb_keepouts(new_root)
+        if _keepouts_canonical_signature(existing_ko) != _keepouts_canonical_signature(contract["keepouts"]):
+            new_root = [it for it in new_root if not (isinstance(it, list) and it and it[0] == "zone" and find_sub(it, "keepout") is not None)]
+            new_root.extend(_build_keepout_zone_node(ko) for ko in contract["keepouts"])
+            keepouts_changed = True
+
+    pours_changed = False
+    if explicit_pours:
+        existing_pours = extract_pcb_pours(new_root, existing_nets)
+        by_key_existing: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
+        for r_idx, pmeta in existing_pours:
+            by_key_existing.setdefault((pmeta["net"], pmeta["layer"]), []).append((r_idx, pmeta))
+        remove_zone_indices = {r_idx for r_idx, _ in existing_pours}
+        pours_to_append: list[list] = []
+        used_existing_indices: set[int] = set()
+        for pour in contract["pours"]:
+            cand_list = [e for e in by_key_existing.get((pour["net"], pour["layer"]), []) if e[0] not in used_existing_indices]
+            matched_idx = next(
+                (
+                    r_idx for r_idx, pmeta in cand_list
+                    if len(pmeta["points_mm"]) == len(pour["points_mm"])
+                    and all(abs(a[0] - b[0]) <= 1e-3 and abs(a[1] - b[1]) <= 1e-3 for a, b in zip(pmeta["points_mm"], pour["points_mm"]))
+                    and pmeta["priority"] == pour["priority"]
+                    and abs(pmeta["clearance_mm"] - pour["clearance_mm"]) <= 1e-4
+                ),
+                None,
+            )
+            if matched_idx is not None:
+                used_existing_indices.add(matched_idx)
+                remove_zone_indices.discard(matched_idx)
+                copper_preserved["pour_zone"] += 1
+            else:
+                pours_to_append.append(_build_pour_zone_node(pour, eco_net_to_id))
+                pours_changed = True
+        if remove_zone_indices:
+            pours_changed = True
+            new_root = [it for idx, it in enumerate(new_root) if idx not in remove_zone_indices]
+        new_root.extend(pours_to_append)
+    else:
+        copper_preserved["pour_zone"] = len(extract_pcb_pours(new_root, existing_nets))
+    return new_root, board_changed, keepouts_changed, pours_changed
+
+
+def _insert_new_footprints(
+    target_order: list[str],
+    targets: dict[str, dict[str, Any]],
+    matched_refs: set[str],
+    *,
+    eco_net_to_id: dict[str, int],
+    ref_to_sch_uuid: dict[str, str],
+    search_fp_dirs: list[Path],
+    no_kicad_lib: bool,
+    fp_lib_cache: dict[str, list | None],
+) -> tuple[list[str], list[list]]:
+    """Build footprint AST nodes for newly added components and mounting holes."""
+    added_refs: list[str] = []
+    new_fp_nodes: list[list] = []
+    for ref in target_order:
+        if ref in matched_refs:
+            continue
+        added_refs.append(ref)
+        t_entry = targets[ref]
+        t_data, t_pins, is_hole = t_entry["data"], t_entry["pins"], t_entry["kind"] == "mounting_hole"
+        base_ast = _load_fp_base_ast(
+            t_data["footprint"], t_pins, is_mounting_hole=is_hole, drill_mm=t_data.get("drill_mm", 3.2),
+            pad_mm=t_data.get("pad_mm"), search_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, lib_cache=fp_lib_cache,
+        )
+        new_fp_nodes.append(
+            adapt_footprint_ast(
+                base_ast, fp_spec=t_data["footprint"], ref=ref, value=t_data["value"],
+                x_mm=t_data["x_mm"], y_mm=t_data["y_mm"], rot_deg=t_data["rot_deg"], layer=t_data["layer"],
+                pins=t_pins, net_to_id=eco_net_to_id,
+                sch_uuid=(t_data.get("sch_path") or ref_to_sch_uuid.get(ref)) if not is_hole else None,
+                dnp=t_data.get("dnp", False), locked=t_data["locked"],
+                lcsc=t_data.get("lcsc", ""), mpn=t_data.get("mpn", ""), datasheet=t_data.get("datasheet", ""),
+            )
+        )
+    return added_refs, new_fp_nodes
+
+
+def _sync_footprints_and_zones(
+    pcb_root: list[Any],
+    *,
+    contract: dict[str, Any],
+    raw_spec: dict[str, Any],
+    existing_nets: dict[int, str],
+    eco_net_to_id: dict[str, int],
+    removed_net_ids: set[int],
+    resolved_pins_by_ref: dict[str, dict[str, str]],
+    ref_to_sch_uuid: dict[str, str],
+    eff_sch_path: Path | None,
+    sync_poses: bool,
+    keep_orphan_copper: bool,
+    footprints_dirs: list[Path] | None,
+    no_kicad_lib: bool,
+) -> dict[str, Any]:
+    """Reconcile footprints, copper items, nets, board outline, keepouts, and pours."""
+    copper_preserved = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
+    copper_pruned = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
+    copper_reassigned = {"segment": 0, "arc": 0, "via": 0, "pour_zone": 0}
+
+    targets: dict[str, dict[str, Any]] = {}
+    target_order: list[str] = []
+    for comp in contract["components"]:
+        ref = comp["ref"]
+        targets[ref] = {"kind": "component", "data": comp, "pins": resolved_pins_by_ref.get(ref, comp["pins"])}
+        target_order.append(ref)
+    for hole in contract["mounting_holes"]:
+        ref = hole["ref"]
+        targets[ref] = {"kind": "mounting_hole", "data": hole, "pins": {"1": hole["net"]} if hole["net"] else {}}
+        target_order.append(ref)
+
+    search_fp_dirs = [] if no_kicad_lib else find_footprint_dirs(footprints_dirs)
+    fp_lib_cache: dict[str, list | None] = {}
+    removed_refs: list[str] = []
+    updated_entries: list[dict[str, Any]] = []
+    unchanged_refs: list[str] = []
+    matched_refs: set[str] = set()
+    new_root: list[Any] = []
+    first_net_idx: int | None = None
+    last_fp_out_idx: int | None = None
+
+    for item in pcb_root:
+        if not isinstance(item, list) or not item:
+            new_root.append(item)
+            continue
+        tag = item[0]
+        if tag == "net":
+            if first_net_idx is None:
+                first_net_idx = len(new_root)
+            continue
+        if tag in ("segment", "arc", "via") or (tag == "zone" and find_sub(item, "keepout") is None):
+            kept = _filter_or_prune_copper(item, tag, removed_net_ids, keep_orphan_copper, copper_preserved, copper_pruned, copper_reassigned)
+            if kept is not None:
+                new_root.append(kept)
+            continue
+        if tag == "footprint":
+            info = extract_footprint_info(item, existing_nets)
+            ref = info["ref"]
+            if not ref or ref == "REF**":
+                last_fp_out_idx = len(new_root)
+                new_root.append(item)
+                continue
+            if ref not in targets:
+                removed_refs.append(ref)
+                continue
+            matched_refs.add(ref)
+            fp_out, changes = _sync_existing_footprint(
+                item, info, targets[ref], existing_nets=existing_nets, eco_net_to_id=eco_net_to_id,
+                ref_to_sch_uuid=ref_to_sch_uuid, eff_sch_path=eff_sch_path, sync_poses=sync_poses,
+                search_fp_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, fp_lib_cache=fp_lib_cache,
+            )
+            last_fp_out_idx = len(new_root)
+            new_root.append(fp_out)
+            (updated_entries.append({"ref": ref, "changes": changes}) if changes else unchanged_refs.append(ref))
+            continue
+        new_root.append(item)
+
+    added_refs, new_fp_nodes = _insert_new_footprints(
+        target_order, targets, matched_refs, eco_net_to_id=eco_net_to_id, ref_to_sch_uuid=ref_to_sch_uuid,
+        search_fp_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, fp_lib_cache=fp_lib_cache,
+    )
+
+    net_nodes = [["net", nid, QuotedStr(nname)] for nname, nid in sorted(eco_net_to_id.items(), key=lambda kv: kv[1])]
+    insert_net_at = first_net_idx if first_net_idx is not None else max(
+        [1] + [idx + 1 for idx, it in enumerate(new_root) if isinstance(it, list) and it and it[0] in ("version", "generator", "generator_version", "general", "paper", "layers", "setup")]
+    )
+    new_root[insert_net_at:insert_net_at] = net_nodes
+    if last_fp_out_idx is not None and last_fp_out_idx >= insert_net_at:
+        last_fp_out_idx += len(net_nodes)
+    if new_fp_nodes:
+        insert_fp_at = (last_fp_out_idx + 1) if last_fp_out_idx is not None else (insert_net_at + len(net_nodes))
+        new_root[insert_fp_at:insert_fp_at] = new_fp_nodes
+
+    new_root, board_changed, keepouts_changed, pours_changed = _sync_outline_keepouts_pours(
+        new_root, contract=contract, existing_nets=existing_nets, eco_net_to_id=eco_net_to_id,
+        insert_net_at=insert_net_at, net_nodes_len=len(net_nodes),
+        explicit_keepouts="keepouts" in raw_spec and raw_spec["keepouts"] is not None,
+        explicit_pours="pours" in raw_spec and raw_spec["pours"] is not None,
+        copper_preserved=copper_preserved,
+    )
+    return {
+        "new_root": new_root, "added_refs": added_refs, "removed_refs": removed_refs,
+        "updated_entries": updated_entries, "unchanged_refs": unchanged_refs,
+        "board_changed": board_changed, "keepouts_changed": keepouts_changed, "pours_changed": pours_changed,
+        "copper_preserved": copper_preserved, "copper_pruned": copper_pruned, "copper_reassigned": copper_reassigned,
+    }
+
+
+def run_forward_eco(
+    spec_path: Path,
+    pcb_path: Path,
+    *,
+    sch_path: Path | None = None,
+    pcb_only: bool = False,
+    preserve_sch: bool = False,
+    sync_poses: bool = False,
+    keep_orphan_copper: bool = False,
+    footprints_dirs: list[Path] | None = None,
+    symbols_dirs: list[Path] | None = None,
+    no_kicad_lib: bool = False,
+    dry_run: bool = False,
+    no_backup: bool = False,
+) -> dict[str, Any]:
+    """Incrementally sync `design.json` into `.kicad_pcb` (and `.kicad_sch`/`.pro`/`.dru`), preserving routing."""
+    raw_spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+    contract = validate_and_normalize_contract(raw_spec, default_project=spec_path.stem, base_dir=spec_path.parent)
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(pcb_root, list) or not pcb_root or pcb_root[0] != "kicad_pcb":
+        raise ValueError(f"Invalid .kicad_pcb S-expression: {pcb_path}")
+
+    eff_preserve_sch = bool(preserve_sch or str(contract.get("source_of_truth") or "").lower() == "schematic")
+    cand_sch = pcb_path.with_suffix(".kicad_sch")
+    eff_sch_path: Path | None = None if pcb_only else (sch_path if sch_path is not None else (cand_sch if cand_sch.is_file() else None))
+    sch_sha_before = _sha256_file(eff_sch_path) if eff_preserve_sch else None
+
+    existing_nets = extract_pcb_nets(pcb_root)
+    existing_sch_root_uuid, existing_sch_uuids = _extract_existing_sch_meta(eff_sch_path)
+    for item in pcb_root:
+        if isinstance(item, list) and item and item[0] == "footprint":
+            info = extract_footprint_info(item, existing_nets)
+            if info["ref"] and info["sch_uuid"] and info["ref"] not in existing_sch_uuids:
+                existing_sch_uuids[info["ref"]] = info["sch_uuid"]
+
+    sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = _build_kicad_sch_with_meta(
+        contract, sch_uuids=existing_sch_uuids, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, root_uuid=existing_sch_root_uuid,
+    )
+    eco_net_to_id, removed_nets, removed_net_ids, added_nets = _reconcile_net_ids(existing_nets, contract, resolved_pins_by_ref)
+
+    sync_res = _sync_footprints_and_zones(
+        pcb_root, contract=contract, raw_spec=raw_spec, existing_nets=existing_nets,
+        eco_net_to_id=eco_net_to_id, removed_net_ids=removed_net_ids,
+        resolved_pins_by_ref=resolved_pins_by_ref, ref_to_sch_uuid=ref_to_sch_uuid,
+        eff_sch_path=eff_sch_path, sync_poses=sync_poses, keep_orphan_copper=keep_orphan_copper,
+        footprints_dirs=footprints_dirs, no_kicad_lib=no_kicad_lib,
+    )
+    pro_path, pro_data, dru_path, fab_rules = _prepare_pro_and_dru(pcb_path, contract)
+    backups, written_files = _write_eco_outputs(
+        pcb_path=pcb_path, new_root=sync_res["new_root"], eff_sch_path=eff_sch_path, sch_ast=sch_ast,
+        pro_path=pro_path, pro_data=pro_data, dru_path=dru_path, fab_rules=fab_rules,
+        preserve_sch=eff_preserve_sch, dry_run=dry_run, no_backup=no_backup,
+    )
+    if sch_sha_before is not None and _sha256_file(eff_sch_path) != sch_sha_before:
+        raise RuntimeError(f"Preserve-schematic invariant violated for {eff_sch_path}")
 
     return {
-        "direction": "forward",
-        "spec": str(spec_path),
-        "pcb": str(pcb_path),
+        "direction": "forward", "spec": str(spec_path), "pcb": str(pcb_path),
         "sch": str(eff_sch_path) if eff_sch_path is not None else None,
-        "dry_run": bool(dry_run),
-        "sync_poses": bool(sync_poses),
-        "keep_orphan_copper": bool(keep_orphan_copper),
-        "backups": backups,
-        "written_files": written_files,
-        "symbol_fallbacks": symbol_fallbacks,
-        "nets": {
-            "added": added_nets,
-            "removed": removed_nets,
-            "total": len(eco_net_to_id) - 1,
-        },
+        "preserve_sch": eff_preserve_sch, "dry_run": bool(dry_run),
+        "sync_poses": bool(sync_poses), "keep_orphan_copper": bool(keep_orphan_copper),
+        "backups": backups, "written_files": written_files, "symbol_fallbacks": symbol_fallbacks,
+        "nets": {"added": added_nets, "removed": removed_nets, "total": len(eco_net_to_id) - 1},
         "components": {
-            "added": added_refs,
-            "removed": removed_refs,
-            "updated": updated_entries,
-            "unchanged": unchanged_refs,
+            "added": sync_res["added_refs"], "removed": sync_res["removed_refs"],
+            "updated": sync_res["updated_entries"], "unchanged": sync_res["unchanged_refs"],
         },
-        "board_changed": board_changed,
-        "keepouts_changed": keepouts_changed,
-        "pours_changed": pours_changed,
-        "copper": {
-            "preserved": copper_preserved,
-            "pruned": copper_pruned,
-            "reassigned_net0": copper_reassigned,
-        },
+        "board_changed": sync_res["board_changed"], "keepouts_changed": sync_res["keepouts_changed"], "pours_changed": sync_res["pours_changed"],
+        "copper": {"preserved": sync_res["copper_preserved"], "pruned": sync_res["copper_pruned"], "reassigned_net0": sync_res["copper_reassigned"]},
     }

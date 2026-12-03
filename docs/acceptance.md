@@ -84,3 +84,9 @@ Automated scripts cannot solve every physical layout constraint silently. Below 
 ## 5. Scope Guardrails (`v0.2.3`)
 
 Out of scope for `v0.2.3`: SPICE simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA fanout, panelization (use KiKit / KiBot), and multi-unit `.kicad_sym` expansion (planned for `v0.3.0`).
+
+---
+
+## 6. JLCPCB SMT CPL Orientation Notice (`v0.2.4`)
+
+Offline `pcb_ast` CPL fallback inverts KiCad Y-down coordinates (`-y_mm`) to match `kicad-cli pcb export pos`. Because KiCad and JLCPCB footprint zero-degree conventions differ for some ICs/diodes/connectors, always inspect component orientation in the JLCPCB 3D assembly preview before ordering.

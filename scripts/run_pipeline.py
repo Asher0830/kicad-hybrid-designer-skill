@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextlib
 import copy
+import io
 import json
 import subprocess  # nosec B404 - invokes sibling stdlib scripts and kicad-cli with explicit arg lists (shell=False)
 import sys
@@ -17,7 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
-    from . import calc_impedance, kicad_gate, route_freerouting
+    from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting
     from ._eco import run_forward_eco, write_utf8_no_bom
     from ._pipeline import (
         build_fab_pack,
@@ -34,8 +37,10 @@ if __package__ == "scripts":
     from ._scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
     from ._sexp import dump_sexp, parse_sexp
 else:
+    import audit_si_emc
     import calc_impedance
     import kicad_gate
+    import optimize_placement
     import route_freerouting
     from _eco import run_forward_eco, write_utf8_no_bom
     from _pipeline import (
@@ -119,8 +124,471 @@ def _sync_pro_and_dru(
     return pro_path, dru_path
 
 
-def _run_subprocess(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603
+DEFAULT_SUBPROCESS_TIMEOUT_SEC = 180.0
+
+
+def _run_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float | None = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)  # nosec B603
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            cmd,
+            returncode=124,
+            stdout=exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
+            stderr=f"Command timed out after {timeout}s: {' '.join(cmd)}",
+        )
+
+
+def _run_si_audit_in_process(audit_argv: list[str], si_out: Path) -> dict[str, Any] | None:
+    """Run audit_si_emc in-process (eliminating extra Python subprocess overhead) and load JSON."""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            audit_si_emc.main(audit_argv)
+    except (SystemExit, Exception):
+        return None
+    if not si_out.is_file():
+        return None
+    try:
+        return json.loads(si_out.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _run_placement_in_process(place_argv: list[str]) -> tuple[int, str]:
+    """Run optimize_placement.main in-process and capture combined stdout/stderr."""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = optimize_placement.main(place_argv)
+        return int(rc), buf.getvalue().strip()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        return code, buf.getvalue().strip()
+    except Exception as exc:
+        msg = buf.getvalue().strip()
+        return 1, f"{msg}\n{exc}".strip() if msg else str(exc)
+
+
+def _stage_verify_parallel(
+    *,
+    pcb_path: Path,
+    sch_path: Path,
+    pro_path: Path,
+    reports_dir: Path,
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    si_strict: bool,
+    forbid_diff_vias: bool,
+    skip_kicad_cli: bool,
+) -> dict[str, Any]:
+    """Stage 4: Run read-only connectivity, DIY guardrails, SI/EMC, ERC, and DRC checks in parallel."""
+    si_out = reports_dir / "si_emc_audit.json"
+    erc_out = reports_dir / "erc_report.json"
+    drc_out = reports_dir / "drc_report.json"
+    for stale_path in (si_out, erc_out, drc_out):
+        stale_path.unlink(missing_ok=True)
+
+    ver_cfg = eff_contract.get("verification") if isinstance(eff_contract.get("verification"), dict) else {}
+    eff_si_strict = bool(si_strict or ver_cfg.get("si_strict", False))
+    audit_argv = ["--pcb", str(pcb_path), "--pro", str(pro_path), "--out-json", str(si_out)]
+    if eff_si_strict:
+        audit_argv.append("--strict")
+    if forbid_diff_vias or bool(ver_cfg.get("forbid_diff_vias", False)) or fab_mode == "jlcpcb-6l-highspeed":
+        audit_argv.append("--forbid-diff-vias")
+    waivers_list = ver_cfg.get("waivers") or []
+    if waivers_list:
+        waiver_file = reports_dir / "waivers_from_spec.json"
+        write_utf8_no_bom(waiver_file, json.dumps({"waivers": waivers_list}, indent=2) + "\n")
+        audit_argv.extend(["--waive", str(waiver_file)])
+
+    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
+
+    def _run_connectivity() -> dict[str, Any]:
+        final_pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        return check_pcb_connectivity(final_pcb_root)
+
+    def _run_diy() -> list[str]:
+        return kicad_gate.check_diy_water_wash(pcb_path, 0.8) if fab_mode == "diy-water-wash" else []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_conn = pool.submit(_run_connectivity)
+        fut_diy = pool.submit(_run_diy)
+        fut_erc = (
+            pool.submit(
+                _run_subprocess,
+                [kicad_cli, "sch", "erc", "--format", "json", "--severity-error", "-o", str(erc_out), str(sch_path)],
+            )
+            if (kicad_cli and sch_path.is_file())
+            else None
+        )
+        fut_drc = (
+            pool.submit(
+                _run_subprocess,
+                [kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "-o", str(drc_out), str(pcb_path)],
+            )
+            if kicad_cli
+            else None
+        )
+        # Run SI/EMC in-process on main thread while worker threads execute connectivity/DIY/kicad-cli
+        si_report = _run_si_audit_in_process(audit_argv, si_out)
+        connectivity = fut_conn.result()
+        diy_errors = fut_diy.result()
+        erc_proc = fut_erc.result() if fut_erc is not None else None
+        drc_proc = fut_drc.result() if fut_drc is not None else None
+
+    if erc_proc is not None and erc_proc.returncode not in (0, 5):
+        erc_report = {
+            "present": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "violations": [],
+            "cli_failed": True,
+            "returncode": erc_proc.returncode,
+        }
+    else:
+        erc_report = parse_erc_report(erc_out if kicad_cli else None)
+
+    if drc_proc is not None and drc_proc.returncode not in (0, 5):
+        drc_report = {
+            "present": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "unconnected_count": 0,
+            "violations": [],
+            "unconnected_items": [],
+            "cli_failed": True,
+            "returncode": drc_proc.returncode,
+        }
+    else:
+        drc_report = parse_drc_report(drc_out if kicad_cli else None)
+    return {
+        "connectivity": connectivity,
+        "diy_errors": diy_errors,
+        "si_report": si_report,
+        "eff_si_strict": eff_si_strict,
+        "kicad_cli": kicad_cli,
+        "erc_report": erc_report,
+        "drc_report": drc_report,
+        "erc_out": erc_out,
+        "drc_out": drc_out,
+        "si_out": si_out,
+    }
+
+
+def _stage_preflight(
+    *,
+    contract: dict[str, Any],
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    spec_path: Path,
+    out_dir: Path,
+    final_report_path: Path,
+    skip_deep_validate: bool,
+    strict_validate: bool,
+    require_routed: bool,
+    si_strict: bool,
+    footprints_dirs: list[Path] | None,
+    symbols_dirs: list[Path] | None,
+    no_kicad_lib: bool,
+    t0: float,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Stage 0: Deep Pre-Flight Validation (Pin-to-Pad + Subcircuit)."""
+    if skip_deep_validate:
+        return {"status": "skipped"}, None, None
+    deep_res = run_deep_validation(
+        eff_contract, footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib
+    )
+    deep_failed = deep_res["error_count"] > 0 or (strict_validate and deep_res["warning_count"] > 0)
+    stage_meta = {
+        "status": "failed" if deep_failed else "passed",
+        "error_count": deep_res["error_count"],
+        "warning_count": deep_res["warning_count"],
+        "waived_count": deep_res["waived_count"],
+    }
+    if not deep_failed:
+        return stage_meta, deep_res, None
+    empty_erc = {"present": False, "error_count": 0, "warning_count": 0, "violations": []}
+    empty_drc = {"present": False, "error_count": 0, "warning_count": 0, "unconnected_count": 0, "violations": [], "unconnected_items": []}
+    empty_conn = {"checked_nets": 0, "fully_connected_nets": 0, "incomplete_nets": [], "unfilled_pour_zones": [], "same_layer_shorts": [], "all_connected": False}
+    suggestions = build_repair_suggestions(
+        deep_validation=deep_res, erc_report=empty_erc, drc_report=empty_drc, connectivity=empty_conn, diy_errors=[], si_report=None, fab_mode=fab_mode
+    )
+    payload = {
+        "schema_version": "1.0",
+        "project": contract["project"],
+        "project_stem": contract["project_stem"],
+        "mode": fab_mode,
+        "spec": str(spec_path),
+        "out_dir": str(out_dir),
+        "files": {},
+        "stages": {"validate_deep": stage_meta},
+        "iron_laws": {
+            "erc_zero_errors": {"passed": None, "skipped": True, "error_count": 0, "warning_count": 0, "symbol_fallbacks": []},
+            "routed_100_percent": {"passed": False, "require_routed": require_routed, "drc_unconnected_count": None, "ast_incomplete_nets": 0, "same_layer_shorts": 0},
+            "drc_zero_errors": {"passed": None, "skipped": True, "error_count": 0, "diy_guardrail_errors": 0},
+            "si_emc_zero_unwaived": {"passed": None, "si_strict": si_strict, "unwaived_errors": 0, "unwaived_warnings": 0, "waived_count": 0},
+            "all_passed": False,
+            "status": "failed_preflight",
+        },
+        "diagnostics": {"deep_validation": deep_res},
+        "repair_suggestions": suggestions,
+        "exports": None,
+        "elapsed_sec": round(time.monotonic() - t0, 3),
+    }
+    write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
+    return stage_meta, deep_res, payload
+
+
+def _stage_rules(eff_contract: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Stage 1: Stackup impedance, IPC-2221 & DRU/PRO rule synthesis."""
+    fab_rules = calc_impedance.compute_fab_rules(eff_contract)
+    stage_meta = {
+        "status": "passed",
+        "fab_mode": fab_rules["fab_mode"],
+        "stackup": fab_rules["stackup"],
+        "base_dru_template": fab_rules["base_dru_template"],
+    }
+    return fab_rules, stage_meta
+
+
+def _stage_sync(
+    *,
+    spec_path: Path,
+    pcb_path: Path,
+    sch_path: Path,
+    reports_dir: Path,
+    eff_contract: dict[str, Any],
+    fab_rules: dict[str, Any],
+    force_scaffold: bool,
+    preserve_sch: bool,
+    sync_poses: bool,
+    footprints_dirs: list[Path] | None,
+    symbols_dirs: list[Path] | None,
+    no_kicad_lib: bool,
+) -> dict[str, Any]:
+    """Stage 2A/2B: Resolve --preserve-sch and run fresh scaffold or Forward ECO."""
+    eff_preserve_sch = bool(preserve_sch or str(eff_contract.get("source_of_truth") or "").lower() == "schematic")
+    if eff_preserve_sch and eff_contract.get("source_schematic"):
+        cand_src_sch = Path(eff_contract["source_schematic"])
+        if not cand_src_sch.is_absolute():
+            cand_src_sch = (spec_path.parent / cand_src_sch).resolve()
+        if cand_src_sch.is_file():
+            sch_path = cand_src_sch
+
+    symbol_fallbacks: list[str] = []
+    is_existing_pcb = pcb_path.is_file() and not force_scaffold
+    if not is_existing_pcb:
+        scaffold_meta: dict[str, Any] = {}
+        scaffold_from_contract(
+            spec_path, out_sch=sch_path, out_pcb=pcb_path, footprints_dirs=footprints_dirs,
+            symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, preserve_sch=eff_preserve_sch, meta_out=scaffold_meta,
+        )
+        symbol_fallbacks = list(scaffold_meta.get("symbol_fallbacks") or [])
+        pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
+        stage_meta = {"status": "passed", "action": "scaffold", "symbol_fallbacks": symbol_fallbacks}
+    else:
+        eco_diff = run_forward_eco(
+            spec_path, pcb_path, sch_path=sch_path if sch_path.is_file() else None, preserve_sch=eff_preserve_sch,
+            sync_poses=sync_poses, footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs,
+            no_kicad_lib=no_kicad_lib, dry_run=False, no_backup=False,
+        )
+        eco_diff_path = reports_dir / "eco_diff.json"
+        write_utf8_no_bom(eco_diff_path, json.dumps(eco_diff, indent=2) + "\n")
+        pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
+        stage_meta = {
+            "status": "passed",
+            "action": "eco_forward",
+            "eco_diff_path": str(eco_diff_path),
+            "components_added": len(eco_diff["components"]["added"]),
+            "components_removed": len(eco_diff["components"]["removed"]),
+            "components_updated": len(eco_diff["components"]["updated"]),
+            "copper_preserved": eco_diff["copper"]["preserved"],
+        }
+    return {
+        "sch_path": sch_path,
+        "pro_path": pro_path,
+        "dru_path": dru_path,
+        "is_existing_pcb": is_existing_pcb,
+        "symbol_fallbacks": symbol_fallbacks,
+        "stage_meta": stage_meta,
+    }
+
+
+def _stage_place(
+    *,
+    spec_path: Path,
+    pcb_path: Path,
+    reports_dir: Path,
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    is_existing_pcb: bool,
+    skip_placement: bool,
+    reoptimize_placement: bool,
+    placement_mode: str | None,
+    seed: int | None,
+) -> dict[str, Any]:
+    """Stage 2C: In-process constraint-aware placement optimization."""
+    has_movable = any(not c.get("locked", False) for c in eff_contract["components"])
+    should_place = has_movable and (
+        (not is_existing_pcb and not skip_placement)
+        or (is_existing_pcb and reoptimize_placement and not skip_placement)
+    )
+    if not should_place:
+        reason = "no_unlocked_components" if not has_movable else ("skip_placement" if skip_placement else "eco_preserved_existing_layout")
+        return {"status": "skipped", "reason": reason}
+
+    place_cfg = eff_contract.get("placement") if isinstance(eff_contract.get("placement"), dict) else {}
+    eff_place_mode = placement_mode or place_cfg.get("mode") or ("zero-jumper" if fab_mode == "diy-water-wash" else "balanced")
+    eff_seed = seed if seed is not None else int(place_cfg.get("seed", 42))
+    place_json = reports_dir / "placement_report.json"
+    place_argv = [
+        "--pcb", str(pcb_path),
+        "--contract", str(spec_path),
+        "--mode", str(eff_place_mode),
+        "--seed", str(eff_seed),
+        "--out-pcb", str(pcb_path),
+        "--out-json", str(place_json),
+    ]
+    if not is_existing_pcb:
+        place_argv.append("--no-backup")
+    rc, output = _run_placement_in_process(place_argv)
+    if rc != 0:
+        return {"status": "failed", "mode": eff_place_mode, "seed": eff_seed, "error": output}
+    p_data = json.loads(place_json.read_text(encoding="utf-8")) if place_json.is_file() else {}
+    return {
+        "status": "passed",
+        "mode": eff_place_mode,
+        "seed": eff_seed,
+        "winner": p_data.get("winner"),
+        "deltas_count": len(p_data.get("deltas") or []),
+        "report_path": str(place_json),
+    }
+
+
+def _stage_route(
+    *,
+    spec_path: Path,
+    pcb_path: Path,
+    pro_path: Path,
+    dru_path: Path,
+    reports_dir: Path,
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    is_existing_pcb: bool,
+    routing_strategy: str | None,
+    java_exe: str | None,
+    jar_path: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """Stage 3: Hybrid routing (Corridor / FreeRouting / Auto) + 45-deg polish."""
+    routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
+    eff_strategy = (routing_strategy or routing_cfg.get("strategy") or "auto").strip().lower()
+    has_corridor_specs = bool(eff_contract.get("routes") or eff_contract.get("buses"))
+    polish_enabled = bool(routing_cfg.get("polish_45deg", True))
+    chamfer_mm = float(routing_cfg.get("chamfer_mm", 0.5))
+
+    freerouting_skipped = False
+    routing_stage: dict[str, Any] = {"strategy": eff_strategy, "corridor": None, "freerouting": None, "polish": None}
+    if eff_strategy == "skip":
+        routing_stage["status"] = "skipped"
+        return routing_stage, freerouting_skipped
+
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    rules = RoutingRules.from_sources(
+        pcb_path, dru_path=dru_path if dru_path.is_file() else None, pro_path=pro_path if pro_path.is_file() else None, contract=eff_contract
+    )
+    if eff_strategy in ("corridor", "hybrid", "auto") and has_corridor_specs:
+        cor_report = route_corridors_on_ast(pcb_root, eff_contract, rules, replace_existing=True)
+        write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["corridor"] = cor_report
+
+    need_freerouting = eff_strategy in ("freerouting", "hybrid") or (
+        eff_strategy == "auto" and fab_mode != "diy-water-wash" and not check_pcb_connectivity(pcb_root)["all_connected"]
+    )
+    if need_freerouting:
+        fr_env = route_freerouting.check_freerouting_env(explicit_java=java_exe, explicit_jar=jar_path)
+        dsn_path, ses_path = pcb_path.with_suffix(".dsn"), pcb_path.with_suffix(".ses")
+        if fr_env["ready"]:
+            fr_json = reports_dir / "freerouting_report.json"
+            fr_cmd = [
+                sys.executable, str(SCRIPT_DIR / "route_freerouting.py"), "--pcb", str(pcb_path),
+                "--spec", str(spec_path), "--dsn", str(dsn_path), "--ses", str(ses_path),
+                "--no-polish", "--no-backup", "--out-json", str(fr_json),
+            ]
+            if has_corridor_specs or is_existing_pcb:
+                fr_cmd.append("--protect-existing")
+            if java_exe:
+                fr_cmd.extend(["--java", java_exe])
+            if jar_path:
+                fr_cmd.extend(["--jar", jar_path])
+            fr_proc = _run_subprocess(fr_cmd)
+            fr_data = json.loads(fr_json.read_text(encoding="utf-8")) if fr_json.is_file() else {}
+            routing_stage["freerouting"] = {
+                "status": "passed" if fr_proc.returncode == 0 else "failed",
+                "returncode": fr_proc.returncode,
+                "detail": fr_data or (fr_proc.stderr or fr_proc.stdout).strip(),
+            }
+        else:
+            dsn_text, dsn_meta = export_pcb_to_dsn(pcb_root, pcb_path=pcb_path, contract=eff_contract, protect_existing=bool(has_corridor_specs or is_existing_pcb))
+            write_utf8_no_bom(dsn_path, dsn_text)
+            freerouting_skipped = True
+            routing_stage["freerouting"] = {
+                "status": "skipped_missing_tool", "dsn_path": str(dsn_path), "dsn_meta": dsn_meta, "missing_reasons": fr_env["missing_reasons"],
+            }
+
+    if polish_enabled:
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True)
+        if polish_summary["splits_performed"] > 0 or polish_summary["bends_chamfered"] > 0:
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["polish"] = polish_summary
+
+    cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
+    routing_stage["status"] = "failed" if cor_errs else "passed"
+    return routing_stage, freerouting_skipped
+
+
+def _stage_export(
+    *,
+    export_dir: Path | None,
+    export_anyway: bool,
+    all_passed: bool,
+    kicad_cli: str | None,
+    sch_path: Path,
+    pcb_path: Path,
+    fab_mode: str,
+    spec_path: Path,
+    eff_contract: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+    """Stage 5: Optional lightweight manufacturing pack export."""
+    if export_dir is None:
+        return None, None, []
+    export_dir = export_dir.resolve()
+    if not (all_passed or export_anyway):
+        return None, {
+            "status": "skipped_gate_failed",
+            "reason": "Export blocked because not all 4 Iron Laws passed (pass --export-anyway to force).",
+        }, []
+    if kicad_cli:
+        export_errors = kicad_gate.export_artifacts(
+            kicad_cli, sch_path if sch_path.is_file() else None, pcb_path, fab_mode, export_dir, spec_path=spec_path
+        )
+        manifest = {
+            "export_dir": str(export_dir),
+            "kicad_cli_used": True,
+            "errors": export_errors,
+            "files": sorted(str(p.relative_to(export_dir)) for p in export_dir.rglob("*") if p.is_file()),
+        }
+        return manifest, {"status": "failed" if export_errors else "passed", **manifest}, export_errors
+    pack_info = build_fab_pack(
+        fab_mode, export_dir, pcb_path=pcb_path, sch_path=sch_path if sch_path.is_file() else None, contract=eff_contract
+    )
+    manifest = {"export_dir": str(export_dir), "kicad_cli_used": False, "errors": [], "fab_pack": pack_info}
+    return manifest, {"status": "passed", **manifest}, []
 
 
 def run_pipeline(
@@ -129,6 +597,7 @@ def run_pipeline(
     *,
     mode: str | None = None,
     force_scaffold: bool = False,
+    preserve_sch: bool = False,
     sync_poses: bool = False,
     skip_deep_validate: bool = False,
     strict_validate: bool = False,
@@ -152,448 +621,91 @@ def run_pipeline(
 ) -> tuple[int, dict[str, Any]]:
     """Run the full closed-loop KiCad design pipeline and return `(exit_code, report_dict)`."""
     t0 = time.monotonic()
-    spec_path = spec_path.resolve()
-    out_dir = out_dir.resolve()
+    spec_path, out_dir = spec_path.resolve(), out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     reports_dir = out_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     final_report_path = report_path.resolve() if report_path else (reports_dir / "pipeline_report.json")
 
     raw_data = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    contract = validate_and_normalize_contract(raw_data, default_project=spec_path.stem)
+    contract = validate_and_normalize_contract(raw_data, default_project=spec_path.stem, base_dir=spec_path.parent)
     fab_mode = _infer_fab_mode(contract, mode)
     eff_contract = _effective_contract_for_fab(contract, fab_mode)
     stem = contract["project_stem"]
-    sch_path = out_dir / f"{stem}.kicad_sch"
-    pcb_path = out_dir / f"{stem}.kicad_pcb"
+    sch_path, pcb_path = out_dir / f"{stem}.kicad_sch", out_dir / f"{stem}.kicad_pcb"
 
     stages: dict[str, Any] = {}
-
-    # ------------------------------------------------------------------
-    # Stage 0: Deep Pre-Flight Validation (Pin-to-Pad + Subcircuit)
-    # ------------------------------------------------------------------
-    deep_res: dict[str, Any] | None = None
-    if skip_deep_validate:
-        stages["validate_deep"] = {"status": "skipped"}
-    else:
-        deep_res = run_deep_validation(
-            eff_contract,
-            footprints_dirs=footprints_dirs,
-            symbols_dirs=symbols_dirs,
-            no_kicad_lib=no_kicad_lib,
-        )
-        deep_failed = deep_res["error_count"] > 0 or (strict_validate and deep_res["warning_count"] > 0)
-        stages["validate_deep"] = {
-            "status": "failed" if deep_failed else "passed",
-            "error_count": deep_res["error_count"],
-            "warning_count": deep_res["warning_count"],
-            "waived_count": deep_res["waived_count"],
-        }
-        if deep_failed:
-            empty_erc = {"present": False, "error_count": 0, "warning_count": 0, "violations": []}
-            empty_drc = {"present": False, "error_count": 0, "warning_count": 0, "unconnected_count": 0, "violations": [], "unconnected_items": []}
-            empty_conn = {"checked_nets": 0, "fully_connected_nets": 0, "incomplete_nets": [], "unfilled_pour_zones": [], "same_layer_shorts": [], "all_connected": False}
-            suggestions = build_repair_suggestions(
-                deep_validation=deep_res,
-                erc_report=empty_erc,
-                drc_report=empty_drc,
-                connectivity=empty_conn,
-                diy_errors=[],
-                si_report=None,
-                fab_mode=fab_mode,
-            )
-            payload = {
-                "schema_version": "1.0",
-                "project": contract["project"],
-                "project_stem": stem,
-                "mode": fab_mode,
-                "spec": str(spec_path),
-                "out_dir": str(out_dir),
-                "files": {},
-                "stages": stages,
-                "iron_laws": {
-                    "erc_zero_errors": {"passed": None, "skipped": True, "error_count": 0, "warning_count": 0, "symbol_fallbacks": []},
-                    "routed_100_percent": {"passed": False, "require_routed": require_routed, "drc_unconnected_count": None, "ast_incomplete_nets": 0, "same_layer_shorts": 0},
-                    "drc_zero_errors": {"passed": None, "skipped": True, "error_count": 0, "diy_guardrail_errors": 0},
-                    "si_emc_zero_unwaived": {"passed": None, "si_strict": si_strict, "unwaived_errors": 0, "unwaived_warnings": 0, "waived_count": 0},
-                    "all_passed": False,
-                    "status": "failed_preflight",
-                },
-                "diagnostics": {"deep_validation": deep_res},
-                "repair_suggestions": suggestions,
-                "exports": None,
-                "elapsed_sec": round(time.monotonic() - t0, 3),
-            }
-            write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
-            return 1, payload
-
-    # ------------------------------------------------------------------
-    # Stage 1: Stackup Impedance, IPC-2221 & DRU/PRO Rule Synthesis
-    # ------------------------------------------------------------------
-    fab_rules = calc_impedance.compute_fab_rules(eff_contract)
-    stages["fab_rules"] = {
-        "status": "passed",
-        "fab_mode": fab_rules["fab_mode"],
-        "stackup": fab_rules["stackup"],
-        "base_dru_template": fab_rules["base_dru_template"],
-    }
-
-    # ------------------------------------------------------------------
-    # Stage 2A / 2B: Scaffold (fresh) vs Forward ECO (existing PCB)
-    # ------------------------------------------------------------------
-    symbol_fallbacks: list[str] = []
-    is_existing_pcb = pcb_path.is_file() and not force_scaffold
-    if not is_existing_pcb:
-        scaffold_meta: dict[str, Any] = {}
-        scaffold_from_contract(
-            spec_path,
-            out_sch=sch_path,
-            out_pcb=pcb_path,
-            footprints_dirs=footprints_dirs,
-            symbols_dirs=symbols_dirs,
-            no_kicad_lib=no_kicad_lib,
-            meta_out=scaffold_meta,
-        )
-        symbol_fallbacks = list(scaffold_meta.get("symbol_fallbacks") or [])
-        pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
-        stages["project_sync"] = {
-            "status": "passed",
-            "action": "scaffold",
-            "symbol_fallbacks": symbol_fallbacks,
-        }
-    else:
-        eco_diff = run_forward_eco(
-            spec_path,
-            pcb_path,
-            sch_path=sch_path if sch_path.is_file() else None,
-            sync_poses=sync_poses,
-            footprints_dirs=footprints_dirs,
-            symbols_dirs=symbols_dirs,
-            no_kicad_lib=no_kicad_lib,
-            dry_run=False,
-            no_backup=False,
-        )
-        eco_diff_path = reports_dir / "eco_diff.json"
-        write_utf8_no_bom(eco_diff_path, json.dumps(eco_diff, indent=2) + "\n")
-        pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
-        stages["project_sync"] = {
-            "status": "passed",
-            "action": "eco_forward",
-            "eco_diff_path": str(eco_diff_path),
-            "components_added": len(eco_diff["components"]["added"]),
-            "components_removed": len(eco_diff["components"]["removed"]),
-            "components_updated": len(eco_diff["components"]["updated"]),
-            "copper_preserved": eco_diff["copper"]["preserved"],
-        }
-
-    # ------------------------------------------------------------------
-    # Stage 2C: Constraint-Aware Placement Optimization
-    # ------------------------------------------------------------------
-    has_movable = any(not c.get("locked", False) for c in eff_contract["components"])
-    should_place = (
-        has_movable
-        and (
-            (not is_existing_pcb and not skip_placement)
-            or (is_existing_pcb and reoptimize_placement and not skip_placement)
-        )
+    pre_stage, deep_res, fail_payload = _stage_preflight(
+        contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
+        final_report_path=final_report_path, skip_deep_validate=skip_deep_validate, strict_validate=strict_validate,
+        require_routed=require_routed, si_strict=si_strict, footprints_dirs=footprints_dirs,
+        symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, t0=t0,
     )
-    if should_place:
-        place_cfg = eff_contract.get("placement") if isinstance(eff_contract.get("placement"), dict) else {}
-        eff_place_mode = placement_mode or place_cfg.get("mode") or ("zero-jumper" if fab_mode == "diy-water-wash" else "balanced")
-        eff_seed = seed if seed is not None else int(place_cfg.get("seed", 42))
-        place_json = reports_dir / "placement_report.json"
-        place_cmd = [
-            sys.executable,
-            str(SCRIPT_DIR / "optimize_placement.py"),
-            "--pcb", str(pcb_path),
-            "--contract", str(spec_path),
-            "--mode", str(eff_place_mode),
-            "--seed", str(eff_seed),
-            "--out-pcb", str(pcb_path),
-            "--out-json", str(place_json),
-        ]
-        if not is_existing_pcb:
-            place_cmd.append("--no-backup")
-        p_res = _run_subprocess(place_cmd)
-        if p_res.returncode != 0:
-            stages["placement"] = {
-                "status": "failed",
-                "mode": eff_place_mode,
-                "seed": eff_seed,
-                "error": (p_res.stderr or p_res.stdout).strip(),
-            }
-        else:
-            p_data = json.loads(place_json.read_text(encoding="utf-8")) if place_json.is_file() else {}
-            stages["placement"] = {
-                "status": "passed",
-                "mode": eff_place_mode,
-                "seed": eff_seed,
-                "winner": p_data.get("winner"),
-                "deltas_count": len(p_data.get("deltas") or []),
-                "report_path": str(place_json),
-            }
-    else:
-        reason = "no_unlocked_components" if not has_movable else ("skip_placement" if skip_placement else "eco_preserved_existing_layout")
-        stages["placement"] = {"status": "skipped", "reason": reason}
+    stages["validate_deep"] = pre_stage
+    if fail_payload is not None:
+        return 1, fail_payload
 
-    # ------------------------------------------------------------------
-    # Stage 3: Hybrid Routing (Corridor / FreeRouting / Auto) + 45-deg Polish
-    # ------------------------------------------------------------------
-    routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
-    eff_strategy = (routing_strategy or routing_cfg.get("strategy") or "auto").strip().lower()
-    has_corridor_specs = bool(eff_contract.get("routes") or eff_contract.get("buses"))
-    polish_enabled = bool(routing_cfg.get("polish_45deg", True))
-    chamfer_mm = float(routing_cfg.get("chamfer_mm", 0.5))
+    fab_rules, stages["fab_rules"] = _stage_rules(eff_contract)
+    sync_res = _stage_sync(
+        spec_path=spec_path, pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, eff_contract=eff_contract,
+        fab_rules=fab_rules, force_scaffold=force_scaffold, preserve_sch=preserve_sch, sync_poses=sync_poses,
+        footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib,
+    )
+    sch_path, pro_path, dru_path = sync_res["sch_path"], sync_res["pro_path"], sync_res["dru_path"]
+    stages["project_sync"] = sync_res["stage_meta"]
 
-    freerouting_skipped = False
-    routing_stage: dict[str, Any] = {"strategy": eff_strategy, "corridor": None, "freerouting": None, "polish": None}
-
-    if eff_strategy == "skip":
-        routing_stage["status"] = "skipped"
-    else:
-        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-        rules = RoutingRules.from_sources(
-            pcb_path,
-            dru_path=dru_path if dru_path.is_file() else None,
-            pro_path=pro_path if pro_path.is_file() else None,
-            contract=eff_contract,
-        )
-
-        if eff_strategy in ("corridor", "hybrid", "auto") and has_corridor_specs:
-            cor_report = route_corridors_on_ast(pcb_root, eff_contract, rules, replace_existing=True)
-            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-            routing_stage["corridor"] = cor_report
-
-        need_freerouting = False
-        if eff_strategy in ("freerouting", "hybrid"):
-            need_freerouting = True
-        elif eff_strategy == "auto":
-            pre_conn = check_pcb_connectivity(pcb_root)
-            if not pre_conn["all_connected"] and fab_mode != "diy-water-wash":
-                need_freerouting = True
-
-        if need_freerouting:
-            fr_env = route_freerouting.check_freerouting_env(explicit_java=java_exe, explicit_jar=jar_path)
-            dsn_path = pcb_path.with_suffix(".dsn")
-            ses_path = pcb_path.with_suffix(".ses")
-            if fr_env["ready"]:
-                fr_json = reports_dir / "freerouting_report.json"
-                fr_cmd = [
-                    sys.executable,
-                    str(SCRIPT_DIR / "route_freerouting.py"),
-                    "--pcb", str(pcb_path),
-                    "--spec", str(spec_path),
-                    "--dsn", str(dsn_path),
-                    "--ses", str(ses_path),
-                    "--no-polish",
-                    "--no-backup",
-                    "--out-json", str(fr_json),
-                ]
-                if has_corridor_specs or is_existing_pcb:
-                    fr_cmd.append("--protect-existing")
-                if java_exe:
-                    fr_cmd.extend(["--java", java_exe])
-                if jar_path:
-                    fr_cmd.extend(["--jar", jar_path])
-                fr_proc = _run_subprocess(fr_cmd)
-                fr_data = json.loads(fr_json.read_text(encoding="utf-8")) if fr_json.is_file() else {}
-                routing_stage["freerouting"] = {
-                    "status": "passed" if fr_proc.returncode == 0 else "failed",
-                    "returncode": fr_proc.returncode,
-                    "detail": fr_data or (fr_proc.stderr or fr_proc.stdout).strip(),
-                }
-            else:
-                dsn_text, dsn_meta = export_pcb_to_dsn(
-                    pcb_root,
-                    pcb_path=pcb_path,
-                    contract=eff_contract,
-                    protect_existing=bool(has_corridor_specs or is_existing_pcb),
-                )
-                write_utf8_no_bom(dsn_path, dsn_text)
-                freerouting_skipped = True
-                routing_stage["freerouting"] = {
-                    "status": "skipped_missing_tool",
-                    "dsn_path": str(dsn_path),
-                    "dsn_meta": dsn_meta,
-                    "missing_reasons": fr_env["missing_reasons"],
-                }
-
-        if polish_enabled:
-            pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-            polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True)
-            if polish_summary["splits_performed"] > 0 or polish_summary["bends_chamfered"] > 0:
-                write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-            routing_stage["polish"] = polish_summary
-
-        cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
-        routing_stage["status"] = "failed" if cor_errs else "passed"
-
-    stages["routing"] = routing_stage
-
-    # ------------------------------------------------------------------
-    # Stage 4: Full Verification Gate (ERC + DRC + Connectivity + DIY + SI/EMC)
-    # ------------------------------------------------------------------
-    final_pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-    connectivity = check_pcb_connectivity(final_pcb_root)
-
-    diy_errors = kicad_gate.check_diy_water_wash(pcb_path, 0.8) if fab_mode == "diy-water-wash" else []
-
-    si_out = reports_dir / "si_emc_audit.json"
-    audit_cmd = [
-        sys.executable,
-        str(SCRIPT_DIR / "audit_si_emc.py"),
-        "--pcb", str(pcb_path),
-        "--pro", str(pro_path),
-        "--out-json", str(si_out),
-    ]
-    ver_cfg = eff_contract.get("verification") if isinstance(eff_contract.get("verification"), dict) else {}
-    eff_si_strict = bool(si_strict or ver_cfg.get("si_strict", False))
-    if eff_si_strict:
-        audit_cmd.append("--strict")
-    if forbid_diff_vias or bool(ver_cfg.get("forbid_diff_vias", False)) or fab_mode == "jlcpcb-6l-highspeed":
-        audit_cmd.append("--forbid-diff-vias")
-    waivers_list = ver_cfg.get("waivers") or []
-    if waivers_list:
-        waiver_file = reports_dir / "waivers_from_spec.json"
-        write_utf8_no_bom(waiver_file, json.dumps({"waivers": waivers_list}, indent=2) + "\n")
-        audit_cmd.extend(["--waive", str(waiver_file)])
-
-    _run_subprocess(audit_cmd)
-    si_report = json.loads(si_out.read_text(encoding="utf-8-sig")) if si_out.is_file() else None
-
-    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
-    kicad_cli_used = bool(kicad_cli)
-    erc_out = reports_dir / "erc_report.json"
-    drc_out = reports_dir / "drc_report.json"
-
-    if kicad_cli:
-        if sch_path.is_file():
-            _run_subprocess([
-                kicad_cli, "sch", "erc", "--format", "json",
-                "--severity-error", "-o", str(erc_out), str(sch_path),
-            ])
-        _run_subprocess([
-            kicad_cli, "pcb", "drc", "--format", "json",
-            "--severity-error", "-o", str(drc_out), str(pcb_path),
-        ])
-
-    erc_report = parse_erc_report(erc_out if kicad_cli else None)
-    drc_report = parse_drc_report(drc_out if kicad_cli else None)
-
+    stages["placement"] = _stage_place(
+        spec_path=spec_path, pcb_path=pcb_path, reports_dir=reports_dir, eff_contract=eff_contract, fab_mode=fab_mode,
+        is_existing_pcb=sync_res["is_existing_pcb"], skip_placement=skip_placement, reoptimize_placement=reoptimize_placement,
+        placement_mode=placement_mode, seed=seed,
+    )
+    stages["routing"], freerouting_skipped = _stage_route(
+        spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
+        eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"],
+        routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path,
+    )
+    v_res = _stage_verify_parallel(
+        pcb_path=pcb_path, sch_path=sch_path, pro_path=pro_path, reports_dir=reports_dir, eff_contract=eff_contract,
+        fab_mode=fab_mode, si_strict=si_strict, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
+    )
     iron_laws = evaluate_iron_laws(
-        erc_report=erc_report,
-        drc_report=drc_report,
-        connectivity=connectivity,
-        diy_errors=diy_errors,
-        si_report=si_report,
-        require_routed=require_routed,
-        si_strict=eff_si_strict,
-        kicad_cli_used=kicad_cli_used,
-        pcb_only=not sch_path.is_file(),
-        symbol_fallbacks=symbol_fallbacks,
+        erc_report=v_res["erc_report"], drc_report=v_res["drc_report"], connectivity=v_res["connectivity"],
+        diy_errors=v_res["diy_errors"], si_report=v_res["si_report"], require_routed=require_routed,
+        si_strict=v_res["eff_si_strict"], kicad_cli_used=bool(v_res["kicad_cli"]),
+        pcb_only=not sch_path.is_file(), symbol_fallbacks=sync_res["symbol_fallbacks"],
     )
-
     repair_suggestions = build_repair_suggestions(
-        deep_validation=deep_res,
-        erc_report=erc_report,
-        drc_report=drc_report,
-        connectivity=connectivity,
-        diy_errors=diy_errors,
-        si_report=si_report,
-        fab_mode=fab_mode,
-        freerouting_skipped=freerouting_skipped,
+        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
+        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
+        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped,
     )
-
     stages["verification"] = {
-        "status": iron_laws["status"],
-        "kicad_cli": kicad_cli,
-        "erc_report_path": str(erc_out) if erc_report["present"] else None,
-        "drc_report_path": str(drc_out) if drc_report["present"] else None,
-        "si_audit_path": str(si_out) if si_out.is_file() else None,
+        "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],
+        "erc_report_path": str(v_res["erc_out"]) if v_res["erc_report"]["present"] else None,
+        "drc_report_path": str(v_res["drc_out"]) if v_res["drc_report"]["present"] else None,
+        "si_audit_path": str(v_res["si_out"]) if v_res["si_out"].is_file() else None,
     }
-
-    # ------------------------------------------------------------------
-    # Stage 5: Optional Lightweight Manufacturing Pack Export
-    # ------------------------------------------------------------------
-    exports_manifest: dict[str, Any] | None = None
-    export_errors: list[str] = []
-    if export_dir is not None:
-        export_dir = export_dir.resolve()
-        if iron_laws["all_passed"] or export_anyway:
-            if kicad_cli:
-                export_errors = kicad_gate.export_artifacts(
-                    kicad_cli,
-                    sch_path if sch_path.is_file() else None,
-                    pcb_path,
-                    fab_mode,
-                    export_dir,
-                    spec_path=spec_path,
-                )
-                exports_manifest = {
-                    "export_dir": str(export_dir),
-                    "kicad_cli_used": True,
-                    "errors": export_errors,
-                    "files": sorted(str(p.relative_to(export_dir)) for p in export_dir.rglob("*") if p.is_file()),
-                }
-            else:
-                pack_info = build_fab_pack(
-                    fab_mode,
-                    export_dir,
-                    pcb_path=pcb_path,
-                    sch_path=sch_path if sch_path.is_file() else None,
-                    contract=eff_contract,
-                )
-                exports_manifest = {
-                    "export_dir": str(export_dir),
-                    "kicad_cli_used": False,
-                    "errors": [],
-                    "fab_pack": pack_info,
-                }
-            stages["export"] = {"status": "failed" if export_errors else "passed", **exports_manifest}
-        else:
-            stages["export"] = {
-                "status": "skipped_gate_failed",
-                "reason": "Export blocked because not all 4 Iron Laws passed (pass --export-anyway to force).",
-            }
+    exports_manifest, export_stage, export_errors = _stage_export(
+        export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
+        kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
+        spec_path=spec_path, eff_contract=eff_contract,
+    )
+    if export_stage is not None:
+        stages["export"] = export_stage
 
     payload: dict[str, Any] = {
-        "schema_version": "1.0",
-        "project": contract["project"],
-        "project_stem": stem,
-        "mode": fab_mode,
-        "spec": str(spec_path),
-        "out_dir": str(out_dir),
-        "files": {
-            "sch": str(sch_path) if sch_path.is_file() else None,
-            "pcb": str(pcb_path),
-            "pro": str(pro_path),
-            "dru": str(dru_path),
-        },
-        "stages": stages,
-        "iron_laws": iron_laws,
+        "schema_version": "1.0", "project": contract["project"], "project_stem": stem, "mode": fab_mode,
+        "spec": str(spec_path), "out_dir": str(out_dir),
+        "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
+        "stages": stages, "iron_laws": iron_laws,
         "diagnostics": {
-            "deep_validation": deep_res,
-            "erc": erc_report,
-            "drc": drc_report,
-            "connectivity": connectivity,
-            "diy_guardrail_errors": diy_errors,
-            "si_emc": si_report,
+            "deep_validation": deep_res, "erc": v_res["erc_report"], "drc": v_res["drc_report"],
+            "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"],
         },
-        "repair_suggestions": repair_suggestions,
-        "exports": exports_manifest,
-        "elapsed_sec": round(time.monotonic() - t0, 3),
+        "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
     }
-
     write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
-
-    if export_errors:
-        exit_code = 1
-    elif iron_laws["all_passed"]:
-        exit_code = 0
-    elif skip_kicad_cli and iron_laws["status"] == "partial_no_kicad":
-        exit_code = 0
-    else:
-        exit_code = 1
+    exit_code = 1 if export_errors else (0 if (iron_laws["all_passed"] or (skip_kicad_cli and iron_laws["status"] == "partial_no_kicad")) else 1)
     return exit_code, payload
 
 
@@ -605,6 +717,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", required=True, help="Output KiCad project & reports directory")
     parser.add_argument("--mode", choices=VALID_MODES, default=None, help="Override fabrication mode")
     parser.add_argument("--force-scaffold", action="store_true", help="Force fresh scaffold even if .kicad_pcb already exists")
+    parser.add_argument("--preserve-sch", action="store_true", help="Treat existing .kicad_sch as read-only (SHA-256 verified)")
     parser.add_argument("--sync-poses", action="store_true", help="In ECO mode, overwrite PCB poses from design.json")
     parser.add_argument("--skip-deep-validate", action="store_true", help="Skip Pin-to-Pad & subcircuit pre-flight checks")
     parser.add_argument("--strict-validate", action="store_true", help="Fail pre-flight on unwaived deep validation warnings")
@@ -649,6 +762,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out_dir),
             mode=args.mode,
             force_scaffold=bool(args.force_scaffold),
+            preserve_sch=bool(args.preserve_sch),
             sync_poses=bool(args.sync_poses),
             skip_deep_validate=bool(args.skip_deep_validate),
             strict_validate=bool(args.strict_validate),

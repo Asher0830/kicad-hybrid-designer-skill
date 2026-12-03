@@ -115,3 +115,20 @@ When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.jso
 
 - See [docs/acceptance.md](./docs/acceptance.md) for the **4 Automated Iron Laws**, generic fallback symbol ERC limitations, ESP32 reference board comparison benchmarks, and documented failure/`--lock` intervention cases.
 - Passing ERC/DRC and static `SI-001`..`SI-006` heuristics does **not** replace human sign-off on critical power loops, high-voltage creepage, thermal copper spreading, or RF impedance before fabrication.
+
+## Dual-Entry Workflow & Evidence Tier Protocol (`v0.2.4`)
+
+Before creating or editing `design.json`, classify the user's starting point:
+
+1. **Scenario A (From Scratch — no `.kicad_sch` yet)**:
+   - Check `project_docs/` (if present) for project specs, official pinout tables, or datasheets.
+   - **No-Guess Pin Rule**: Every component pin map MUST come from local `.kicad_sym`, validated `resources/blocks/*.json` blocks, verified official datasheets, or user-supplied files. Stop and ask the user for files whenever any red line triggers: (a) component > 48 pins, (b) obscure/paywalled/login-walled part or module, (c) > 1 Gbps / > 48 V / strict power-sequencing design, or (d) offline environment with missing local KiCad library.
+   - Use `python ./scripts/scaffold_kicad.py --search-lib "<query>" --json` and modular `includes` (`resources/blocks/*.json`) to avoid footprint typos.
+   - **Spec Review Gate**: Present BOM, key pin map, board dimensions/layers, and fabrication mode for user confirmation before running `run_pipeline.py`.
+2. **Scenario B (Existing `.kicad_sch` — PCB layout only)**:
+   - Run `python ./scripts/import_schematic.py --sch path/to/board.kicad_sch --out design.json` (sets `"source_of_truth": "schematic"` and preserves layout fields on re-import).
+   - Ask 4 PCB-only questions: board size/layers, locked edge/mechanical/RF parts, `placement.groups`, and fabrication mode.
+   - Run `python ./scripts/run_pipeline.py --spec design.json --out-dir path/to/build --preserve-sch` (read-only `.kicad_sch` verified by SHA-256).
+3. **Repair-Loop Circuit Breaker & Hard Physical Ceilings**:
+   - Cap automated `run_pipeline.py` repair retries at **3 rounds** (halt early if 2 consecutive rounds fail to reduce total error count, and escalate topology options to the user).
+   - Never attempt Scenario A full-auto layout for **DDR3/DDR4/LPDDR buses (< 0.8 mm BGA)**, **> 6–10 GHz 3D EM / eye-diagram tuning**, **ultra-low-noise μV analog / optical TIA Guard-Ring frontends**, or **high-power thermal / high-voltage creepage / rigid-flex** — switch to Scenario B instead.

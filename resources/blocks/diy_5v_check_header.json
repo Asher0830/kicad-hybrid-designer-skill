@@ -1,0 +1,44 @@
+{
+  "block_name": "diy_5v_check_header",
+  "description": "Single-sided DIY 5V power isolation check header (JP_5V_CHECK) with power indicator LED",
+  "netclasses": {
+    "POWER": [
+      "+5V_RAW",
+      "+5V",
+      "GND"
+    ]
+  },
+  "components": [
+    {
+      "ref": "JP_5V_CHECK",
+      "value": "Conn_01x02",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "locked": true,
+      "pins": {
+        "1": "+5V_RAW",
+        "2": "+5V"
+      }
+    },
+    {
+      "ref": "R_PWR_LED",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "pins": {
+        "1": "+5V",
+        "2": "PWR_LED_A"
+      }
+    },
+    {
+      "ref": "D_PWR",
+      "value": "LED_Green",
+      "lib_id": "Device:LED",
+      "footprint": "LED_THT:LED_D5.0mm",
+      "pins": {
+        "1": "GND",
+        "2": "PWR_LED_A"
+      }
+    }
+  ]
+}

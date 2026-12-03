@@ -1,0 +1,71 @@
+{
+  "block_name": "ldo_3v3_ams1117",
+  "description": "AMS1117-3.3 5V-to-3.3V LDO regulator with input/output decoupling group",
+  "netclasses": {
+    "POWER": [
+      "VBUS",
+      "+3V3",
+      "GND"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U_LDO",
+      "value": "AMS1117-3.3",
+      "lib_id": "Regulator_Linear:AMS1117-3.3",
+      "footprint": "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+      "lcsc": "C6186",
+      "pins": {
+        "1": "GND",
+        "2": "+3V3",
+        "3": "VBUS"
+      }
+    },
+    {
+      "ref": "C_LDO_IN",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C15850",
+      "pins": {
+        "1": "VBUS",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_LDO_OUT1",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C15850",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_LDO_OUT2",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    }
+  ],
+  "placement": {
+    "groups": [
+      {
+        "anchor": "U_LDO",
+        "members": [
+          "C_LDO_IN",
+          "C_LDO_OUT1",
+          "C_LDO_OUT2"
+        ],
+        "max_dist_mm": 5.0
+      }
+    ]
+  }
+}

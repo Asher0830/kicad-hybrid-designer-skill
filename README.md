@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.3-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.4-green.svg)](./CHANGELOG.md)
 
 [繁體中文版 README](./README.zh-TW.md)
 
@@ -146,10 +146,17 @@ Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42` (with adaptive solver 
 
 ---
 
-## Optional: KiCad MCP
+## Optional Add-ons (When Should You Install Them?)
 
-This repo bundles zero third-party MCP code. When [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (`v2.9.0`, MIT) is connected, the skill uses it silently for interactive GUI tweaks, `refill_zones`, and LCSC parts lookup (optional helper: `python ./scripts/setup_kicad_mcp.py --check`).
+The core package is pure Python stdlib and **does not bundle or auto-install** third-party binaries:
 
+| Scenario | Recommended Add-on | Notes |
+| :--- | :---: | :--- |
+| 1-layer DIY water-wash or small 2-layer boards | **None needed** | Built-in corridor/bus router + 45° polish + 4 Iron Laws suffice |
+| Medium/large 2/4/6-layer boards (30+ low-speed nets) | **FreeRouting** | User-installed Java 17+ & external `freerouting.jar` (GPLv3, not bundled) |
+| Auto copper zone refill (`refill_zones`) / LCSC lookup | **KiCad MCP** | Optional [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server) (`v2.9.0`, MIT); check via `python ./scripts/setup_kicad_mcp.py --check` |
+
+> **Existing Schematic Workflow (Scenario B)**: Run `python ./scripts/import_schematic.py --sch board.kicad_sch --out design.json` followed by `python ./scripts/run_pipeline.py --spec design.json --out-dir ./build --preserve-sch` to keep your hand-drawn `.kicad_sch` read-only (SHA-256 verified).
 ---
 
 ## License & Acknowledgements

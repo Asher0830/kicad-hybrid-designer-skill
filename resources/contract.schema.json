@@ -7,29 +7,80 @@
   "additionalProperties": true,
   "properties": {
     "project": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "minLength": 1,
       "description": "Project title and default output file stem (falls back to contract filename stem)."
     },
     "board": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Board physical dimensions, copper layer count, and Edge.Cuts outline geometry.",
       "properties": {
-        "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 100.0 },
-        "height_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 80.0 },
-        "origin_mm": { "$ref": "#/$defs/xy_point" },
-        "thickness_mm": { "type": "number", "exclusiveMinimum": 0, "default": 1.6 },
-        "layers": { "type": "integer", "enum": [1, 2, 4, 6], "default": 2 },
-        "outline": { "type": "string", "enum": ["rect", "poly", "polygon"], "default": "rect" },
+        "width_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "default": 100.0
+        },
+        "height_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "default": 80.0
+        },
+        "origin_mm": {
+          "$ref": "#/$defs/xy_point"
+        },
+        "thickness_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.6
+        },
+        "layers": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            4,
+            6
+          ],
+          "default": 2
+        },
+        "outline": {
+          "type": "string",
+          "enum": [
+            "rect",
+            "poly",
+            "polygon"
+          ],
+          "default": "rect"
+        },
         "outline_points_mm": {
-          "type": ["array", "null"],
-          "items": { "$ref": "#/$defs/xy_point" },
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/xy_point"
+          },
           "description": "Polygon vertices in mm; requires >= 3 points when outline is 'poly' or 'polygon'."
         }
       }
     },
     "netclasses": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Mapping of canonical NetClass names to arrays of net names.",
       "propertyNames": {
         "enum": [
@@ -46,55 +97,176 @@
       },
       "additionalProperties": {
         "type": "array",
-        "items": { "type": "string", "minLength": 1 }
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "components": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "List of electronic components with footprint, initial pose, and pin-to-net connections.",
       "items": {
         "type": "object",
-        "required": ["ref"],
+        "required": [
+          "ref"
+        ],
         "properties": {
-          "ref": { "type": "string", "minLength": 1, "description": "Unique reference designator (e.g., U1, R1)." },
-          "value": { "type": ["string", "number", "null"] },
-          "footprint": { "type": ["string", "null"], "description": "KiCad Lib:Footprint spec or footprint name." },
-          "lib_id": { "type": ["string", "null"], "minLength": 1, "description": "Schematic Lib:Symbol ID." },
-          "x_mm": { "type": "number", "default": 0.0 },
-          "y_mm": { "type": "number", "default": 0.0 },
-          "rot_deg": { "type": "number", "default": 0.0 },
-          "layer": { "type": "string", "enum": ["F.Cu", "B.Cu"], "default": "F.Cu" },
-          "dnp": { "type": "boolean", "default": false },
-          "locked": { "type": "boolean", "default": false },
-          "lcsc": { "type": ["string", "null"], "description": "Optional LCSC part number (e.g., C2913202)." },
-          "mpn": { "type": ["string", "null"], "description": "Optional Manufacturer Part Number." },
-          "datasheet": { "type": ["string", "null"], "description": "Optional datasheet URL or reference." },
+          "ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique reference designator (e.g., U1, R1)."
+          },
+          "value": {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "footprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "KiCad Lib:Footprint spec or footprint name."
+          },
+          "lib_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Schematic Lib:Symbol ID."
+          },
+          "x_mm": {
+            "type": "number",
+            "default": 0.0
+          },
+          "y_mm": {
+            "type": "number",
+            "default": 0.0
+          },
+          "rot_deg": {
+            "type": "number",
+            "default": 0.0
+          },
+          "layer": {
+            "type": "string",
+            "enum": [
+              "F.Cu",
+              "B.Cu"
+            ],
+            "default": "F.Cu"
+          },
+          "dnp": {
+            "type": "boolean",
+            "default": false
+          },
+          "locked": {
+            "type": "boolean",
+            "default": false
+          },
+          "lcsc": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional LCSC part number (e.g., C2913202)."
+          },
+          "mpn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Manufacturer Part Number."
+          },
+          "datasheet": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional datasheet URL or reference."
+          },
+          "sch_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional hierarchical schematic path (e.g., /uuid or /sheet_uuid/comp_uuid) for PCB schematic_parity."
+          },
           "nc": {
-            "type": ["array", "null"],
+            "type": [
+              "array",
+              "null"
+            ],
             "description": "Explicitly declared no-connect pin numbers or symbol pin names.",
-            "items": { "type": ["string", "integer"] }
+            "items": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            }
           },
           "pins": {
             "description": "Pin-to-net mapping (object {pin: net} or ordered array of net strings / {pin, net} dicts).",
             "oneOf": [
-              { "type": "null" },
+              {
+                "type": "null"
+              },
               {
                 "type": "object",
-                "additionalProperties": { "type": ["string", "null"] }
+                "additionalProperties": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
               },
               {
                 "type": "array",
                 "items": {
                   "oneOf": [
-                    { "type": ["string", "null"] },
+                    {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     {
                       "type": "object",
                       "properties": {
-                        "pin": { "type": ["string", "integer"] },
-                        "number": { "type": ["string", "integer"] },
-                        "pad": { "type": ["string", "integer"] },
-                        "net": { "type": ["string", "null"] },
-                        "signal": { "type": ["string", "null"] }
+                        "pin": {
+                          "type": [
+                            "string",
+                            "integer"
+                          ]
+                        },
+                        "number": {
+                          "type": [
+                            "string",
+                            "integer"
+                          ]
+                        },
+                        "pad": {
+                          "type": [
+                            "string",
+                            "integer"
+                          ]
+                        },
+                        "net": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "signal": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
                       }
                     }
                   ]
@@ -106,34 +278,93 @@
       }
     },
     "mounting_holes": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "Mechanical mounting holes (PTH when pad_mm > drill_mm or net is non-empty, otherwise NPTH).",
       "items": {
         "oneOf": [
-          { "$ref": "#/$defs/xy_pair_array" },
+          {
+            "$ref": "#/$defs/xy_pair_array"
+          },
           {
             "type": "object",
             "properties": {
-              "ref": { "type": ["string", "null"] },
-              "value": { "type": ["string", "null"] },
-              "footprint": { "type": ["string", "null"] },
-              "x_mm": { "type": "number" },
-              "y_mm": { "type": "number" },
-              "x": { "type": "number" },
-              "y": { "type": "number" },
-              "rot_deg": { "type": "number", "default": 0.0 },
-              "layer": { "type": "string", "enum": ["F.Cu", "B.Cu"], "default": "F.Cu" },
-              "drill_mm": { "type": "number", "exclusiveMinimum": 0, "default": 3.2 },
-              "pad_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-              "net": { "type": ["string", "null"] },
-              "locked": { "type": "boolean", "default": true }
+              "ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "footprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "x_mm": {
+                "type": "number"
+              },
+              "y_mm": {
+                "type": "number"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "rot_deg": {
+                "type": "number",
+                "default": 0.0
+              },
+              "layer": {
+                "type": "string",
+                "enum": [
+                  "F.Cu",
+                  "B.Cu"
+                ],
+                "default": "F.Cu"
+              },
+              "drill_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "default": 3.2
+              },
+              "pad_mm": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "exclusiveMinimum": 0
+              },
+              "net": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "locked": {
+                "type": "boolean",
+                "default": true
+              }
             }
           }
         ]
       }
     },
     "keepouts": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "Copper/placement keepout zones (e.g., RF antenna keepout areas).",
       "items": {
         "oneOf": [
@@ -141,40 +372,83 @@
             "type": "array",
             "minItems": 4,
             "maxItems": 4,
-            "items": { "type": "number" }
+            "items": {
+              "type": "number"
+            }
           },
           {
             "type": "object",
             "properties": {
-              "name": { "type": "string" },
-              "layer": { "type": "string" },
+              "name": {
+                "type": "string"
+              },
+              "layer": {
+                "type": "string"
+              },
               "layers": {
                 "type": "array",
                 "minItems": 1,
-                "items": { "type": "string", "minLength": 1 }
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
               },
               "points_mm": {
                 "type": "array",
                 "minItems": 3,
-                "items": { "$ref": "#/$defs/xy_point" }
+                "items": {
+                  "$ref": "#/$defs/xy_point"
+                }
               },
-              "x1_mm": { "type": "number" },
-              "y1_mm": { "type": "number" },
-              "x2_mm": { "type": "number" },
-              "y2_mm": { "type": "number" },
-              "min_x": { "type": "number" },
-              "min_y": { "type": "number" },
-              "max_x": { "type": "number" },
-              "max_y": { "type": "number" },
-              "x_mm": { "type": "number" },
-              "y_mm": { "type": "number" },
-              "width_mm": { "type": "number", "exclusiveMinimum": 0 },
-              "height_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "x1_mm": {
+                "type": "number"
+              },
+              "y1_mm": {
+                "type": "number"
+              },
+              "x2_mm": {
+                "type": "number"
+              },
+              "y2_mm": {
+                "type": "number"
+              },
+              "min_x": {
+                "type": "number"
+              },
+              "min_y": {
+                "type": "number"
+              },
+              "max_x": {
+                "type": "number"
+              },
+              "max_y": {
+                "type": "number"
+              },
+              "x_mm": {
+                "type": "number"
+              },
+              "y_mm": {
+                "type": "number"
+              },
+              "width_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "height_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
               "disallow": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "enum": ["tracks", "vias", "pads", "copperpour", "footprints"]
+                  "enum": [
+                    "tracks",
+                    "vias",
+                    "pads",
+                    "copperpour",
+                    "footprints"
+                  ]
                 }
               }
             }
@@ -183,123 +457,336 @@
       }
     },
     "fab": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Fabrication mode, stackup, controlled impedance targets, and IPC-2221 power parameters.",
       "properties": {
         "mode": {
-          "type": ["string", "null"],
-          "enum": ["diy-water-wash", "jlcpcb", "jlcpcb-2l", "jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc", null]
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "diy-water-wash",
+            "jlcpcb",
+            "jlcpcb-2l",
+            "jlcpcb-4l-highspeed",
+            "jlcpcb-6l-highspeed",
+            "power-motor-emc",
+            null
+          ]
         },
         "stackup": {
-          "type": ["string", "null"],
-          "enum": ["jlc-2l-0.8", "jlc-2l-1.6", "jlc-4l-3313", "jlc-4l-7628", "jlc-6l-3313", null]
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "jlc-2l-0.8",
+            "jlc-2l-1.6",
+            "jlc-4l-3313",
+            "jlc-4l-7628",
+            "jlc-6l-3313",
+            null
+          ]
         },
         "impedance": {
-          "type": ["object", "null"],
+          "type": [
+            "object",
+            "null"
+          ],
           "properties": {
-            "z0_ohm": { "type": "number", "exclusiveMinimum": 0, "default": 50.0 },
-            "zdiff_ohm": { "type": "number", "exclusiveMinimum": 0, "default": 90.0 },
-            "mode": { "type": "string", "enum": ["microstrip", "cpwg"], "default": "microstrip" },
-            "gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.15 },
-            "coplanar_gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.2 },
-            "solder_mask_thickness_mm": { "type": "number", "minimum": 0, "default": 0.025 },
-            "solder_mask_er": { "type": "number", "minimum": 1, "default": 3.5 }
+            "z0_ohm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 50.0
+            },
+            "zdiff_ohm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 90.0
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "microstrip",
+                "cpwg"
+              ],
+              "default": "microstrip"
+            },
+            "gap_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 0.15
+            },
+            "coplanar_gap_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 0.2
+            },
+            "solder_mask_thickness_mm": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0.025
+            },
+            "solder_mask_er": {
+              "type": "number",
+              "minimum": 1,
+              "default": 3.5
+            }
           }
         },
-        "power_current_a": { "type": "number", "exclusiveMinimum": 0, "default": 3.0 },
-        "temp_rise_c": { "type": "number", "exclusiveMinimum": 0, "default": 20.0 },
-        "copper_oz": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 }
+        "power_current_a": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 3.0
+        },
+        "temp_rise_c": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 20.0
+        },
+        "copper_oz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0
+        }
       }
     },
     "pours": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "Declarative copper pour zones (e.g., GND or power planes).",
       "items": {
         "type": "object",
-        "required": ["net", "layer"],
+        "required": [
+          "net",
+          "layer"
+        ],
         "properties": {
-          "net": { "type": "string", "minLength": 1 },
-          "layer": { "type": "string", "minLength": 1 },
-          "clearance_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.3 },
-          "priority": { "type": "integer", "minimum": 0, "default": 0 },
-          "min_thickness_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.25 },
-          "thermal_gap_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.5 },
-          "thermal_bridge_width_mm": { "type": "number", "exclusiveMinimum": 0, "default": 0.5 },
+          "net": {
+            "type": "string",
+            "minLength": 1
+          },
+          "layer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "clearance_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.3
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "min_thickness_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.25
+          },
+          "thermal_gap_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.5
+          },
+          "thermal_bridge_width_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.5
+          },
           "points_mm": {
-            "type": ["array", "null"],
+            "type": [
+              "array",
+              "null"
+            ],
             "minItems": 3,
-            "items": { "$ref": "#/$defs/xy_point" }
+            "items": {
+              "$ref": "#/$defs/xy_point"
+            }
           }
         }
       }
     },
     "placement": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Placement solver preferences, optional snap grid, and component proximity groups.",
       "properties": {
         "mode": {
-          "type": ["string", "null"],
-          "enum": ["balanced", "zero-jumper", "compact", null],
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "balanced",
+            "zero-jumper",
+            "compact",
+            null
+          ],
           "default": "balanced"
         },
-        "seed": { "type": ["integer", "null"], "default": 42 },
-        "grid_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": 42
+        },
+        "grid_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
         "groups": {
-          "type": ["array", "null"],
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "object",
-            "required": ["anchor", "members"],
+            "required": [
+              "anchor",
+              "members"
+            ],
             "properties": {
-              "anchor": { "type": "string", "minLength": 1 },
+              "anchor": {
+                "type": "string",
+                "minLength": 1
+              },
               "members": {
                 "type": "array",
                 "minItems": 1,
-                "items": { "type": "string", "minLength": 1 }
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
               },
-              "max_dist_mm": { "type": "number", "exclusiveMinimum": 0, "default": 5.0 },
-              "weight": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 }
+              "max_dist_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "default": 5.0
+              },
+              "weight": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "default": 1.0
+              }
             }
           }
         }
       }
     },
     "routing": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Stage 3 hybrid routing preferences, 45-degree chamfer polishing, default via geometry, and FreeRouting CLI settings.",
       "properties": {
         "strategy": {
-          "type": ["string", "null"],
-          "enum": ["auto", "corridor", "freerouting", "hybrid", null],
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "auto",
+            "corridor",
+            "freerouting",
+            "hybrid",
+            null
+          ],
           "default": "auto"
         },
         "polish_45deg": {
-          "type": ["boolean", "null"],
+          "type": [
+            "boolean",
+            "null"
+          ],
           "default": true
         },
         "chamfer_mm": {
-          "type": ["number", "null"],
+          "type": [
+            "number",
+            "null"
+          ],
           "exclusiveMinimum": 0,
           "default": 0.5
         },
         "default_layer": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "via": {
-          "type": ["object", "null"],
+          "type": [
+            "object",
+            "null"
+          ],
           "properties": {
-            "size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 0.6 },
-            "drill_mm": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 0.3 }
+            "size_mm": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "default": 0.6
+            },
+            "drill_mm": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "default": 0.3
+            }
           }
         },
         "freerouting": {
-          "type": ["object", "null"],
+          "type": [
+            "object",
+            "null"
+          ],
           "properties": {
-            "max_passes": { "type": ["integer", "null"], "minimum": 1, "default": 20 },
-            "timeout_sec": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": 120 },
+            "max_passes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "default": 20
+            },
+            "timeout_sec": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "default": 120
+            },
             "cli_profile": {
-              "type": ["string", "null"],
-              "enum": ["auto", "v1.9", "v2.0", null],
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "auto",
+                "v1.9",
+                "v2.0",
+                null
+              ],
               "default": "auto"
             }
           }
@@ -307,117 +794,319 @@
       }
     },
     "routes": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "Declarative point-to-point copper traces (and optional vias) emitted by the corridor router.",
       "items": {
         "type": "object",
-        "required": ["net", "points_mm"],
+        "required": [
+          "net",
+          "points_mm"
+        ],
         "properties": {
-          "net": { "type": "string", "minLength": 1 },
-          "layer": { "type": ["string", "null"], "minLength": 1 },
-          "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "net": {
+            "type": "string",
+            "minLength": 1
+          },
+          "layer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
+          "width_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0
+          },
           "points_mm": {
             "type": "array",
             "minItems": 2,
-            "items": { "$ref": "#/$defs/xy_point" }
+            "items": {
+              "$ref": "#/$defs/xy_point"
+            }
           },
           "vias": {
-            "type": ["array", "null"],
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "anyOf": [
-                { "$ref": "#/$defs/xy_pair_array" },
+                {
+                  "$ref": "#/$defs/xy_pair_array"
+                },
                 {
                   "type": "object",
                   "anyOf": [
-                    { "required": ["x_mm", "y_mm"] },
-                    { "required": ["x", "y"] }
+                    {
+                      "required": [
+                        "x_mm",
+                        "y_mm"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "x",
+                        "y"
+                      ]
+                    }
                   ],
                   "properties": {
-                    "x_mm": { "type": "number" },
-                    "y_mm": { "type": "number" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-                    "drill_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                    "x_mm": {
+                      "type": "number"
+                    },
+                    "y_mm": {
+                      "type": "number"
+                    },
+                    "x": {
+                      "type": "number"
+                    },
+                    "y": {
+                      "type": "number"
+                    },
+                    "size_mm": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "exclusiveMinimum": 0
+                    },
+                    "drill_mm": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "exclusiveMinimum": 0
+                    },
                     "layers": {
-                      "type": ["array", "null"],
+                      "type": [
+                        "array",
+                        "null"
+                      ],
                       "minItems": 2,
                       "maxItems": 2,
-                      "items": { "type": "string", "minLength": 1 }
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
                     }
                   }
                 }
               ]
             }
           },
-          "locked": { "type": ["boolean", "null"], "default": false },
-          "snap_endpoints": { "type": ["boolean", "null"], "default": true }
+          "locked": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": false
+          },
+          "snap_endpoints": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": true
+          }
         }
       }
     },
     "buses": {
-      "type": ["array", "null"],
+      "type": [
+        "array",
+        "null"
+      ],
       "description": "Declarative parallel bus corridors spaced by DRU/3W/fixed pitch with optional DIY Free-Bridge jumper annotations.",
       "items": {
         "type": "object",
-        "required": ["name", "nets"],
+        "required": [
+          "name",
+          "nets"
+        ],
         "properties": {
-          "name": { "type": "string", "minLength": 1 },
-          "layer": { "type": ["string", "null"], "minLength": 1 },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "layer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
           "nets": {
             "type": "array",
             "minItems": 1,
             "uniqueItems": true,
-            "items": { "type": "string", "minLength": 1 }
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           },
           "spacing_mode": {
-            "type": ["string", "null"],
-            "enum": ["dru", "3w", "fixed", null],
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "dru",
+              "3w",
+              "fixed",
+              null
+            ],
             "default": "dru"
           },
-          "pitch_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-          "width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-          "extra_clearance_mm": { "type": ["number", "null"], "minimum": 0, "default": 0.0 },
+          "pitch_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0
+          },
+          "width_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0
+          },
+          "extra_clearance_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "default": 0.0
+          },
           "axis": {
-            "type": ["string", "null"],
-            "enum": ["auto", "horizontal", "vertical", null],
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "auto",
+              "horizontal",
+              "vertical",
+              null
+            ],
             "default": "auto"
           },
-          "corridor_offset_mm": { "type": ["number", "null"] },
+          "corridor_offset_mm": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "waypoints_mm": {
-            "type": ["array", "null"],
+            "type": [
+              "array",
+              "null"
+            ],
             "minItems": 2,
-            "items": { "$ref": "#/$defs/xy_point" }
+            "items": {
+              "$ref": "#/$defs/xy_point"
+            }
           },
-          "source_ref": { "type": ["string", "null"], "minLength": 1 },
-          "target_ref": { "type": ["string", "null"], "minLength": 1 },
+          "source_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
+          "target_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
           "free_bridge_refs": {
-            "type": ["array", "null"],
-            "items": { "type": "string", "minLength": 1 }
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           },
-          "locked": { "type": ["boolean", "null"], "default": false }
+          "locked": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": false
+          }
         }
       }
     },
     "verification": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "properties": {
-        "si_audit": { "type": "boolean" },
-        "si_strict": { "type": "boolean" },
-        "forbid_diff_vias": { "type": "boolean" },
+        "si_audit": {
+          "type": "boolean"
+        },
+        "si_strict": {
+          "type": "boolean"
+        },
+        "forbid_diff_vias": {
+          "type": "boolean"
+        },
         "waivers": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["rule_id", "reason"],
+            "required": [
+              "rule_id",
+              "reason"
+            ],
             "properties": {
-              "rule_id": { "type": "string", "minLength": 1 },
-              "target": { "type": "string" },
-              "reason": { "type": "string", "minLength": 1 }
+              "rule_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           }
         }
       }
+    },
+    "source_of_truth": {
+      "type": "string",
+      "enum": [
+        "contract",
+        "schematic"
+      ],
+      "description": "When 'schematic', run_pipeline.py and sync_eco.py treat .kicad_sch as read-only."
+    },
+    "source_schematic": {
+      "type": "string",
+      "description": "Optional path to source .kicad_sch imported via import_schematic.py."
+    },
+    "includes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Optional list of subcircuit block JSON paths merged into this contract."
     }
   },
   "$defs": {
@@ -425,25 +1114,43 @@
       "type": "array",
       "minItems": 2,
       "maxItems": 2,
-      "items": { "type": "number" }
+      "items": {
+        "type": "number"
+      }
     },
     "xy_point": {
       "oneOf": [
-        { "$ref": "#/$defs/xy_pair_array" },
+        {
+          "$ref": "#/$defs/xy_pair_array"
+        },
         {
           "type": "object",
-          "required": ["x_mm", "y_mm"],
+          "required": [
+            "x_mm",
+            "y_mm"
+          ],
           "properties": {
-            "x_mm": { "type": "number" },
-            "y_mm": { "type": "number" }
+            "x_mm": {
+              "type": "number"
+            },
+            "y_mm": {
+              "type": "number"
+            }
           }
         },
         {
           "type": "object",
-          "required": ["x", "y"],
+          "required": [
+            "x",
+            "y"
+          ],
           "properties": {
-            "x": { "type": "number" },
-            "y": { "type": "number" }
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
           }
         }
       ]

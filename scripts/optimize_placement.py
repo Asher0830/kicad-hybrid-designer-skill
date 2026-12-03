@@ -233,7 +233,7 @@ def _is_state_on_grid(comps: list[dict], state: list[tuple[float, float, float]]
     return True
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Benchmark multiple PCB placement algorithms for shortest path & min crossings."
     )
@@ -262,7 +262,7 @@ def main() -> int:
         action="store_true",
         help="Disable automatic .bak creation when --out-pcb overwrites --pcb in place",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     pcb_path = Path(args.pcb).resolve()
     if not pcb_path.exists():

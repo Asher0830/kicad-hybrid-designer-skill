@@ -167,7 +167,17 @@ def _detect_same_layer_shorts(segments: list[dict[str, Any]]) -> list[dict[str, 
                 nb = sb["net"]
                 if na == nb:
                     continue
-                if _segments_intersect_inclusive(a1, a2, sb["start"], sb["end"]):
+                b1, b2 = sb["start"], sb["end"]
+                wa = float(sa.get("width_mm") or 0.0)
+                wb = float(sb.get("width_mm") or 0.0)
+                min_edge_dist = min(
+                    point_to_segment_dist(a1, b1, b2),
+                    point_to_segment_dist(a2, b1, b2),
+                    point_to_segment_dist(b1, a1, a2),
+                    point_to_segment_dist(b2, a1, a2),
+                )
+                half_sum = 0.5 * (wa + wb)
+                if _segments_intersect_inclusive(a1, a2, b1, b2) or (half_sum > 0.0 and min_edge_dist < half_sum - 1e-4):
                     pair_key = (layer, min(na, nb), max(na, nb))
                     if pair_key not in seen_pairs:
                         seen_pairs.add(pair_key)
@@ -294,7 +304,8 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
                     continue
                 b1, b2 = s2["start"], s2["end"]
                 if (
-                    point_to_segment_dist(a1, b1, b2) <= tol_mm
+                    _segments_intersect_inclusive(a1, a2, b1, b2)
+                    or point_to_segment_dist(a1, b1, b2) <= tol_mm
                     or point_to_segment_dist(a2, b1, b2) <= tol_mm
                     or point_to_segment_dist(b1, a1, a2) <= tol_mm
                     or point_to_segment_dist(b2, a1, a2) <= tol_mm

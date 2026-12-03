@@ -119,11 +119,87 @@ else:
     )
 
 
+def search_local_libraries(
+    query: str,
+    *,
+    kind: str = "both",
+    limit: int = 10,
+    footprints_dirs: list[Path] | None = None,
+    symbols_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Fuzzy-search local KiCad `.pretty` footprints and `.kicad_sym` symbols by space-separated tokens."""
+    tokens = [tok.lower() for tok in query.strip().split() if tok.strip()]
+    if not tokens:
+        raise ValueError("--search-lib query must not be empty")
+
+    results: dict[str, Any] = {"query": query, "kind": kind, "footprints": [], "symbols": []}
+
+    if kind in ("footprint", "both"):
+        fp_dirs = find_footprint_dirs(footprints_dirs)
+        fp_hits: list[tuple[int, str, str]] = []
+        seen_fp: set[str] = set()
+        for d in fp_dirs:
+            pretty_dirs = [d] if d.name.endswith(".pretty") else sorted(d.glob("*.pretty"))
+            for pdir in pretty_dirs:
+                lib_name = pdir.stem
+                for mod in sorted(pdir.glob("*.kicad_mod")):
+                    full_id = f"{lib_name}:{mod.stem}"
+                    if full_id in seen_fp:
+                        continue
+                    low = full_id.lower()
+                    if all(tok in low for tok in tokens):
+                        seen_fp.add(full_id)
+                        score = len(full_id) - sum(len(t) for t in tokens)
+                        fp_hits.append((score, full_id, str(mod)))
+        fp_hits.sort(key=lambda item: (item[0], item[1]))
+        results["footprints"] = [
+            {"id": fid, "path": fpath} for _, fid, fpath in fp_hits[: max(1, int(limit))]
+        ]
+
+    if kind in ("symbol", "both"):
+        sym_dirs = find_symbol_dirs(symbols_dirs)
+        sym_hits: list[tuple[int, str, str]] = []
+        seen_sym: set[str] = set()
+        for d in sym_dirs:
+            sym_files = [d] if d.suffix == ".kicad_sym" else sorted(d.glob("*.kicad_sym"))
+            for sfile in sym_files:
+                lib_name = sfile.stem
+                try:
+                    text = sfile.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for line in text.splitlines():
+                    stripped = line.lstrip()
+                    if stripped.startswith('(symbol "') and len(line) - len(stripped) <= 4:
+                        end_q = stripped.find('"', 9)
+                        if end_q > 9:
+                            sym_name = stripped[9:end_q]
+                            if ":" in sym_name:
+                                continue
+                            full_id = f"{lib_name}:{sym_name}"
+                            if full_id in seen_sym:
+                                continue
+                            low = full_id.lower()
+                            if all(tok in low for tok in tokens):
+                                seen_sym.add(full_id)
+                                score = len(full_id) - sum(len(t) for t in tokens)
+                                sym_hits.append((score, full_id, str(sfile)))
+        sym_hits.sort(key=lambda item: (item[0], item[1]))
+        results["symbols"] = [
+            {"id": sid, "path": spath} for _, sid, spath in sym_hits[: max(1, int(limit))]
+        ]
+
+    return results
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Scaffold KiCad 8/9/10 (.kicad_sch, .kicad_pcb, .kicad_pro) skeletons from a JSON Hardware Contract.",
     )
     parser.add_argument("--contract", help="Path to JSON Hardware Contract file")
+    parser.add_argument("--search-lib", dest="search_lib", help="Fuzzy-search local KiCad footprint/symbol libraries")
+    parser.add_argument("--kind", choices=("footprint", "symbol", "both"), default="both", help="With --search-lib, filter library kind")
+    parser.add_argument("--limit", type=int, default=10, help="With --search-lib, max matches per kind")
     parser.add_argument("--validate", action="store_true", help="Validate contract JSON only without writing files")
     parser.add_argument(
         "--deep",
@@ -163,6 +239,36 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
+    sym_dirs = [Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None
+
+    if args.search_lib:
+        try:
+            res = search_local_libraries(
+                args.search_lib,
+                kind=args.kind,
+                limit=args.limit,
+                footprints_dirs=fp_dirs,
+                symbols_dirs=sym_dirs,
+            )
+        except ValueError as exc:
+            print(f"[FAIL] {exc}")
+            return 1
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res["footprints"]:
+                print("Footprints:")
+                for hit in res["footprints"]:
+                    print(f"  - {hit['id']}")
+            if res["symbols"]:
+                print("Symbols:")
+                for hit in res["symbols"]:
+                    print(f"  - {hit['id']}")
+            if not res["footprints"] and not res["symbols"]:
+                print(f"[INFO] No local KiCad library matches for {args.search_lib!r}.")
+        return 0
+
     if not args.contract:
         print("[FAIL] --contract <path.json> is required.")
         return 1
@@ -172,13 +278,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Contract file not found: {contract_path}")
         return 1
 
-    fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
-    sym_dirs = [Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None
-
     if args.validate:
         try:
             raw_data = json.loads(contract_path.read_text(encoding="utf-8-sig"))
-            normalized = validate_and_normalize_contract(raw_data, default_project=contract_path.stem)
+            normalized = validate_and_normalize_contract(raw_data, default_project=contract_path.stem, base_dir=contract_path.parent)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             if args.json:
                 print(json.dumps({"valid": False, "error": str(exc)}, indent=2))

@@ -1,0 +1,71 @@
+{
+  "block_name": "usb_c_5v_cc",
+  "description": "USB-C 16-pin 5V power receptacle with dual 5.1k CC pull-down resistors",
+  "netclasses": {
+    "POWER": [
+      "VBUS",
+      "GND"
+    ],
+    "USB_DIFF": [
+      "USB_D_P",
+      "USB_D_N"
+    ]
+  },
+  "components": [
+    {
+      "ref": "J_USBC",
+      "value": "USB_C_Receptacle_USB2.0_16P",
+      "lib_id": "Connector:USB_C_Receptacle_USB2.0_16P",
+      "footprint": "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
+      "lcsc": "C165948",
+      "locked": true,
+      "pins": {
+        "A1B12": "GND",
+        "B1A12": "GND",
+        "A4B9": "VBUS",
+        "B4A9": "VBUS",
+        "A5": "USB_CC1",
+        "B5": "USB_CC2",
+        "A6": "USB_D_P",
+        "B6": "USB_D_P",
+        "A7": "USB_D_N",
+        "B7": "USB_D_N",
+        "S1": "GND"
+      }
+    },
+    {
+      "ref": "R_CC1",
+      "value": "5.1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23186",
+      "pins": {
+        "1": "USB_CC1",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "R_CC2",
+      "value": "5.1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23186",
+      "pins": {
+        "1": "USB_CC2",
+        "2": "GND"
+      }
+    }
+  ],
+  "placement": {
+    "groups": [
+      {
+        "anchor": "J_USBC",
+        "members": [
+          "R_CC1",
+          "R_CC2"
+        ],
+        "max_dist_mm": 6.0
+      }
+    ]
+  }
+}

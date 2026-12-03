@@ -1,0 +1,86 @@
+{
+  "block_name": "esp32_min_sys",
+  "description": "ESP32-WROOM-32E minimum system with EN RC reset delay, decoupling, and RF antenna keepout",
+  "netclasses": {
+    "POWER": [
+      "+3V3",
+      "GND"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U_ESP",
+      "value": "ESP32-WROOM-32E",
+      "lib_id": "RF_Module:ESP32-WROOM-32E",
+      "footprint": "RF_Module:ESP32-WROOM-32E",
+      "lcsc": "C701341",
+      "locked": true,
+      "pins": {
+        "1": "GND",
+        "2": "+3V3",
+        "3": "ESP_EN",
+        "15": "GND",
+        "38": "GND",
+        "39": "GND"
+      }
+    },
+    {
+      "ref": "R_ESP_EN",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "pins": {
+        "1": "+3V3",
+        "2": "ESP_EN"
+      }
+    },
+    {
+      "ref": "C_ESP_EN",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "pins": {
+        "1": "ESP_EN",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_ESP_DEC1",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C15850",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_ESP_DEC2",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    }
+  ],
+  "placement": {
+    "groups": [
+      {
+        "anchor": "U_ESP",
+        "members": [
+          "R_ESP_EN",
+          "C_ESP_EN",
+          "C_ESP_DEC1",
+          "C_ESP_DEC2"
+        ],
+        "max_dist_mm": 6.0
+      }
+    ]
+  }
+}

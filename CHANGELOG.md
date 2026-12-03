@@ -4,6 +4,21 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-03
+
+### Added
+- **Scenario B Schematic Importer & Read-Only Schematic Protection (`scripts/import_schematic.py`, `--preserve-sch`)**: Imports existing `.kicad_sch` (via `kicad-cli sch export netlist --format kicadsexpr` or offline `--net`) into Contract v2 `design.json` with `"source_of_truth": "schematic"`, incremental re-import preservation, and SHA-256 read-only `.kicad_sch` guards across `run_pipeline.py`, `sync_eco.py`, and `scaffold_kicad.py`.
+- **Scenario A Local Library Search, Subcircuit Blocks & Modular `includes`**: Added `scaffold_kicad.py --search-lib` fuzzy local KiCad footprint/symbol search, 5 validated subcircuit blocks under `resources/blocks/` (`usb_c_5v_cc`, `ldo_3v3_ams1117`, `esp32_min_sys`, `i2c_pullups`, `diy_5v_check_header`), and top-level `includes` contract merging in `scripts/_scaffold/contract.py` & `resources/contract.schema.json`.
+- **Parallel Stage 4 Verification & In-Process SI/EMC Audit**: Parallelized Stage 4 read-only checks (`connectivity.py`, `check_diy_water_wash`, `kicad-cli sch erc`, `kicad-cli pcb drc`) via `ThreadPoolExecutor`, switched `audit_si_emc` in `run_pipeline.py` to direct in-process execution, and modularized core helpers in `run_pipeline.py`, `contract.py`, and `_eco/forward.py`.
+- **Dual-Entry `SKILL.md`, Evidence Tier Protocol & Repo Hygiene**: Added Scenario A/B routing, Spec Review Gate, Evidence Tier / No-Guess Pin Rule, 3-round repair-loop circuit breaker, explicit 4 hard physical out-of-scope boundaries, `.gitattributes` (LF enforcement), and `tests/test_v024_release.py`.
+
+### Fixed
+- **C1 (SI/EMC Silent False Pass & Stale Reports)**: `run_pipeline.py` now clears stale Stage 4 JSON reports before execution, and `diagnostics.py` marks Iron Law #4 failed (`audit_failed: true`) whenever `si_report` is missing.
+- **C2 / H2 (`setup_kicad_mcp.py`)**: Fresh `--install` now properly schedules and executes `pip install -r requirements.txt` when present; `--update` rolls back to previous `HEAD` on SHA-1 verification mismatch.
+- **C3 (`resolve_footprint_file` & CI Compatibility)**: `scripts/_scaffold/footprints.py` now resolves direct `.kicad_mod` file paths across Linux/macOS/Windows, fixing `test_deep_validation_preflight_halts_with_repair_suggestions` on KiCad-free CI runners.
+- **H1 (`audit_si_emc.py` Diff-Pair False Positives)**: `extract_diff_pairs()` treats nets omitted from `.kicad_pro` `netclass_assignments` as `DEFAULT` and excludes common single-ended abbreviations (`EN/EP`, `VIN/VIP`, etc.) without separators.
+- **H3 / M1–M3**: Inverted Y-axis in offline `pcb_ast` CPL fallback (`fab_pack.py`), added subprocess `timeout` defaults (`kicad_gate.py`, `run_pipeline.py`, `setup_kicad_mcp.py`), switched `write_utf8_no_bom()` to atomic `os.replace()`, and improved `connectivity.py` for same-net X-crossings and width-aware copper shorts.
+
 ## [0.2.3] - 2026-12-02
 
 ### Added

@@ -72,10 +72,13 @@ def find_footprint_dirs(explicit_dirs: list[str | Path] | str | Path | None = No
 
 
 def resolve_footprint_file(fp_spec: str, search_dirs: list[Path]) -> Path | None:
-    """Resolve 'Lib:Footprint' or 'Footprint' to an existing .kicad_mod file."""
+    """Resolve 'Lib:Footprint', 'Footprint', or a direct '.kicad_mod' path to an existing file."""
     spec = fp_spec.strip()
     if not spec:
         return None
+    direct = Path(spec)
+    if direct.suffix.lower() == ".kicad_mod" and direct.is_file():
+        return direct.resolve()
     if ":" in spec:
         lib_name, fp_name = spec.split(":", 1)
     else:
@@ -686,7 +689,8 @@ def adapt_footprint_ast(
     insert_idx += len(extra_props)
 
     if sch_uuid:
-        new_children.insert(insert_idx, ["path", QuotedStr(f"/{sch_uuid}")])
+        path_val = sch_uuid if sch_uuid.startswith("/") else f"/{sch_uuid}"
+        new_children.insert(insert_idx, ["path", QuotedStr(path_val)])
 
     if dnp and not seen_attr:
         has_tht = any(

@@ -16,6 +16,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+if __package__ == "scripts":
+    from ._kicad_env import find_kicad_cli
+else:
+    from _kicad_env import find_kicad_cli
+
 DEFAULT_MCP_REPO = "https://github.com/mixelpixx/KiCAD-MCP-Server.git"
 DEFAULT_MCP_REF = "v2.9.0"
 DEFAULT_MCP_BRANCH = DEFAULT_MCP_REF
@@ -51,32 +60,6 @@ def find_kicad_python() -> str | None:
         "/Applications/KiCad*/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
         "/opt/homebrew/bin/python3",
         "/usr/bin/python3",
-    ]
-    for pat in patterns:
-        matches = sorted(glob.glob(pat), reverse=True)
-        for cand in matches:
-            if Path(cand).is_file():
-                return cand
-    return None
-
-
-def find_kicad_cli() -> str | None:
-    """Locate kicad-cli on PATH or standard install locations across Windows, macOS, and Linux."""
-    found = shutil.which("kicad-cli")
-    if found:
-        return found
-    patterns = [
-        # macOS standard KiCad.app bundles & Homebrew
-        "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
-        "/Applications/KiCad*/KiCad.app/Contents/MacOS/kicad-cli",
-        "/opt/homebrew/bin/kicad-cli",
-        # Linux standard package & snap locations
-        "/usr/bin/kicad-cli",
-        "/usr/local/bin/kicad-cli",
-        "/snap/bin/kicad-cli",
-        # Windows standard & per-user installers
-        r"C:\Program Files\KiCad\*\bin\kicad-cli.exe",
-        r"C:\Users\*\AppData\Local\Programs\KiCad\*\bin\kicad-cli.exe",
     ]
     for pat in patterns:
         matches = sorted(glob.glob(pat), reverse=True)
@@ -161,26 +144,34 @@ def _normalize_expected_commit(
 def _is_detached_head(target: Path) -> bool:
     """Return True if git repository at `target` is in detached HEAD state."""
     git_exe = shutil.which("git") or "git"
-    proc = subprocess.run(  # nosec B603
-        [git_exe, "symbolic-ref", "-q", "HEAD"],
-        cwd=str(target),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(  # nosec B603
+            [git_exe, "symbolic-ref", "-q", "HEAD"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return proc.returncode != 0
 
 
 def _verify_pinned_commit(target: Path, expected_commit: str) -> tuple[bool, str]:
     """Verify `git rev-parse HEAD` matches `expected_commit` (40-char lowercase SHA-1)."""
     git_exe = shutil.which("git") or "git"
-    proc = subprocess.run(  # nosec B603
-        [git_exe, "rev-parse", "HEAD"],
-        cwd=str(target),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(  # nosec B603
+            [git_exe, "rev-parse", "HEAD"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Timed out verifying HEAD commit"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return False, f"Failed to verify HEAD commit: {detail}"
@@ -228,7 +219,7 @@ def _plan_steps(
         steps.append((["git", "checkout", "FETCH_HEAD"], target))
     steps.append((["npm", "install"], target))
     req_file = target / "requirements.txt"
-    if not skip_pip and (dry_run or req_file.is_file()):
+    if not skip_pip and (dry_run or mode == "install" or req_file.is_file()):
         py_exe = find_kicad_python() or sys.executable
         steps.append(([py_exe, "-m", "pip", "install", "-r", "requirements.txt"], target))
     steps.append((["npm", "run", "build"], target))
@@ -267,13 +258,20 @@ def _run_step(cmd: list[str], cwd: Path | None, dry_run: bool, executed: list[di
         record["dry_run"] = True
         executed.append(record)
         return 0
-    proc = subprocess.run(  # nosec B603
-        resolved_cmd,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(  # nosec B603
+            resolved_cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        record["returncode"] = 124
+        record["stderr_tail"] = ["Command timed out after 300s"]
+        executed.append(record)
+        return 124
     record["returncode"] = proc.returncode
     if proc.stdout:
         record["stdout_tail"] = proc.stdout.strip().splitlines()[-5:]
@@ -467,25 +465,66 @@ def install_or_update_mcp(
     if mode == "install" and not dry_run:
         target.parent.mkdir(parents=True, exist_ok=True)
 
+    prev_head: str | None = None
+    if mode == "update" and not dry_run and (target / ".git").is_dir():
+        git_exe = shutil.which("git") or "git"
+        prev_proc = subprocess.run(  # nosec B603
+            [git_exe, "rev-parse", "HEAD"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if prev_proc.returncode == 0 and prev_proc.stdout.strip():
+            prev_head = prev_proc.stdout.strip()
+
     git_step_count = 1 if mode == "install" else 2
     verified_commit: str | None = None
     commit_verified = False
 
     for idx, (cmd, cwd) in enumerate(planned):
+        if (
+            not dry_run
+            and len(cmd) >= 5
+            and cmd[1:5] == ["-m", "pip", "install", "-r"]
+            and not (target / "requirements.txt").is_file()
+        ):
+            executed.append(
+                {
+                    "cmd": cmd,
+                    "cwd": str(cwd) if cwd else None,
+                    "skipped": True,
+                    "reason": "requirements.txt not found",
+                }
+            )
+            continue
         rc = _run_step(cmd, cwd=cwd, dry_run=dry_run, executed=executed)
         if rc != 0:
             return rc, {"status": "error", "step": " ".join(cmd[:2]), "steps": executed}
         if idx + 1 == git_step_count and not dry_run and pinned_sha is not None:
             ok, detail = _verify_pinned_commit(target, pinned_sha)
             if not ok:
-                if mode == "install" and target.exists():
-                    _rmtree_readonly(target)
-                return 1, {
+                err_payload: dict[str, Any] = {
                     "status": "error",
                     "reason": detail,
                     "expected_commit": pinned_sha,
                     "steps": executed,
                 }
+                if mode == "install" and target.exists():
+                    _rmtree_readonly(target)
+                elif mode == "update" and prev_head:
+                    git_exe = shutil.which("git") or "git"
+                    subprocess.run(  # nosec B603
+                        [git_exe, "checkout", prev_head],
+                        cwd=str(target),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=30,
+                    )
+                    err_payload["rolled_back_to"] = prev_head
+                return 1, err_payload
             verified_commit = detail
             commit_verified = True
 

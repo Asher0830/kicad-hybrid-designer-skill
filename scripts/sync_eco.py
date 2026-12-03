@@ -54,6 +54,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
     parser.add_argument("--sch", help="Optional .kicad_sch path for forward ECO (auto-detects companion .kicad_sch)")
     parser.add_argument("--pcb-only", action="store_true", help="Forward ECO: update PCB/PRO/DRU only without touching .kicad_sch")
+    parser.add_argument("--preserve-sch", action="store_true", help="Forward ECO: keep user .kicad_sch read-only (SHA-256 verified)")
     parser.add_argument(
         "--sync-poses",
         action="store_true",
@@ -99,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
                 pcb_path,
                 sch_path=Path(args.sch).resolve() if args.sch else None,
                 pcb_only=bool(args.pcb_only),
+                preserve_sch=bool(args.preserve_sch),
                 sync_poses=bool(args.sync_poses),
                 keep_orphan_copper=bool(args.keep_orphan_copper),
                 footprints_dirs=fp_dirs,

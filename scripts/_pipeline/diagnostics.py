@@ -189,8 +189,9 @@ def evaluate_iron_laws(
     else:
         routed_ok = ast_shorts == 0
 
+    si_missing = si_report is None
     si_errs, si_warns, si_waived = _count_si_findings(si_report)
-    si_ok = (si_errs == 0) and ((not si_strict) or si_warns == 0)
+    si_ok = (not si_missing) and (si_errs == 0) and ((not si_strict) or si_warns == 0)
 
     offline_ok = (
         (len(diy_errors) == 0)
@@ -229,6 +230,7 @@ def evaluate_iron_laws(
         },
         "si_emc_zero_unwaived": {
             "passed": si_ok,
+            "audit_failed": si_missing,
             "si_strict": si_strict,
             "unwaived_errors": si_errs,
             "unwaived_warnings": si_warns,

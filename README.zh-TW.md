@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.3-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.4-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 
@@ -146,9 +146,17 @@ Windows 11 / Python 3.14 / `--mode zero-jumper --seed 42`（含自適應步數�
 
 ---
 
-## 選配：KiCad MCP
+## 選配工具（什麼時候才推薦安裝？）
 
-本倉庫沒包任何第三方 MCP 程式碼。當環境已連線 [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server)（`v2.9.0`、MIT）時，Skill 會靜默呼叫它進行 GUI 微調、`refill_zones` 與 LCSC 料號查詢（選配輔助安裝檢查：`python ./scripts/setup_kicad_mcp.py --check`）。
+本專案本體為純 Python 標準庫，**不預裝**第三方執行檔；你可以依板子複雜度決定是否選配：
+
+| 使用情境 | 建議選配 | 說明 |
+| :--- | :---: | :--- |
+| 1 層 DIY 水洗板、小型 2 層板 | **不用裝** | 本體走廊／匯流排繞線 ＋ 45° 倒角 ＋ 4 大鐵律即可完成 |
+| 中大型 2/4/6 層板（30+ 條中低速訊號） | **FreeRouting** | 自行安裝 Java 17+ 與外部 `freerouting.jar`（GPLv3，未隨本倉庫分發） |
+| 全自動重算鋪銅、LCSC 查料／GUI 微調 | **KiCad MCP** | 選配 [`mixelpixx/KiCAD-MCP-Server`](https://github.com/mixelpixx/KiCAD-MCP-Server)（`v2.9.0`、MIT），檢查：`python ./scripts/setup_kicad_mcp.py --check` |
+
+> **已有原理圖（情境 B）快速接入**：可先執行 `python ./scripts/import_schematic.py --sch board.kicad_sch --out design.json`，再執行 `python ./scripts/run_pipeline.py --spec design.json --out-dir ./build --preserve-sch`，全程保護原始 `.kicad_sch`（SHA-256 驗證零改動）。
 
 ---
 

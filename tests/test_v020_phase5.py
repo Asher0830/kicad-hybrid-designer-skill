@@ -291,9 +291,7 @@ class TestRunPipelineClosedLoop(unittest.TestCase):
             tdir = Path(tmp)
             bad = _minimal_two_part_contract(project="bad_p2p")
             bad["components"][0]["pins"] = {"99": "+5V", "2": "GND"}
-            bad["components"][0]["footprint"] = str(
-                FIXTURES_DIR / "custom_lib.pretty" / "CustomR_Asym.kicad_mod"
-            )
+            bad["components"][0]["footprint"] = "custom_lib:CustomR_Asym"
             bad_path = tdir / "bad.json"
             bad_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
 
@@ -529,8 +527,9 @@ class TestPhase5DocsStdlibAndHygiene(unittest.TestCase):
         allowed = set(sys.stdlib_module_names) | {
             "__future__",
             "scripts",
-            "calc_impedance",
+            "audit_si_emc", "calc_impedance",
             "kicad_gate",
+            "optimize_placement",
             "route_freerouting",
             "_eco",
             "_pipeline",

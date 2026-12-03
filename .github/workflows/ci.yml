@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kicad-version: ["8.0", "9.0"]
+        kicad-version: ["8.0", "9.0", "10.0"]
 
     steps:
       - uses: actions/checkout@v4
