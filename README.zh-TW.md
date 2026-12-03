@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.4-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.2.6-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md)
 

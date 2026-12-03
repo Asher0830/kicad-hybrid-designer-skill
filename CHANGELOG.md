@@ -4,6 +4,14 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-03
+
+### Changed
+- **Documentation & Release Packaging**: Updated `README.md` and `README.zh-TW.md` (capability positioning, Scenario A/B workflow highlights, and `v0.2.6` release metadata) and verified clean `.zip` release packaging excluding `.git/` and `__pycache__/`.
+
+### Fixed
+- **KiCad 8.0 / 9.0 DRC Test Compatibility**: Updated `tests/test_calc_impedance_and_dru.py` to accept both KiCad 8/9 (`min width 1.5000 mm`) and KiCad 10 (`Motor & VM High-Current`) `track_width` DRC violation wording for `power_motor_emc.kicad_dru`, keeping live CI green across KiCad `8.0`, `9.0`, and `10.0`.
+
 ## [0.2.4] - 2026-12-03
 
 ### Added
