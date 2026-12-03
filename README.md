@@ -45,20 +45,55 @@ cd kicad-hybrid-designer-skill
 
 ---
 
-## One-Command Closed-Loop Pipeline (`run_pipeline.py`)
+## Agent Skill Usage
 
-Run from a single `design.json` (Contract v2) — automatically detects fresh scaffold vs. Forward ECO, writes `reports/pipeline_report.json` with coordinate-bearing `repair_suggestions`, and exports lightweight fab deliverables when all 4 Iron Laws pass:
+Once installed, the agent loads `SKILL.md` automatically. Example prompts:
+
+- **Scenario A (from scratch)**:
+  `Design a 60x45 mm 2-layer ESP32-C3 USB-C board for JLCPCB SMT. Search local KiCad libs, reuse usb_c_5v_cc, and show BOM + pinout before running.`
+- **Scenario B (existing schematic)**:
+  `Import board.kicad_sch with --preserve-sch, lock J1,USB1,H1..H4, run 4-layer placement, and check all 4 Iron Laws.`
+- **Existing PCB audit**:
+  `Run audit_si_emc.py and KiCad DRC (jlcpcb-4l-highspeed) on board.kicad_pcb and list what fails.`
+
+*In Scenario A, `SKILL.md` enforces a **No-Guess Pin Rule**: for > 48-pin parts, obscure/paywalled datasheets, or > 1 Gbps / > 48 V designs, put reference files in `project_docs/` or upload them when asked.*
+
+---
+
+## Closed-Loop Pipeline (`run_pipeline.py`)
+
+### Scenario A: From `design.json` (Contract v2)
+
+Auto-detects initial scaffold vs. Forward ECO, outputs `reports/pipeline_report.json` with coordinate-bearing `repair_suggestions`, and exports fab packs only when all 4 Iron Laws pass:
 
 ```bash
-# Run the verified ESP32 DIY single-sided closed-loop reference board end-to-end
+# Run the ESP32 DIY single-sided reference board end-to-end
 python ./scripts/run_pipeline.py \
   --spec ./demo/reference_esp32_closed_loop.json \
   --out-dir ./_demo_build \
   --export-dir ./_demo_build/fab
 ```
 
-- **JLCPCB Mode** (`jlcpcb`, `jlcpcb-2l`, `jlcpcb-4l-highspeed`, `jlcpcb-6l-highspeed`, `power-motor-emc`): Outputs `gerbers_and_drill.zip`, `jlcpcb_bom.csv` (`Comment,Designator,Footprint,LCSC Part #`), `jlcpcb_cpl.csv` (`Designator,Mid X,Mid Y,Layer,Rotation`), `.step`, and schematic PDF.
-- **DIY Water-Wash Mode** (`diy-water-wash`): Outputs 1:1 mirrored `etch_mirror_B_Cu.pdf`, `.drl` + drill map PDF (`-drl_map.pdf`), `diy_jumper_list.md` / `.csv` (wires, `JP_5V_CHECK`, axial `Free-Bridge` parts), and `.step`.
+### Scenario B: From Existing `.kicad_sch` (PCB Only)
+
+Imports a flattened netlist from `.kicad_sch` into `design.json` (`"source_of_truth": "schematic"`), preserves layout fields on re-import, and keeps the original schematic read-only (SHA-256 checked):
+
+```bash
+# 1. Import existing schematic (supports hierarchical sheets & multi-unit symbols)
+python ./scripts/import_schematic.py --sch board.kicad_sch --out design.json
+
+# 2. Place, route, verify all 4 Iron Laws, and export without touching board.kicad_sch
+python ./scripts/run_pipeline.py \
+  --spec design.json \
+  --out-dir ./build \
+  --export-dir ./build/fab \
+  --preserve-sch
+```
+
+### Fab Pack Outputs
+
+- **JLCPCB** (`jlcpcb`, `jlcpcb-2l`, `jlcpcb-4l-highspeed`, `jlcpcb-6l-highspeed`, `power-motor-emc`): `gerbers_and_drill.zip`, `jlcpcb_bom.csv` (`Comment,Designator,Footprint,LCSC Part #`), `jlcpcb_cpl.csv` (`Designator,Mid X,Mid Y,Layer,Rotation`), `.step`, schematic PDF.
+- **DIY Water-Wash** (`diy-water-wash`): 1:1 mirrored `etch_mirror_B_Cu.pdf`, `.drl` + `-drl_map.pdf`, `diy_jumper_list.md` / `.csv` (wires, `JP_5V_CHECK`, axial `Free-Bridge` parts), `.step`.
 
 ---
 

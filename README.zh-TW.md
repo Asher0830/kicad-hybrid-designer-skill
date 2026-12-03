@@ -45,20 +45,55 @@ cd kicad-hybrid-designer-skill
 
 ---
 
-## 一鍵閉環總管（`run_pipeline.py`）
+## Agent Skill 用法
 
-從單一 `design.json`（Contract v2）執行完整閉環——自動判別首次開板或 Forward ECO、產出帶座標修復建議的 `reports/pipeline_report.json`，並在 4 大鐵律全過時匯出輕量製造包：
+安裝後 Agent 會自動載入 `SKILL.md`。下指令範例：
+
+- **情境 A（從零設計）**：
+  `用 kicad-hybrid-designer 開一塊 60x45 mm 2 層 ESP32-C3 USB-C 感測板（JLCPCB SMT）。先查本機 KiCad 庫、套用 usb_c_5v_cc 積木，列出 BOM 和腳位確認後再跑 pipeline。`
+- **情境 B（已有原理圖）**：
+  `匯入 board.kicad_sch（--preserve-sch），鎖定 J1,USB1,H1..H4，跑 4 層約束擺件跟 4 大鐵律檢查。`
+- **既有 PCB 檢查**：
+  `對 board.kicad_pcb 跑 audit_si_emc.py 跟 KiCad DRC（jlcpcb-4l-highspeed），列出 fail 項目。`
+
+*從零設計時，`SKILL.md` 會強制執行 **No-Guess Pin Rule**：遇到 > 48 腳 IC、冷門／受限 Datasheet，或 > 1 Gbps / > 48 V 設計，請將參考資料放進 `project_docs/` 或依提示提供。*
+
+---
+
+## 閉環管線（`run_pipeline.py`）
+
+### 情境 A：從 `design.json` 出發（Contract v2）
+
+自動判斷首次開板或 Forward ECO，輸出含座標建議的 `reports/pipeline_report.json`，4 大鐵律全過才匯出製造包：
 
 ```bash
-# 一鍵實跑已驗證之 ESP32 DIY 單面閉環參考板（4 鐵律全綠 + 輸出 DIY 製造包）
+# 執行 ESP32 DIY 單面參考板閉環範例
 python ./scripts/run_pipeline.py \
   --spec ./demo/reference_esp32_closed_loop.json \
   --out-dir ./_demo_build \
   --export-dir ./_demo_build/fab
 ```
 
-- **JLCPCB 模式**（`jlcpcb`、`jlcpcb-2l`、`jlcpcb-4l-highspeed`、`jlcpcb-6l-highspeed`、`power-motor-emc`）：產出 `gerbers_and_drill.zip`、`jlcpcb_bom.csv`（`Comment,Designator,Footprint,LCSC Part #`）、`jlcpcb_cpl.csv`（`Designator,Mid X,Mid Y,Layer,Rotation`）、`.step` 與原理圖 PDF。
-- **DIY 單面水洗模式**（`diy-water-wash`）：產出 1:1 鏡像 `etch_mirror_B_Cu.pdf`、`.drl` 與鑽孔圖 PDF（`-drl_map.pdf`）、`diy_jumper_list.md` / `.csv`（跳線、`JP_5V_CHECK`、軸向 `Free-Bridge` 清單）與 `.step`。
+### 情境 B：從既有 `.kicad_sch` 出發（只畫 PCB）
+
+從 `.kicad_sch` 匯出展平網表為 `design.json`（`"source_of_truth": "schematic"`），重匯時保留既有擺件設定，並以 `--preserve-sch` 確保原原理圖位元級零改動（SHA-256 驗證）：
+
+```bash
+# 1. 匯入既有原理圖（支援階層式原理圖與 Multi-unit 符號）
+python ./scripts/import_schematic.py --sch board.kicad_sch --out design.json
+
+# 2. 擺件、走線、驗證 4 大鐵律並出圖（不改動 board.kicad_sch）
+python ./scripts/run_pipeline.py \
+  --spec design.json \
+  --out-dir ./build \
+  --export-dir ./build/fab \
+  --preserve-sch
+```
+
+### 製造包輸出
+
+- **JLCPCB**（`jlcpcb`、`jlcpcb-2l`、`jlcpcb-4l-highspeed`、`jlcpcb-6l-highspeed`、`power-motor-emc`）：`gerbers_and_drill.zip`、`jlcpcb_bom.csv`（`Comment,Designator,Footprint,LCSC Part #`）、`jlcpcb_cpl.csv`（`Designator,Mid X,Mid Y,Layer,Rotation`）、`.step`、原理圖 PDF。
+- **DIY 單面水洗**（`diy-water-wash`）：1:1 鏡像 `etch_mirror_B_Cu.pdf`、`.drl` + `-drl_map.pdf`、`diy_jumper_list.md` / `.csv`（跳線、`JP_5V_CHECK`、軸向 `Free-Bridge`）、`.step`。
 
 ---
 
