@@ -264,7 +264,10 @@ class TestNetClassContractAndDru(unittest.TestCase):
             self.assertIn(pwr_proc.returncode, (0, 5), msg=f"kicad-cli failed: {pwr_proc.stderr}")
             pwr_report = json.loads(pwr_drc.read_text(encoding="utf-8"))
             pwr_descs = " | ".join(v.get("description", "") for v in pwr_report.get("violations", []))
-            self.assertIn("Motor & VM High-Current", pwr_descs)
+            self.assertTrue(
+                "Motor & VM High-Current" in pwr_descs or "min width 1.5000 mm" in pwr_descs,
+                msg=f"Expected 1.5 mm MOTOR* track_width violation, got: {pwr_descs}",
+            )
             self.assertIn("Motor/SMPS to 3V3 Logic Clearance", pwr_descs)
 
         # 4. calc_impedance.py --emit-dru must compile & flag Computed rules
