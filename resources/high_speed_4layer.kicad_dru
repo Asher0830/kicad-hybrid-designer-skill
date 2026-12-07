@@ -19,12 +19,7 @@
 
 (rule "USB Differential Pair Skew Limit"
   (condition "A.NetClass == 'USB_DIFF'")
-  (constraint skew (max 0.5mm))
-)
-
-(rule "Ethernet 100-Ohm Differential Skew Limit"
-  (condition "A.NetClass == 'ETH_DIFF'")
-  (constraint skew (max 0.5mm))
+  (constraint skew (max 1.0mm))
 )
 
 (rule "RF 50-Ohm Keepout Zone Disallow"
@@ -35,5 +30,11 @@
 (rule "Power Rail Separation from High-Speed"
   (condition "A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF')")
   (constraint clearance (min 0.6mm))
+)
+
+# Later rules take higher precedence in KiCad DRU; keep pad fanout exception last.
+(rule "Fine-Pitch Pad Fanout Clearance"
+  (condition "A.Type == 'Pad' || B.Type == 'Pad'")
+  (constraint clearance (min 0.15mm))
 )
 

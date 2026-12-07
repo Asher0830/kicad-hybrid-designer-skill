@@ -202,6 +202,7 @@ def run_deep_validation(
     footprint_resolution: dict[str, str] = {}
     resolved_comp_pins: dict[str, dict[str, str]] = {}
     resolved_comp_nc: dict[str, set[str]] = {}
+    min_smd_pitch_by_ref: dict[str, float] = {}
 
     # 1. Symbol resolution & Pin-to-Pad consistency per component
     for comp in contract["components"]:
@@ -248,6 +249,18 @@ def run_deep_validation(
             continue
 
         footprint_resolution[ref] = str(mod_path.name)
+        smd_pts = [p["at"] for p in pads if p.get("type") == "smd"]
+        if len(smd_pts) >= 2:
+            min_pitch = float("inf")
+            for idx_a in range(len(smd_pts)):
+                ax, ay = smd_pts[idx_a]
+                for idx_b in range(idx_a + 1, len(smd_pts)):
+                    bx, by = smd_pts[idx_b]
+                    d = math.hypot(bx - ax, by - ay)
+                    if d > 1e-4 and d < min_pitch:
+                        min_pitch = d
+            if math.isfinite(min_pitch):
+                min_smd_pitch_by_ref[ref] = round(min_pitch, 4)
         pad_nums_ordered: list[str] = []
         pad_num_set: set[str] = set()
         for p in pads:
@@ -479,18 +492,27 @@ def run_deep_validation(
         for comp in contract["components"]:
             if comp["dnp"]:
                 continue
+            ref = comp["ref"]
             fp_upper = comp["footprint"].upper()
             matched_tok = next((tok for tok in _DIY_FINE_PITCH_TOKENS if tok in fp_upper), None)
-            if matched_tok:
+            min_pitch = min_smd_pitch_by_ref.get(ref)
+            pitch_too_fine = min_pitch is not None and min_pitch < 1.27 - 1e-6
+            if matched_tok or pitch_too_fine:
+                reason_parts: list[str] = []
+                if matched_tok:
+                    reason_parts.append(matched_tok)
+                if pitch_too_fine:
+                    reason_parts.append(f"pitch={min_pitch:.2f} mm < 1.27 mm")
                 raw_warnings.append(
                     {
                         "rule_id": "VAL-CKT-006",
                         "severity": "warning",
-                        "ref": comp["ref"],
-                        "target": comp["ref"],
+                        "ref": ref,
+                        "target": ref,
                         "message": (
                             f"DIY single-sided water-wash board uses fine-pitch footprint '{comp['footprint']}' "
-                            f"({matched_tok}) on '{comp['ref']}'; prefer 0805/1206/DIP or 2-layer JLCPCB"
+                            f"({', '.join(reason_parts)}) on '{ref}'; switch fab mode to jlcpcb-2l or jlcpcb-4l-highspeed, "
+                            "or use 0805/1206/DIP packages"
                         ),
                     }
                 )

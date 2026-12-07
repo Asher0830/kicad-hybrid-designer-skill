@@ -70,7 +70,22 @@ _QUOTED_FIRST_ARG_TAGS = frozenset(
         "net",
     }
 )
-_QUOTED_ALL_STR_TAGS = frozenset({"pins", "class"})
+_QUOTED_ALL_STR_TAGS = frozenset({"class"})
+
+
+class _RawSpecctraToken(str):
+    """Unquoted composite Specctra token (e.g. `J_USBC-A4` or `\"J 1\"-A4`)."""
+
+
+def _format_dsn_pin_ref(ref: str, pnum: str) -> _RawSpecctraToken:
+    """Format `<ref>-<pin>` with the hyphen outside quotes for Specctra / FreeRouting 2.6 compatibility."""
+    def _tok(val: str) -> str:
+        s = str(val)
+        if s == "" or any(ch.isspace() or ch in _QUOTE_NEEDED_CHARS for ch in s):
+            return _quote_specctra_str(s)
+        return s
+
+    return _RawSpecctraToken(f"{_tok(ref)}-{_tok(pnum)}")
 
 
 def _mm_to_u(val_mm: float) -> int:
@@ -189,6 +204,8 @@ def _quote_specctra_str(s: str) -> str:
 
 
 def _format_specctra_atom(atom: Any, *, force_quote: bool = False) -> str:
+    if isinstance(atom, _RawSpecctraToken):
+        return str(atom)
     if isinstance(atom, QuotedStr):
         return _quote_specctra_str(str(atom))
     if isinstance(atom, bool):
@@ -560,7 +577,7 @@ def export_pcb_to_dsn(
     image_nodes: list[list[Any]] = []
     image_by_sig: dict[tuple[Any, ...], str] = {}
     component_places: dict[str, list[tuple[str, int, int]]] = {}
-    net_pins: dict[str, list[str]] = {}
+    net_pins: dict[str, list[tuple[str, str]]] = {}
     used_refs: set[str] = set()
 
     for fp_idx, fp in enumerate(ctx["footprints"]):
@@ -595,7 +612,7 @@ def export_pcb_to_dsn(
 
             pnet = str(pad.get("net") or "")
             if pnet:
-                net_pins.setdefault(pnet, []).append(f"{ref}-{pnum}")
+                net_pins.setdefault(pnet, []).append((ref, pnum))
 
         fp_spec = str(fp.get("footprint") or "Footprint").strip() or "Footprint"
         img_sig = (fp_spec, tuple(pin_entries))
@@ -716,7 +733,7 @@ def export_pcb_to_dsn(
     for nname in exported_nets:
         pins = net_pins.get(nname, [])
         if pins:
-            network_node.append(["net", QuotedStr(nname), ["pins", *[QuotedStr(p) for p in pins]]])
+            network_node.append(["net", QuotedStr(nname), ["pins", *[_format_dsn_pin_ref(r, p) for r, p in pins]]])
         else:
             network_node.append(["net", QuotedStr(nname)])
 

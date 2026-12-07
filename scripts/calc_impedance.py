@@ -7,6 +7,7 @@ import argparse
 import copy
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,51 @@ _MODE_TO_DRU_TEMPLATE: dict[str, str | None] = {
     "jlcpcb-6l-highspeed": "high_speed_4layer.kicad_dru",
     "power-motor-emc": "power_motor_emc.kicad_dru",
 }
+
+FAB_DESIGN_RULES: dict[str, dict[str, float]] = {
+    "jlcpcb-4l-highspeed": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.12,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "jlcpcb-6l-highspeed": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.12,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "jlcpcb": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.127,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "jlcpcb-2l": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.127,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "power-motor-emc": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.127,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "diy-water-wash": {
+        "min_through_hole_diameter": 0.6,
+        "min_track_width": 0.8,
+        "min_via_diameter": 1.6,
+        "min_via_annular_width": 0.3,
+    },
+}
+
+
+def get_board_design_rules(fab_mode: str | None) -> dict[str, float]:
+    """Return KiCad .kicad_pro board.design_settings.rules floor values for `fab_mode`."""
+    key = str(fab_mode or "jlcpcb-2l").strip().lower()
+    return dict(FAB_DESIGN_RULES.get(key, FAB_DESIGN_RULES["jlcpcb-2l"]))
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -476,11 +522,28 @@ def compute_impedance_summary(
     }
 
 
+def _extract_eth_diff_pairs(eth_nets: list[str] | tuple[str, ...] | set[str]) -> dict[str, dict[str, str]]:
+    """Pair ETH_DIFF net names into {base: {'P': p_net, 'N': n_net}} for per-pair skew rules."""
+    candidates: dict[str, dict[str, str]] = {}
+    for name in sorted(str(n) for n in eth_nets if str(n).strip()):
+        m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
+        if not m:
+            continue
+        base = m.group(1)
+        if not base:
+            continue
+        pol = (m.group(3) or m.group(4) or m.group(5)).upper()
+        pol_norm = "P" if pol in ("P", "+") else "N"
+        candidates.setdefault(base, {})[pol_norm] = name
+    return {b: sides for b, sides in sorted(candidates.items()) if "P" in sides and "N" in sides}
+
+
 def _build_dru_snippet(
     result: dict[str, Any],
     *,
     include_usb_eth: bool = False,
     eth_diff: dict[str, Any] | None = None,
+    eth_pairs: dict[str, dict[str, str]] | None = None,
 ) -> str:
     params = result["params"]
     se = result["single_ended"]
@@ -521,7 +584,7 @@ def _build_dru_snippet(
                 "  (condition \"A.NetClass == 'USB_DIFF'\")",
                 f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
                 f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm) (max {g_diff * 1.1:.3f}mm))",
-                "  (constraint skew (max 0.5mm))",
+                "  (constraint skew (max 1.0mm))",
                 ")",
                 "",
             ]
@@ -535,11 +598,22 @@ def _build_dru_snippet(
                     "  (condition \"A.NetClass == 'ETH_DIFF'\")",
                     f"  (constraint track_width (min {w_eth:.3f}mm) (opt {w_eth:.3f}mm))",
                     f"  (constraint diff_pair_gap (min {g_eth:.3f}mm) (opt {g_eth:.3f}mm) (max {g_eth * 1.1:.3f}mm))",
-                    "  (constraint skew (max 0.5mm))",
                     ")",
                     "",
                 ]
             )
+            for base, sides in sorted((eth_pairs or {}).items()):
+                p_net = sides["P"].replace("'", "\\'")
+                n_net = sides["N"].replace("'", "\\'")
+                lines.extend(
+                    [
+                        f'(rule "Computed Ethernet Pair {base} Skew"',
+                        f'  (condition "A.NetName == \'{p_net}\' || A.NetName == \'{n_net}\'")',
+                        "  (constraint skew (max 1.5mm))",
+                        ")",
+                        "",
+                    ]
+                )
 
     lines.extend(
         [
@@ -576,7 +650,10 @@ def merge_dru_texts(base_dru: str | None, generated_dru: str) -> str:
             else:
                 merged_rules.append(form)
 
-    all_forms: list[list] = [["version", 1], *merged_rules]
+    # KiCad DRU evaluates rules in file order (later overrides earlier); keep pad fanout exception last.
+    fanout_rules = [r for r in merged_rules if len(r) >= 2 and str(r[1]) == "Fine-Pitch Pad Fanout Clearance"]
+    other_rules = [r for r in merged_rules if not (len(r) >= 2 and str(r[1]) == "Fine-Pitch Pad Fanout Clearance")]
+    all_forms: list[list] = [["version", 1], *other_rules, *fanout_rules]
     return dump_sexp_all(all_forms) + "\n"
 
 
@@ -611,6 +688,21 @@ def update_kicad_pro_netclasses(
         for field in ("track_width", "clearance", "diff_pair_width", "diff_pair_gap"):
             if field in cfg:
                 target[field] = round(float(cfg[field]), 4)
+    return out
+
+
+def update_kicad_pro_design_rules(
+    pro_data: dict[str, Any],
+    board_rules: dict[str, float],
+) -> dict[str, Any]:
+    """Non-destructively update .kicad_pro board.design_settings.rules with fab capability floors."""
+    out = copy.deepcopy(pro_data)
+    board = out.setdefault("board", {})
+    design_settings = board.setdefault("design_settings", {})
+    design_settings.setdefault("defaults", {"board_outline_line_width": 0.1})
+    rules = design_settings.setdefault("rules", {})
+    for key, val in board_rules.items():
+        rules[key] = round(float(val), 4)
     return out
 
 
@@ -693,47 +785,53 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
 
     fab_mode = cfg["fab_mode"]
     is_diy = fab_mode == "diy-water-wash"
+    base_clearance = 0.6 if is_diy else 0.15
+    board_design_rules = get_board_design_rules(fab_mode)
     se = summary["single_ended"]
     dp = summary["differential_pair"]
     eth_dp = eth_summary["differential_pair"]
     pwr = summary["ipc2221_power"]
 
+    # Lock .kicad_pro NetClass baseline clearance to the fab floor so KiCad 10
+    # max(DRU, PRO) never overrides fine-pitch (priority 10) fanout exceptions in .kicad_dru.
     netclass_settings: dict[str, dict[str, float]] = {
-        "DEFAULT": {"track_width": 0.8 if is_diy else 0.2, "clearance": 0.6 if is_diy else 0.15},
-        "LOGIC": {"track_width": 0.8 if is_diy else 0.2, "clearance": 0.6 if is_diy else 0.2},
+        "DEFAULT": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
+        "LOGIC": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
         "POWER": {
             "track_width": round(max(pwr["external_width_mm"], 1.8 if is_diy else 0.35), 4),
-            "clearance": 0.6 if is_diy else 0.25,
+            "clearance": base_clearance,
         },
-        "RF_50": {"track_width": se["width_mm"], "clearance": se["clearance_3w_mm"]},
+        "RF_50": {"track_width": se["width_mm"], "clearance": base_clearance},
         "DIFF_PAIR": {
             "track_width": dp["width_mm"],
-            "clearance": dp["clearance_3w_mm"],
+            "clearance": base_clearance,
             "diff_pair_width": dp["width_mm"],
             "diff_pair_gap": dp["gap_mm"],
         },
         "USB_DIFF": {
             "track_width": dp["width_mm"],
-            "clearance": dp["clearance_3w_mm"],
+            "clearance": base_clearance,
             "diff_pair_width": dp["width_mm"],
             "diff_pair_gap": dp["gap_mm"],
         },
         "ETH_DIFF": {
             "track_width": eth_dp["width_mm"],
-            "clearance": eth_dp["clearance_3w_mm"],
+            "clearance": base_clearance,
             "diff_pair_width": eth_dp["width_mm"],
             "diff_pair_gap": eth_dp["gap_mm"],
         },
-        "HS_CLK": {"track_width": se["width_mm"], "clearance": se["clearance_3w_mm"]},
-        "SPI": {"track_width": se["width_mm"], "clearance": se["clearance_3w_mm"]},
+        "HS_CLK": {"track_width": se["width_mm"], "clearance": base_clearance},
+        "SPI": {"track_width": se["width_mm"], "clearance": base_clearance},
     }
 
     netclasses_map = contract.get("netclasses") or {}
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)
+    eth_pairs = _extract_eth_diff_pairs(netclasses_map.get("ETH_DIFF") or [])
     dru_snippet = _build_dru_snippet(
         summary,
         include_usb_eth=include_usb_eth,
         eth_diff=eth_dp if "ETH_DIFF" in netclasses_map else None,
+        eth_pairs=eth_pairs,
     )
 
     tpl_name = _MODE_TO_DRU_TEMPLATE.get(fab_mode)
@@ -749,6 +847,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         "fab_mode": fab_mode,
         "stackup": cfg["stackup"],
         "summary": summary,
+        "board_design_rules": board_design_rules,
         "netclass_settings": netclass_settings,
         "dru_snippet": dru_snippet,
         "base_dru_template": tpl_name,
@@ -900,6 +999,8 @@ def main() -> int:
                 }
             )
             updated_pro = update_kicad_pro_netclasses(pro_data, nc_settings)
+            if fab_rules is not None and "board_design_rules" in fab_rules:
+                updated_pro = update_kicad_pro_design_rules(updated_pro, fab_rules["board_design_rules"])
             pro_path.parent.mkdir(parents=True, exist_ok=True)
             with pro_path.open("w", encoding="utf-8", newline="\n") as fh:
                 json.dump(updated_pro, fh, indent=2)

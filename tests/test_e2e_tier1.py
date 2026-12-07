@@ -421,7 +421,7 @@ class TestTier1F4NetClassDru(unittest.TestCase):
         self.assertEqual(forms[0], ["version", "1"])
         self.assertIn("A.NetName == 'MOTOR*'", text)
         self.assertIn("A.NetName == 'SW*'", text)
-        self.assertIn("A.NetClass == 'POWER'", text)
+        self.assertNotIn("A.NetClass == 'POWER'", text)
         self.assertIn("B.NetClass == 'LOGIC'", text)
         self.assertNotIn(".matches(", text)
 
@@ -496,7 +496,7 @@ class TestTier1F6AuditSiEmc(unittest.TestCase):
             pcb = Path(tmp) / "bends.kicad_pcb"
             pcb.write_text(
                 '(kicad_pcb (version 20240108)\n'
-                '  (net 1 "SIG_90") (net 2 "SIG_45")\n'
+                '  (net 1 "RF_90") (net 2 "SIG_45")\n'
                 '  (segment (start 0 0) (end 5 0) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 5 0) (end 5 5) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 0 10) (end 5 10) (width 0.2) (layer "F.Cu") (net 2))\n'
@@ -505,11 +505,11 @@ class TestTier1F6AuditSiEmc(unittest.TestCase):
                 encoding="utf-8",
             )
             out_json = Path(tmp) / "rep.json"
-            res = _run_script("audit_si_emc.py", ["--pcb", str(pcb), "--strict", "--out-json", str(out_json)])
+            res = _run_script("audit_si_emc.py", ["--pcb", str(pcb), "--strict-warnings", "--out-json", str(out_json)])
             self.assertEqual(res.returncode, 1)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(rep["summary"]["acute_or_90deg_bends"], 1)
-            self.assertEqual(rep["findings"]["acute_or_90deg_bends"][0]["net"], "SIG_90")
+            self.assertEqual(rep["findings"]["acute_or_90deg_bends"][0]["net"], "RF_90")
 
     def test_t1_f6_03_diff_pair_skew_detected_underscore_and_plus_minus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -520,7 +520,7 @@ class TestTier1F6AuditSiEmc(unittest.TestCase):
                 '  (net 3 "D+") (net 4 "D-")\n'
                 '  (net 5 "ETH_TX+") (net 6 "ETH_TX-")\n'
                 '  (segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net 1))\n'
-                '  (segment (start 0 2) (end 11 2) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 0 2) (end 11.2 2) (width 0.2) (layer "F.Cu") (net 2))\n'
                 '  (segment (start 0 4) (end 10 4) (width 0.2) (layer "F.Cu") (net 3))\n'
                 '  (segment (start 0 6) (end 11.5 6) (width 0.2) (layer "F.Cu") (net 4))\n'
                 '  (segment (start 0 8) (end 10 8) (width 0.2) (layer "F.Cu") (net 5))\n'
@@ -535,7 +535,7 @@ class TestTier1F6AuditSiEmc(unittest.TestCase):
             self.assertEqual(rep["summary"]["diff_pair_skew_warnings"], 2)
             by_pair = {w["pair"]: w for w in rep["findings"]["diff_pair_skew_warnings"]}
             self.assertEqual(set(by_pair.keys()), {"USB_D", "D"})
-            self.assertAlmostEqual(by_pair["USB_D"]["skew_mm"], 1.0, places=2)
+            self.assertAlmostEqual(by_pair["USB_D"]["skew_mm"], 1.2, places=2)
             self.assertAlmostEqual(by_pair["D"]["skew_mm"], 1.5, places=2)
 
             # USB_D+ vs USB_D- fail case

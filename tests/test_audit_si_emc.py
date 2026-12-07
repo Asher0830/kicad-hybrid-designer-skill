@@ -238,10 +238,10 @@ class TestCornerChecks(unittest.TestCase):
         self.assertEqual(audit_si_emc.check_acute_bends(safe_t), [])
 
     def test_short_segment_thresholds_and_chamfer(self) -> None:
-        # 0.2 mm 90-deg bend (between 0.05 mm and 0.5 mm) -> flagged
+        # 0.2 mm 90-deg bend (between 0.05 mm and 0.5 mm) on HS net -> flagged
         short_bend = [
-            {"start": (0.0, 0.0), "end": (0.2, 0.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
-            {"start": (0.2, 0.0), "end": (0.2, 0.2), "layer": "F.Cu", "net": "FAST", "width": 0.15},
+            {"start": (0.0, 0.0), "end": (0.2, 0.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (0.2, 0.0), "end": (0.2, 0.2), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         hits = audit_si_emc.check_acute_bends(short_bend)
         self.assertEqual(len(hits), 1)
@@ -249,37 +249,37 @@ class TestCornerChecks(unittest.TestCase):
 
         # 0.05 mm boundary -> flagged; 0.03 mm sliver (< 0.05 mm) -> ignored
         boundary_bend = [
-            {"start": (0.0, 0.0), "end": (0.05, 0.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
-            {"start": (0.05, 0.0), "end": (0.05, 0.05), "layer": "F.Cu", "net": "FAST", "width": 0.15},
+            {"start": (0.0, 0.0), "end": (0.05, 0.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (0.05, 0.0), "end": (0.05, 0.05), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         self.assertEqual(len(audit_si_emc.check_acute_bends(boundary_bend)), 1)
 
         sliver = [
-            {"start": (0.0, 0.0), "end": (0.03, 0.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
-            {"start": (0.03, 0.0), "end": (0.03, 5.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
+            {"start": (0.0, 0.0), "end": (0.03, 0.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (0.03, 0.0), "end": (0.03, 5.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         self.assertEqual(audit_si_emc.check_acute_bends(sliver), [])
 
         # 135-deg chamfer -> permitted
         chamfer = [
-            {"start": (0.0, 0.0), "end": (5.0, 0.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
-            {"start": (5.0, 0.0), "end": (7.0, 2.0), "layer": "F.Cu", "net": "FAST", "width": 0.15},
+            {"start": (0.0, 0.0), "end": (5.0, 0.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (5.0, 0.0), "end": (7.0, 2.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         self.assertEqual(audit_si_emc.check_acute_bends(chamfer), [])
 
     def test_exact_0_05mm_bend_at_shifted_coordinates_flagged_and_0_049mm_filtered(self) -> None:
         # At (100.0, 100.0), IEEE-754 (100.05 - 100.0) == 0.04999999999999716 < 0.05
         shifted_0_05 = [
-            {"start": (100.0, 100.0), "end": (100.05, 100.0), "layer": "F.Cu", "net": "S1", "width": 0.15},
-            {"start": (100.05, 100.0), "end": (100.05, 100.05), "layer": "F.Cu", "net": "S1", "width": 0.15},
+            {"start": (100.0, 100.0), "end": (100.05, 100.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (100.05, 100.0), "end": (100.05, 100.05), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         hits = audit_si_emc.check_acute_bends(shifted_0_05)
         self.assertEqual(len(hits), 1)
         self.assertAlmostEqual(hits[0]["angle_deg"], 90.0)
 
         shifted_0_049 = [
-            {"start": (100.0, 100.0), "end": (100.049, 100.0), "layer": "F.Cu", "net": "S1", "width": 0.15},
-            {"start": (100.049, 100.0), "end": (100.049, 100.049), "layer": "F.Cu", "net": "S1", "width": 0.15},
+            {"start": (100.0, 100.0), "end": (100.049, 100.0), "layer": "F.Cu", "net": "CLK", "width": 0.15},
+            {"start": (100.049, 100.0), "end": (100.049, 100.049), "layer": "F.Cu", "net": "CLK", "width": 0.15},
         ]
         self.assertEqual(audit_si_emc.check_acute_bends(shifted_0_049), [])
 
@@ -604,8 +604,8 @@ class TestAuditSiEmcCliE2E(unittest.TestCase):
   (general (thickness 1.6))
   (net 1 "GND")
   (net 2 "+3V3")
-  (net 3 "SIG")
-  # 0.2 mm 90-deg bend (caught by lowered 0.05 mm threshold)
+  (net 3 "RF_SIG")
+  # 0.2 mm 90-deg bend (caught on HS net)
   (segment (start 0 0) (end 0.2 0) (width 0.15) (layer "F.Cu") (net 3))
   (segment (start 0.2 0) (end 0.2 0.2) (width 0.15) (layer "F.Cu") (net 3))
   # Crossing diagonal into keepout [50, 50, 60, 60]
@@ -871,6 +871,249 @@ class TestTier5AdversarialAuditSiEmc(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res_waived.returncode, 0, msg=res_waived.stdout + res_waived.stderr)
+
+
+class TestPhase1SiEmcCalibration(unittest.TestCase):
+    def test_si001_gnd_90deg_ignored_acute_error_and_strict_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "si001.kicad_pcb"
+            pro = tdir / "si001.kicad_pro"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (net 1 "GND") (net 2 "RF_TX")\n'
+                '  (segment (start 0 0) (end 10 0) (width 0.55) (layer "In1.Cu") (net 1))\n'
+                '  (segment (start 10 0) (end 10 10) (width 0.55) (layer "In1.Cu") (net 1))\n'
+                '  (segment (start 20 0) (end 25 0) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 25 0) (end 25 5) (width 0.2) (layer "F.Cu") (net 2))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            pro.write_text(
+                json.dumps({"net_settings": {"netclass_assignments": {"GND": ["POWER"], "RF_TX": ["RF_50"]}}}),
+                encoding="utf-8",
+            )
+            out_json = tdir / "si001.json"
+            # --strict does NOT block warnings (only RF_TX 90-deg warning; In1.Cu GND 90-deg is excluded)
+            res_strict = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--strict", "--out-json", str(out_json)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_strict.returncode, 0, msg=res_strict.stdout + res_strict.stderr)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["error_count"], 0)
+            self.assertEqual(rep["summary"]["warning_count"], 1)
+            self.assertEqual(rep["findings"]["acute_or_90deg_bends"][0]["net"], "RF_TX")
+
+            # --strict-warnings blocks warnings
+            res_sw = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--strict-warnings"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_sw.returncode, 1)
+
+            # < 85 deg acid trap on GND triggers error even under --strict
+            pcb_acute = tdir / "acute.kicad_pcb"
+            pcb_acute.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power))\n'
+                '  (net 1 "GND")\n'
+                '  (segment (start 0 0) (end 10 0) (width 0.55) (layer "In1.Cu") (net 1))\n'
+                '  (segment (start 10 0) (end 5 5) (width 0.55) (layer "In1.Cu") (net 1))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            res_acute = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb_acute), "--strict"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_acute.returncode, 1)
+
+    def test_si003_netclass_filtering_and_pth_gnd_pad(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "si003.kicad_pcb"
+            pro = tdir / "si003.kicad_pro"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 1 "GND") (net 2 "UART0_TX") (net 3 "ETH_LED_ACT") (net 4 "USB_CC1") (net 5 "SPI_SCK")\n'
+                '  (via (at 10 10) (layers "F.Cu" "B.Cu") (net 2))\n'
+                '  (via (at 20 10) (layers "F.Cu" "B.Cu") (net 3))\n'
+                '  (via (at 30 10) (layers "F.Cu" "B.Cu") (net 4))\n'
+                '  (via (at 50 10) (layers "F.Cu" "B.Cu") (net 5))\n'
+                '  (footprint "Conn:Hdr" (layer "F.Cu") (at 51.0 10.0 0)\n'
+                '    (property "Reference" "J1") (property "Value" "HDR")\n'
+                '    (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (layers "*.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            pro.write_text(
+                json.dumps(
+                    {
+                        "net_settings": {
+                            "netclass_assignments": {
+                                "UART0_TX": ["LOGIC"],
+                                "ETH_LED_ACT": ["DEFAULT"],
+                                "USB_CC1": ["DEFAULT"],
+                                "SPI_SCK": ["SPI"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_json = tdir / "si003.json"
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--strict-warnings", "--out-json", str(out_json)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["missing_return_vias"], 0)
+
+    def test_si004_connector_inductor_and_ic_mod_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "si004.kicad_pcb"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (net 1 "GND") (net 2 "+3V3")\n'
+                '  (footprint "Pkg:QFN" (layer "F.Cu") (at 50 50 0)\n'
+                '    (property "Reference" "MOD1") (property "Value" "ESP32")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "+3V3"))\n'
+                '    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                '  (footprint "Conn:RJ45" (layer "F.Cu") (at 10 10 0)\n'
+                '    (property "Reference" "J_ETH") (property "Value" "RJ45")\n'
+                '    (pad "1" thru_hole rect (at 0 0) (size 1.2 1.2) (layers "*.Cu") (net 2 "+3V3"))\n'
+                '  )\n'
+                '  (footprint "Cap:C0603" (layer "F.Cu") (at 12 10 0)\n'
+                '    (property "Reference" "C1") (property "Value" "100nF")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "+3V3"))\n'
+                '    (pad "2" smd rect (at 1 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                '  (footprint "Cap:C0603" (layer "F.Cu") (at 51 50 0)\n'
+                '    (property "Reference" "C2") (property "Value" "100nF")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "+3V3"))\n'
+                '    (pad "2" smd rect (at 1 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--max-cap-dist-mm", "5.0", "--strict-warnings"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+    def test_si005_keepout_catches_via_and_pad_and_rejects_waivers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb = tdir / "ko_vp.kicad_pcb"
+            pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 1 "GND") (net 2 "SIG")\n'
+                '  (zone (net 0) (net_name "") (name "RF_KEEPOUT") (layers "F.Cu" "B.Cu")\n'
+                '    (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))\n'
+                '    (polygon (pts (xy 10 10) (xy 30 10) (xy 30 30) (xy 10 30)))\n'
+                '  )\n'
+                '  (via (at 15 15) (size 0.6) (layers "F.Cu" "B.Cu") (net 1))\n'
+                '  (footprint "R:R0603" (layer "F.Cu") (at 22 22 0)\n'
+                '    (property "Reference" "R1") (property "Value" "10k")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            out_json = tdir / "ko_vp.json"
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--strict", "--out-json", str(out_json)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            kinds = {item["kind"] for item in rep["findings"]["keepout_intrusions"]}
+            self.assertEqual(kinds, {"via", "pad"})
+
+            # Waiving SI-005 must be rejected
+            res_si005_waive = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--waive-rule", "SI-005@RF_KEEPOUT:Allow"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_si005_waive.returncode, 1)
+
+            # Blank-target wildcard waiver must be rejected
+            res_blank_waive = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "audit_si_emc.py"), "--pcb", str(pcb), "--waive-rule", "SI-004:Allow all"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_blank_waive.returncode, 1)
+
+    def test_si002_blacklist_tiered_limits_and_termination_stub_exclusion(self) -> None:
+        pairs = audit_si_emc.extract_diff_pairs(
+            ["DISP", "DISN", "BTN_UP", "BTN_UN", "LED_P", "LED_N", "ETH_TXP", "ETH_TXN", "USB_D+", "USB_D-"]
+        )
+        self.assertEqual(set(pairs.keys()), {"ETH_TX", "USB_D"})
+
+        # Termination resistor R_TERM (3 mm stub) on ETH_TXP must not trigger false skew
+        segs = [
+            {"start": (0.0, 0.0), "end": (20.0, 0.0), "layer": "F.Cu", "net": "ETH_TXP", "width": 0.15},
+            {"start": (18.0, 0.0), "end": (18.0, 4.0), "layer": "F.Cu", "net": "ETH_TXP", "width": 0.15},
+            {"start": (0.0, 1.0), "end": (20.4, 1.0), "layer": "F.Cu", "net": "ETH_TXN", "width": 0.15},
+        ]
+        fps = [
+            {
+                "ref": "U1", "dnp": False,
+                "pads": [
+                    {"at": (0.0, 0.0), "net": "ETH_TXP", "type": "smd", "layers": ["F.Cu"]},
+                    {"at": (0.0, 1.0), "net": "ETH_TXN", "type": "smd", "layers": ["F.Cu"]},
+                ],
+            },
+            {
+                "ref": "J1", "dnp": False,
+                "pads": [
+                    {"at": (20.0, 0.0), "net": "ETH_TXP", "type": "smd", "layers": ["F.Cu"]},
+                    {"at": (20.4, 1.0), "net": "ETH_TXN", "type": "smd", "layers": ["F.Cu"]},
+                ],
+            },
+            {
+                "ref": "R10", "dnp": False,
+                "pads": [{"at": (18.0, 4.0), "net": "ETH_TXP", "type": "smd", "layers": ["F.Cu"]}],
+            },
+        ]
+        pro_nc = {"ETH_TXP": {"ETH_DIFF"}, "ETH_TXN": {"ETH_DIFF"}}
+        self.assertEqual(
+            audit_si_emc.check_diff_skew(segs, None, pro_netclasses=pro_nc, footprints=fps),
+            [],
+        )
 
 
 if __name__ == "__main__":

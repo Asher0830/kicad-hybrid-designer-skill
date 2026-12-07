@@ -532,6 +532,7 @@ class TestPhase5DocsStdlibAndHygiene(unittest.TestCase):
             "optimize_placement",
             "route_freerouting",
             "_eco",
+            "_kicad_env",
             "_pipeline",
             "_placement",
             "_routing",

@@ -332,7 +332,9 @@ class TestTier2F4DruBoundaries(unittest.TestCase):
 
     def test_t2_f4_02_power_motor_emc_dru_has_power_and_logic_clauses(self) -> None:
         pwr_dru = (RESOURCES_DIR / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
-        self.assertIn("A.NetClass == 'POWER'", pwr_dru)
+        self.assertNotIn("A.NetClass == 'POWER'", pwr_dru)
+        self.assertIn("A.NetName == 'VM'", pwr_dru)
+        self.assertIn("A.NetName == '+24V'", pwr_dru)
         self.assertIn("B.NetClass == 'LOGIC'", pwr_dru)
 
     def test_t2_f4_03_live_drc_triggers_violation_on_high_speed_4layer_dru(self) -> None:
@@ -506,7 +508,7 @@ class TestTier2F6AuditBoundaries(unittest.TestCase):
             pcb = Path(tmp) / "tjunc.kicad_pcb"
             pcb.write_text(
                 '(kicad_pcb (version 20240108)\n'
-                '  (net 1 "CLEAN_T") (net 2 "CLEAN_X") (net 3 "ACUTE_T") (net 4 "BEND_90")\n'
+                '  (net 1 "CLEAN_T") (net 2 "CLEAN_X") (net 3 "ACUTE_T") (net 4 "CLK_90")\n'
                 '  (segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 10 0) (end 20 0) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 10 0) (end 10 10) (width 0.2) (layer "F.Cu") (net 1))\n'
@@ -526,29 +528,29 @@ class TestTier2F6AuditBoundaries(unittest.TestCase):
             _run_script("audit_si_emc.py", ["--pcb", str(pcb), "--out-json", str(out_json)])
             rep = json.loads(out_json.read_text(encoding="utf-8"))
             flagged_nets = sorted(f["net"] for f in rep["findings"]["acute_or_90deg_bends"])
-            self.assertEqual(flagged_nets, ["ACUTE_T", "BEND_90"])
+            self.assertEqual(flagged_nets, ["ACUTE_T", "CLK_90"])
 
     def test_t2_f6_03_segment_filter_threshold_0_049_vs_0_050_shifted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pcb_ok = Path(tmp) / "s049.kicad_pcb"
             pcb_ok.write_text(
-                '(kicad_pcb (version 20240108) (net 1 "S")\n'
+                '(kicad_pcb (version 20240108) (net 1 "CLK")\n'
                 '  (segment (start 123.45 67.89) (end 123.499 67.89) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 123.499 67.89) (end 123.499 67.939) (width 0.2) (layer "F.Cu") (net 1))\n'
                 ')\n',
                 encoding="utf-8",
             )
-            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb_ok), "--strict"]).returncode, 0)
+            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb_ok), "--strict-warnings"]).returncode, 0)
 
             pcb_hit = Path(tmp) / "s050.kicad_pcb"
             pcb_hit.write_text(
-                '(kicad_pcb (version 20240108) (net 1 "S")\n'
+                '(kicad_pcb (version 20240108) (net 1 "CLK")\n'
                 '  (segment (start 123.45 67.89) (end 123.50 67.89) (width 0.2) (layer "F.Cu") (net 1))\n'
                 '  (segment (start 123.50 67.89) (end 123.50 67.94) (width 0.2) (layer "F.Cu") (net 1))\n'
                 ')\n',
                 encoding="utf-8",
             )
-            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb_hit), "--strict"]).returncode, 1)
+            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb_hit), "--strict-warnings"]).returncode, 1)
 
     def test_t2_f6_04_liang_barsky_diagonal_keepout_and_grazing_arc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

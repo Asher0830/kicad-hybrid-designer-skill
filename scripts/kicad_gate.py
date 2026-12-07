@@ -16,10 +16,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from . import audit_si_emc
     from ._kicad_env import find_kicad_cli
     from ._pipeline.fab_pack import build_fab_pack
     from ._sexp import find_sub, parse_sexp
 else:
+    import audit_si_emc
     from _kicad_env import find_kicad_cli
     from _pipeline.fab_pack import build_fab_pack
     from _sexp import find_sub, parse_sexp
@@ -279,7 +281,12 @@ def main() -> int:
     parser.add_argument("--min-trace-mm", type=float, default=0.8, help="Min signal trace width for diy-water-wash")
     parser.add_argument("--require-routed", action="store_true", help="Fail if DRC JSON reports unconnected_items > 0")
     parser.add_argument("--si-audit", action="store_true", help="Run static SI/EMC/PI audit after ERC & DRC pass")
-    parser.add_argument("--si-strict", action="store_true", help="Fail if SI/EMC audit finds any warnings")
+    parser.add_argument("--si-strict", action="store_true", help="Fail if SI/EMC audit finds any unwaived error")
+    parser.add_argument(
+        "--strict-warnings",
+        action="store_true",
+        help="Fail if SI/EMC audit finds any unwaived error or warning",
+    )
     parser.add_argument("--forbid-diff-vias", action="store_true", help="Enable SI-006 (forbid vias on differential pairs)")
     parser.add_argument("--keepout", action="append", default=[], help="Keepout box 'x1,y1,x2,y2' forwarded to audit_si_emc.py")
     parser.add_argument("--waive", help="Optional JSON waiver file forwarded to audit_si_emc.py")
@@ -287,9 +294,16 @@ def main() -> int:
         "--waive-rule",
         action="append",
         default=[],
-        help="Inline waiver 'RULE_ID:REASON' or 'RULE_ID@TARGET:REASON' forwarded to audit_si_emc.py",
+        help="Inline waiver 'RULE_ID@TARGET:REASON' forwarded to audit_si_emc.py",
     )
     args = parser.parse_args()
+
+    if args.waive or args.waive_rule:
+        try:
+            audit_si_emc._load_waivers(args.waive, args.waive_rule)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"[FAIL] Invalid waiver specification: {exc}", file=sys.stderr)
+            return 1
 
     kicad_cli = find_kicad_cli()
     if not kicad_cli:
@@ -348,6 +362,7 @@ def main() -> int:
     enable_si_audit = (
         args.si_audit
         or args.si_strict
+        or args.strict_warnings
         or args.forbid_diff_vias
         or args.mode in ("jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc")
     )
@@ -358,7 +373,9 @@ def main() -> int:
             "--pcb", str(pcb_path),
             "--out-json", str(report_dir / "si_emc_audit.json"),
         ]
-        if args.si_strict:
+        if args.strict_warnings:
+            audit_cmd.append("--strict-warnings")
+        elif args.si_strict:
             audit_cmd.append("--strict")
         if args.forbid_diff_vias or args.mode == "jlcpcb-6l-highspeed":
             audit_cmd.append("--forbid-diff-vias")

@@ -562,5 +562,184 @@ class TestKicadGate(unittest.TestCase):
             self.assertEqual(rc_unconn, 1)
 
 
+class TestPhase1SymbolAndPipelineGate(unittest.TestCase):
+    def test_embed_symbol_strips_private_properties_and_preserves_extends(self) -> None:
+        from scripts import _scaffold as sk
+
+        sym_lib = (
+            '(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")\n'
+            '  (symbol "BaseXtal"\n'
+            '    (property "Reference" "Y" (at 0 2 0))\n'
+            '    (property "Value" "BaseXtal" (at 0 -2 0))\n'
+            '    (property private "KLC_S3.3" "Rule 3.3" (at 0 0 0) (effects (hide yes)))\n'
+            '    (property private "KLC_S4.1" "Rule 4.1" (at 0 0 0) (effects (hide yes)))\n'
+            '    (symbol "BaseXtal_0_1"\n'
+            '      (rectangle (start -2 -1) (end 2 1))\n'
+            '    )\n'
+            '    (symbol "BaseXtal_1_1"\n'
+            '      (pin passive line (at -5 0 0) (length 2.54) (name "1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))\n'
+            '      (pin passive line (at 5 0 180) (length 2.54) (name "2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))\n'
+            '    )\n'
+            '  )\n'
+            '  (symbol "Crystal_GND24"\n'
+            '    (extends "BaseXtal")\n'
+            '    (property "Value" "Crystal_GND24" (at 0 -2 0))\n'
+            '    (property private "KLC_S3.3" "Child Override" (at 0 0 0) (effects (hide yes)))\n'
+            '    (property private "KLC_S5.2" "Child Extra" (at 0 0 0) (effects (hide yes)))\n'
+            '  )\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sym_dir = tdir / "syms"
+            sym_dir.mkdir()
+            (sym_dir / "Device.kicad_sym").write_text(sym_lib, encoding="utf-8")
+
+            spec = {
+                "project": "xtal_private_test",
+                "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 2},
+                "components": [
+                    {
+                        "ref": "Y1",
+                        "value": "16MHz",
+                        "lib_id": "Device:Crystal_GND24",
+                        "footprint": "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
+                        "x_mm": 20.0,
+                        "y_mm": 15.0,
+                        "pins": {"1": "XTAL1", "2": "XTAL2"},
+                    },
+                    {
+                        "ref": "R1",
+                        "value": "1M",
+                        "footprint": "Resistor_SMD:R_0805_2012Metric",
+                        "x_mm": 10.0,
+                        "y_mm": 15.0,
+                        "pins": {"1": "XTAL1", "2": "XTAL2"},
+                    },
+                ],
+            }
+            spec_path = tdir / "design.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            out_dir = tdir / "out"
+            out = sk.scaffold_from_contract(spec_path, out_dir=out_dir, symbols_dirs=[sym_dir], no_kicad_lib=False)
+            sch_text = out["sch"].read_text(encoding="utf-8")
+            self.assertNotIn('"private"', sch_text)
+            self.assertNotIn("(property private", sch_text)
+
+            kicad_cli = kicad_gate.find_kicad_cli()
+            if kicad_cli:
+                erc_out = tdir / "erc.json"
+                proc = subprocess.run(
+                    [kicad_cli, "sch", "erc", "--format", "json", "--severity-error", "-o", str(erc_out), str(out["sch"])],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertIn(proc.returncode, (0, 5), msg=proc.stderr)
+
+    def test_run_pipeline_hard_fails_on_erc_drc_crash_or_zero_byte_report(self) -> None:
+        from scripts import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            spec = {
+                "project": "cli_crash_test",
+                "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 2},
+                "components": [
+                    {
+                        "ref": "R1",
+                        "value": "10k",
+                        "footprint": "Resistor_SMD:R_0805_2012Metric",
+                        "x_mm": 15.0,
+                        "y_mm": 15.0,
+                        "pins": {"1": "VCC", "2": "GND"},
+                    },
+                    {
+                        "ref": "R2",
+                        "value": "10k",
+                        "footprint": "Resistor_SMD:R_0805_2012Metric",
+                        "x_mm": 25.0,
+                        "y_mm": 15.0,
+                        "pins": {"1": "VCC", "2": "GND"},
+                    },
+                ],
+            }
+            spec_path = tdir / "design.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+            def fake_subproc(cmd: list[str], *, timeout: float | None = 180.0, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                if cmd[1:3] == ["sch", "erc"]:
+                    return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="Syntax error in schematic near private")
+                if cmd[1:3] == ["pcb", "drc"]:
+                    out_file = Path(cmd[cmd.index("-o") + 1])
+                    out_file.write_bytes(b"")  # 0-byte report even on exit 0
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(kicad_gate, "find_kicad_cli", return_value="fake-kicad-cli"), patch.object(
+                run_pipeline, "_run_subprocess", side_effect=fake_subproc
+            ):
+                rc, rep = run_pipeline.run_pipeline(
+                    spec_path,
+                    tdir / "build",
+                    skip_placement=True,
+                    routing_strategy="skip",
+                    require_routed=False,
+                    no_kicad_lib=True,
+                )
+            self.assertEqual(rc, 1)
+            self.assertFalse(rep["iron_laws"]["all_passed"])
+            self.assertFalse(rep["iron_laws"]["erc_zero_errors"]["passed"])
+            self.assertTrue(rep["iron_laws"]["erc_zero_errors"]["cli_failed"])
+            self.assertIn("Syntax error", rep["iron_laws"]["erc_zero_errors"]["stderr"])
+            self.assertFalse(rep["iron_laws"]["drc_zero_errors"]["passed"])
+            self.assertTrue(rep["iron_laws"]["drc_zero_errors"]["cli_failed"])
+            codes = {s["code"] for s in rep["repair_suggestions"]}
+            self.assertIn("ERC_CLI_CRASH", codes)
+            self.assertIn("DRC_CLI_CRASH", codes)
+
+    def test_stage_refill_zones_pcbnew_and_drc_flag_fallback(self) -> None:
+        from scripts import run_pipeline
+
+        pcb_unfilled = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "GND")\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb_path = tdir / "board.kicad_pcb"
+            pcb_path.write_text(pcb_unfilled, encoding="utf-8")
+
+            # 1. Tier 1 pcbnew refill
+            def fake_pcbnew_sub(cmd: list[str], *, timeout: float | None = 60.0, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                filled = pcb_unfilled.replace(
+                    '(polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))',
+                    '(polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))\n'
+                    '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))',
+                )
+                pcb_path.write_text(filled, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(run_pipeline, "find_kicad_python", return_value="kicad-python"), patch.object(
+                run_pipeline, "_run_subprocess", side_effect=fake_pcbnew_sub
+            ):
+                res1 = run_pipeline._stage_refill_zones(pcb_path=pcb_path, kicad_cli="kicad-cli", skip_kicad_cli=False)
+            self.assertEqual(res1["status"], "refilled_pcbnew")
+            self.assertFalse(res1["ast_unfilled_zones_skipped"])
+
+            # 2. Tier 2 fallback when pcbnew is missing
+            pcb_path.write_text(pcb_unfilled, encoding="utf-8")
+            with patch.object(run_pipeline, "find_kicad_python", return_value=None), patch.object(
+                run_pipeline, "detect_drc_refill_flag", return_value="--refill-zones"
+            ):
+                res2 = run_pipeline._stage_refill_zones(pcb_path=pcb_path, kicad_cli="kicad-cli", skip_kicad_cli=False)
+            self.assertEqual(res2["status"], "fallback_drc_flag")
+            self.assertEqual(res2["drc_refill_flag"], "--refill-zones")
+            self.assertTrue(res2["ast_unfilled_zones_skipped"])
+
+
 if __name__ == "__main__":
     unittest.main()

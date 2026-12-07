@@ -28,7 +28,7 @@ PLACEMENT_MODES: tuple[str, ...] = ("balanced", "zero-jumper", "compact")
 ROUTING_STRATEGIES: tuple[str, ...] = ("auto", "corridor", "freerouting", "hybrid")
 BUS_SPACING_MODES: tuple[str, ...] = ("dru", "3w", "fixed")
 BUS_AXES: tuple[str, ...] = ("auto", "horizontal", "vertical")
-FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0")
+FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0", "v2.6")
 
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -338,9 +338,9 @@ def _normalize_routing(
     max_passes = 20 if raw_passes is None else raw_passes
     if isinstance(max_passes, bool) or not isinstance(max_passes, int) or max_passes < 1:
         raise ValueError(f"Contract 'routing.freerouting.max_passes' must be an integer >= 1, got {raw_passes!r}")
-    raw_timeout = raw_fr.get("timeout_sec", 120.0)
+    raw_timeout = raw_fr.get("timeout_sec", 300.0)
     timeout_sec = _rf(
-        _require_positive_float(120.0 if raw_timeout is None else raw_timeout, "routing.freerouting.timeout_sec")
+        _require_positive_float(300.0 if raw_timeout is None else raw_timeout, "routing.freerouting.timeout_sec")
     )
     cli_profile = _normalize_enum_str(
         raw_fr.get("cli_profile", "auto"),

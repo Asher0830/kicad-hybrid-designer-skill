@@ -9,8 +9,10 @@ import contextlib
 import copy
 import io
 import json
+import os
 import subprocess  # nosec B404 - invokes sibling stdlib scripts and kicad-cli with explicit arg lists (shell=False)
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
 if __package__ == "scripts":
     from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting
     from ._eco import run_forward_eco, write_utf8_no_bom
+    from ._kicad_env import detect_drc_refill_flag, find_kicad_python
     from ._pipeline import (
         build_fab_pack,
         build_repair_suggestions,
@@ -35,7 +38,7 @@ if __package__ == "scripts":
     from ._routing.polish import polish_pcb_ast
     from ._routing.specctra import export_pcb_to_dsn
     from ._scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
-    from ._sexp import dump_sexp, parse_sexp
+    from ._sexp import dump_sexp, find_sub, parse_sexp
 else:
     import audit_si_emc
     import calc_impedance
@@ -43,6 +46,7 @@ else:
     import optimize_placement
     import route_freerouting
     from _eco import run_forward_eco, write_utf8_no_bom
+    from _kicad_env import detect_drc_refill_flag, find_kicad_python
     from _pipeline import (
         build_fab_pack,
         build_repair_suggestions,
@@ -56,7 +60,7 @@ else:
     from _routing.polish import polish_pcb_ast
     from _routing.specctra import export_pcb_to_dsn
     from _scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
-    from _sexp import dump_sexp, parse_sexp
+    from _sexp import dump_sexp, find_sub, parse_sexp
 
 VALID_MODES = (
     "diy-water-wash",
@@ -111,6 +115,11 @@ def _sync_pro_and_dru(
             existing_pro,
             fab_rules["netclass_settings"],
         )
+        if "board_design_rules" in fab_rules:
+            updated_pro = calc_impedance.update_kicad_pro_design_rules(
+                updated_pro,
+                fab_rules["board_design_rules"],
+            )
         # Ensure netclass assignments from contract are reflected
         net_settings = updated_pro.setdefault("net_settings", {})
         assigns = net_settings.setdefault("netclass_assignments", {})
@@ -131,9 +140,10 @@ def _run_subprocess(
     cmd: list[str],
     *,
     timeout: float | None = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)  # nosec B603
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)  # nosec B603
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
             cmd,
@@ -174,6 +184,127 @@ def _run_placement_in_process(place_argv: list[str]) -> tuple[int, str]:
         return 1, f"{msg}\n{exc}".strip() if msg else str(exc)
 
 
+def _has_unfilled_copper_zones(pcb_path: Path) -> int:
+    """Count non-keepout copper zones in `pcb_path` that lack a `filled_polygon`."""
+    try:
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return 0
+    unfilled = 0
+    for item in pcb_root:
+        if not isinstance(item, list) or not item or item[0] != "zone":
+            continue
+        if find_sub(item, "keepout") is not None:
+            continue
+        if find_sub(item, "filled_polygon") is None:
+            unfilled += 1
+    return unfilled
+
+
+def _stage_refill_zones(
+    *,
+    pcb_path: Path,
+    kicad_cli: str | None,
+    skip_kicad_cli: bool,
+) -> dict[str, Any]:
+    """Stage 3.5: Headless copper zone refill before AST connectivity and DRC."""
+    unfilled_before = _has_unfilled_copper_zones(pcb_path)
+    if unfilled_before == 0:
+        return {
+            "status": "skipped",
+            "reason": "no_unfilled_zones",
+            "unfilled_before": 0,
+            "unfilled_after": 0,
+            "drc_refill_flag": None,
+            "ast_unfilled_zones_skipped": False,
+        }
+    if skip_kicad_cli:
+        return {
+            "status": "skipped_no_kicad",
+            "reason": "skip_kicad_cli",
+            "unfilled_before": unfilled_before,
+            "unfilled_after": unfilled_before,
+            "drc_refill_flag": None,
+            "ast_unfilled_zones_skipped": True,
+        }
+
+    kicad_py = find_kicad_python(kicad_cli)
+    pcbnew_error = ""
+    if kicad_py:
+        fill_script = (
+            "import sys\n"
+            "try:\n"
+            "    import wx; wx.Log.EnableLogging(False)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "import pcbnew\n"
+            "b = pcbnew.LoadBoard(sys.argv[1])\n"
+            "pcbnew.ZONE_FILLER(b).Fill(b.Zones())\n"
+            "b.Save(sys.argv[1])\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kicad_refill_cfg_") as tmp_cfg:
+            sub_env = dict(os.environ)
+            for var in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "KICAD_CONFIG_HOME", "KICAD10_CONFIG_HOME", "HOME"):
+                sub_env[var] = tmp_cfg
+            proc = _run_subprocess([kicad_py, "-c", fill_script, str(pcb_path)], timeout=60.0, env=sub_env)
+        unfilled_after = _has_unfilled_copper_zones(pcb_path)
+        if proc.returncode == 0 and unfilled_after == 0:
+            return {
+                "status": "refilled_pcbnew",
+                "method": "pcbnew",
+                "kicad_python": kicad_py,
+                "unfilled_before": unfilled_before,
+                "unfilled_after": 0,
+                "drc_refill_flag": None,
+                "ast_unfilled_zones_skipped": False,
+            }
+        pcbnew_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+    drc_flag = detect_drc_refill_flag(kicad_cli) if kicad_cli else None
+    return {
+        "status": "fallback_drc_flag" if drc_flag else "skipped_unavailable",
+        "method": "kicad_cli_drc" if drc_flag else None,
+        "unfilled_before": unfilled_before,
+        "unfilled_after": unfilled_before,
+        "drc_refill_flag": drc_flag,
+        "ast_unfilled_zones_skipped": True,
+        "pcbnew_error": pcbnew_error or None,
+    }
+
+
+def _parse_cli_report_or_fail(
+    proc: subprocess.CompletedProcess[str] | None,
+    out_path: Path,
+    *,
+    kind: str,
+    parser_fn: Any,
+) -> dict[str, Any]:
+    """Parse ERC/DRC JSON report or fail hard when kicad-cli crashes or emits an empty file."""
+    if proc is None:
+        return parser_fn(None)
+    missing_or_empty = (not out_path.is_file()) or (out_path.stat().st_size == 0)
+    if proc.returncode not in (0, 5) or missing_or_empty:
+        err_text = (proc.stderr or "").strip()
+        out_text = (proc.stdout or "").strip()
+        reason = err_text or out_text or f"missing or empty {kind} JSON report ({out_path})"
+        print(f"[FAIL] kicad-cli {kind} failed (exit {proc.returncode}): {reason}", file=sys.stderr)
+        base: dict[str, Any] = {
+            "present": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "violations": [],
+            "cli_failed": True,
+            "returncode": proc.returncode,
+            "stderr": err_text,
+            "stdout": out_text,
+        }
+        if kind == "DRC":
+            base["unconnected_count"] = 0
+            base["unconnected_items"] = []
+        return base
+    return parser_fn(out_path)
+
+
 def _stage_verify_parallel(
     *,
     pcb_path: Path,
@@ -185,6 +316,8 @@ def _stage_verify_parallel(
     si_strict: bool,
     forbid_diff_vias: bool,
     skip_kicad_cli: bool,
+    kicad_cli: str | None = None,
+    drc_refill_flag: str | None = None,
 ) -> dict[str, Any]:
     """Stage 4: Run read-only connectivity, DIY guardrails, SI/EMC, ERC, and DRC checks in parallel."""
     si_out = reports_dir / "si_emc_audit.json"
@@ -206,14 +339,22 @@ def _stage_verify_parallel(
         write_utf8_no_bom(waiver_file, json.dumps({"waivers": waivers_list}, indent=2) + "\n")
         audit_argv.extend(["--waive", str(waiver_file)])
 
-    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
+    if not skip_kicad_cli and kicad_cli is None:
+        kicad_cli = kicad_gate.find_kicad_cli()
+    elif skip_kicad_cli:
+        kicad_cli = None
 
     def _run_connectivity() -> dict[str, Any]:
-        final_pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-        return check_pcb_connectivity(final_pcb_root)
+        return check_pcb_connectivity(parse_sexp(pcb_path.read_text(encoding="utf-8-sig")))
 
     def _run_diy() -> list[str]:
         return kicad_gate.check_diy_water_wash(pcb_path, 0.8) if fab_mode == "diy-water-wash" else []
+
+    drc_cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-error"] if kicad_cli else []
+    if drc_cmd and drc_refill_flag:
+        drc_cmd.append(drc_refill_flag)
+    if drc_cmd:
+        drc_cmd.extend(["-o", str(drc_out), str(pcb_path)])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         fut_conn = pool.submit(_run_connectivity)
@@ -226,46 +367,15 @@ def _stage_verify_parallel(
             if (kicad_cli and sch_path.is_file())
             else None
         )
-        fut_drc = (
-            pool.submit(
-                _run_subprocess,
-                [kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "-o", str(drc_out), str(pcb_path)],
-            )
-            if kicad_cli
-            else None
-        )
-        # Run SI/EMC in-process on main thread while worker threads execute connectivity/DIY/kicad-cli
+        fut_drc = pool.submit(_run_subprocess, drc_cmd) if kicad_cli else None
         si_report = _run_si_audit_in_process(audit_argv, si_out)
         connectivity = fut_conn.result()
         diy_errors = fut_diy.result()
         erc_proc = fut_erc.result() if fut_erc is not None else None
         drc_proc = fut_drc.result() if fut_drc is not None else None
 
-    if erc_proc is not None and erc_proc.returncode not in (0, 5):
-        erc_report = {
-            "present": False,
-            "error_count": 0,
-            "warning_count": 0,
-            "violations": [],
-            "cli_failed": True,
-            "returncode": erc_proc.returncode,
-        }
-    else:
-        erc_report = parse_erc_report(erc_out if kicad_cli else None)
-
-    if drc_proc is not None and drc_proc.returncode not in (0, 5):
-        drc_report = {
-            "present": False,
-            "error_count": 0,
-            "warning_count": 0,
-            "unconnected_count": 0,
-            "violations": [],
-            "unconnected_items": [],
-            "cli_failed": True,
-            "returncode": drc_proc.returncode,
-        }
-    else:
-        drc_report = parse_drc_report(drc_out if kicad_cli else None)
+    erc_report = _parse_cli_report_or_fail(erc_proc, erc_out, kind="ERC", parser_fn=parse_erc_report)
+    drc_report = _parse_cli_report_or_fail(drc_proc, drc_out, kind="DRC", parser_fn=parse_drc_report)
     return {
         "connectivity": connectivity,
         "diy_errors": diy_errors,
@@ -664,9 +774,13 @@ def run_pipeline(
         eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"],
         routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path,
     )
+    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
+    refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli)
+    stages["zone_refill"] = refill_stage
     v_res = _stage_verify_parallel(
         pcb_path=pcb_path, sch_path=sch_path, pro_path=pro_path, reports_dir=reports_dir, eff_contract=eff_contract,
         fab_mode=fab_mode, si_strict=si_strict, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
+        kicad_cli=kicad_cli, drc_refill_flag=refill_stage.get("drc_refill_flag"),
     )
     iron_laws = evaluate_iron_laws(
         erc_report=v_res["erc_report"], drc_report=v_res["drc_report"], connectivity=v_res["connectivity"],
@@ -699,7 +813,7 @@ def run_pipeline(
         "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
         "stages": stages, "iron_laws": iron_laws,
         "diagnostics": {
-            "deep_validation": deep_res, "erc": v_res["erc_report"], "drc": v_res["drc_report"],
+            "deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"],
             "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"],
         },
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),

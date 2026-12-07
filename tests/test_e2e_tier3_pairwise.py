@@ -281,11 +281,11 @@ class TestTier3PairwiseWorkflows(unittest.TestCase):
                 ')\n',
                 encoding="utf-8",
             )
-            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb), "--strict"]).returncode, 1)
+            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(pcb), "--strict-warnings"]).returncode, 1)
             opt_pcb = tdir / "pulled.kicad_pcb"
             res_opt = _run_script("optimize_placement.py", ["--pcb", str(pcb), "--mode", "compact", "--lock", "U1", "--out-pcb", str(opt_pcb)])
             self.assertEqual(res_opt.returncode, 0, msg=res_opt.stdout + res_opt.stderr)
-            res_aud = _run_script("audit_si_emc.py", ["--pcb", str(opt_pcb), "--strict"])
+            res_aud = _run_script("audit_si_emc.py", ["--pcb", str(opt_pcb), "--strict-warnings"])
             self.assertEqual(res_aud.returncode, 0, msg=res_aud.stdout + res_aud.stderr)
 
     def test_t3_10_full_4_stage_pipeline_impedance_scaffold_optimize_gate(self) -> None:

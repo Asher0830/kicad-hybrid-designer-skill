@@ -937,8 +937,15 @@ def polish_pcb_ast(
     max_bend_angle_deg: float = 92.0,
     respect_locked: bool = True,
     split_junctions: bool = True,
+    max_width_mm: float | None = 0.25,
+    allowed_layers: tuple[str, ...] | None = ("F.Cu", "B.Cu"),
 ) -> dict[str, Any]:
-    """Split collinear T-junctions and chamfer sharp bends in-place on a KiCad PCB AST."""
+    """Split collinear T-junctions and chamfer sharp bends in-place on a KiCad PCB AST.
+
+    By default only unlocked/eligible outer-layer signal traces (`F.Cu`/`B.Cu`,
+    width `<= 0.25 mm`) are polished; inner-layer power/plane trunks and wider
+    power rails are bypassed untouched to prevent 90-degree T-stub artifacts.
+    """
     ctx = extract_routing_context(pcb_root)
     orig_segments = ctx["segments"]
     pads = ctx["pads"]
@@ -950,7 +957,19 @@ def polish_pcb_ast(
     segments_before = len(orig_segments)
     bends_before = _count_bends(orig_segments, arcs, max_bend_angle_deg)
 
-    working = orig_segments
+    eligible: list[dict[str, Any]] = []
+    bypassed: list[dict[str, Any]] = []
+    allowed_set = set(allowed_layers) if allowed_layers is not None else None
+    for seg in orig_segments:
+        layer_ok = allowed_set is None or str(seg.get("layer", "")) in allowed_set
+        width_ok = max_width_mm is None or float(seg.get("width_mm") or 0.0) <= float(max_width_mm) + 1e-6
+        is_protected_locked = bool(respect_locked and seg.get("locked", False))
+        if (layer_ok and width_ok) or is_protected_locked:
+            eligible.append(seg)
+        else:
+            bypassed.append(seg)
+
+    working = eligible
     splits_performed = 0
     if split_junctions:
         working, splits_performed = split_collinear_junctions(
@@ -974,8 +993,9 @@ def polish_pcb_ast(
         respect_locked=respect_locked,
     )
 
-    _replace_pcb_segments(pcb_root, polished)
-    bends_after = _count_bends(polished, arcs, max_bend_angle_deg)
+    final_segments = polished + bypassed
+    _replace_pcb_segments(pcb_root, final_segments)
+    bends_after = _count_bends(final_segments, arcs, max_bend_angle_deg)
 
     return {
         "splits_performed": int(splits_performed),
@@ -986,9 +1006,10 @@ def polish_pcb_ast(
         "skipped_locked": int(stats["skipped_locked"]),
         "skipped_keepout": int(stats["skipped_keepout"]),
         "skipped_obstacle": int(stats["skipped_obstacle"]),
+        "skipped_width_or_layer": len(bypassed),
         "remaining_junctions": list(stats["remaining_junctions"]),
         "segments_before": int(segments_before),
-        "segments_after": int(len(polished)),
+        "segments_after": int(len(final_segments)),
     }
 
 

@@ -152,7 +152,7 @@ def _flatten_extends(
     parent_prefix = f"{parent_name}_"
     child_prefix = f"{sym_name}_"
 
-    child_props: dict[str, list] = {}
+    child_props: dict[tuple[str, str], list] = {}
     extra_children: list[list] = []
     for child in sym_ast[2:]:
         if not isinstance(child, list) or not child:
@@ -160,21 +160,30 @@ def _flatten_extends(
         if child[0] == "extends":
             continue
         if child[0] == "property" and len(child) >= 2:
-            child_props[str(child[1])] = copy.deepcopy(child)
+            prop_key = (
+                ("private", str(child[2]))
+                if len(child) >= 3 and str(child[1]) == "private"
+                else ("public", str(child[1]))
+            )
+            child_props[prop_key] = copy.deepcopy(child)
         elif child[0] not in ("in_pos_files", "duplicate_pin_numbers_are_jumpers", "embedded_fonts"):
             extra_children.append(copy.deepcopy(child))
 
     new_children: list[Any] = []
-    replaced_props: set[str] = set()
+    replaced_props: set[tuple[str, str]] = set()
     for item in merged[2:]:
         if not isinstance(item, list) or not item:
             new_children.append(item)
             continue
         if item[0] == "property" and len(item) >= 2:
-            pname = str(item[1])
-            if pname in child_props:
-                new_children.append(child_props[pname])
-                replaced_props.add(pname)
+            prop_key = (
+                ("private", str(item[2]))
+                if len(item) >= 3 and str(item[1]) == "private"
+                else ("public", str(item[1]))
+            )
+            if prop_key in child_props:
+                new_children.append(child_props[prop_key])
+                replaced_props.add(prop_key)
             else:
                 new_children.append(item)
         elif item[0] == "symbol" and len(item) >= 2:
@@ -218,6 +227,8 @@ def _clean_symbol_ast_for_embed(sym_ast: list, lib_id: str) -> list:
         if tag in _SYMBOL_STRIP_TAGS:
             continue
         if tag == "property":
+            if len(child) >= 2 and str(child[1]) == "private":
+                continue
             cleaned_prop = [
                 sub
                 for sub in child

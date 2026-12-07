@@ -744,7 +744,7 @@ class TestRoutePolisher(unittest.TestCase):
             bad_out = tdir / "bad_polished.kicad_pcb"
             bad_json = tdir / "bad_polish.json"
             _, audit_before = _run_audit_json(FIXTURES_DIR / "polish_bends_bad.kicad_pcb", tdir / "audit_before.json")
-            self.assertEqual(audit_before["summary"]["acute_or_90deg_bends"], 7)
+            self.assertEqual(audit_before["summary"]["acute_or_90deg_bends"], 1)
 
             res_bad = subprocess.run(
                 [
@@ -774,10 +774,8 @@ class TestRoutePolisher(unittest.TestCase):
             self.assertEqual(bp["skipped_keepout"], 1)
 
             _, audit_after = _run_audit_json(bad_out, tdir / "audit_after.json")
-            self.assertEqual(audit_after["summary"]["acute_or_90deg_bends"], 3)
+            self.assertEqual(audit_after["summary"]["acute_or_90deg_bends"], 0)
             self.assertEqual(audit_after["summary"]["keepout_intrusions"], 0)
-            remaining_nets = {f["net"] for f in audit_after["findings"]["acute_or_90deg_bends"]}
-            self.assertEqual(remaining_nets, {"SIG_PAD_CORNER", "SIG_LOCKED", "SIG_KEEPOUT"})
 
             # Live KiCad DRC keeps unconnected_items == 0 (pad-anchored corner stayed connected)
             kicad_cli = kicad_gate.find_kicad_cli()

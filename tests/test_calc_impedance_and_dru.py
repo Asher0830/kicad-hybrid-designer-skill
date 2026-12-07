@@ -151,7 +151,7 @@ class TestNetClassContractAndDru(unittest.TestCase):
         pwr_dru = (dru_dir / "power_motor_emc.kicad_dru").read_text(encoding="utf-8")
         self.assertIn("A.NetName == 'SW*'", pwr_dru)
         self.assertIn("A.NetName == 'MOTOR*'", pwr_dru)
-        self.assertIn("A.NetClass == 'POWER'", pwr_dru)
+        self.assertNotIn("A.NetClass == 'POWER'", pwr_dru)
         self.assertIn("B.NetClass == 'LOGIC'", pwr_dru)
         self.assertNotIn(".matches(", pwr_dru)
 
@@ -546,6 +546,33 @@ class TestCalcImpedanceCpwgAndSolderMask(unittest.TestCase):
             self.assertIn("track_width", by_name["POWER"])
             self.assertIn("diff_pair_gap", by_name["USB_DIFF"])
             self.assertIn("diff_pair_width", by_name["ETH_DIFF"])
+
+    def test_phase1_dru_and_pro_calibration(self) -> None:
+        hs_dru = (REPO_ROOT / "resources" / "high_speed_4layer.kicad_dru").read_text(encoding="utf-8")
+        self.assertIn("Fine-Pitch Pad Fanout Clearance", hs_dru)
+        self.assertIn("A.Type == 'Pad' || B.Type == 'Pad'", hs_dru)
+        self.assertNotIn("Ethernet 100-Ohm Differential Skew Limit", hs_dru)
+
+        contract = {
+            "project": "eth_per_pair_test",
+            "board": {"layers": 4, "width_mm": 80, "height_mm": 60},
+            "fab": {"mode": "jlcpcb-4l-highspeed", "stackup": "jlc-4l-3313"},
+            "netclasses": {
+                "POWER": ["GND", "+3V3"],
+                "USB_DIFF": ["USB_DP", "USB_DN"],
+                "ETH_DIFF": ["ETH_TXP", "ETH_TXN", "ETH_RXP", "ETH_RXN"],
+            },
+        }
+        fab_rules = ci.compute_fab_rules(contract)
+        for nc_name, cfg in fab_rules["netclass_settings"].items():
+            self.assertAlmostEqual(cfg["clearance"], 0.15, msg=f"{nc_name} clearance must equal 0.15mm fab floor")
+        self.assertEqual(fab_rules["board_design_rules"]["min_through_hole_diameter"], 0.2)
+        self.assertEqual(fab_rules["board_design_rules"]["min_track_width"], 0.12)
+        merged = fab_rules["merged_dru"]
+        self.assertIn("Computed Ethernet Pair ETH_TX Skew", merged)
+        self.assertIn("Computed Ethernet Pair ETH_RX Skew", merged)
+        self.assertIn("A.NetName == 'ETH_TXP' || A.NetName == 'ETH_TXN'", merged)
+        self.assertGreater(merged.index("Fine-Pitch Pad Fanout Clearance"), merged.index("Computed 50-Ohm Single-Ended"))
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@ class TestV010Features(unittest.TestCase):
                     "--pcb",
                     str(pcb),
                     "--waive-rule",
-                    "SI-001:   ",
+                    "SI-001@SPI_CLK:   ",
                 ],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
@@ -123,11 +123,30 @@ class TestV010Features(unittest.TestCase):
             self.assertEqual(res_empty_reason.returncode, 1)
             self.assertIn("reason", res_empty_reason.stderr.lower())
 
-            # Full waiver file allows --strict to exit 0 while recording waived_findings
+            # SI-005 waiver must be rejected (non-waivable hard error)
+            res_si005 = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "audit_si_emc.py"),
+                    "--pcb",
+                    str(pcb),
+                    "--waive-rule",
+                    "SI-005@40,40,60,60:Cannot waive keepout",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_si005.returncode, 1)
+
+            # Named waivers for waivable rules record waived_findings and clear them
             waivers_file = tdir / "waivers.json"
             waivers = [
-                {"rule_id": rid, "reason": f"Reviewed and accepted for {rid}"}
-                for rid in audit_si_emc.RULE_CATALOG
+                {"rule_id": "SI-001", "target": "SPI_CLK", "reason": "Reviewed 90-deg corner"},
+                {"rule_id": "SI-002", "target": "USB_D", "reason": "Reviewed USB skew"},
+                {"rule_id": "SI-003", "target": "SPI_CLK", "reason": "Reviewed return via"},
+                {"rule_id": "SI-004", "target": "C1", "reason": "Reviewed cap placement"},
             ]
             waivers_file.write_text(json.dumps(waivers), encoding="utf-8")
             waived_json = tdir / "waived_audit.json"
@@ -137,11 +156,9 @@ class TestV010Features(unittest.TestCase):
                     str(SCRIPTS_DIR / "audit_si_emc.py"),
                     "--pcb",
                     str(pcb),
-                    "--keepout",
-                    "40,40,60,60",
                     "--waive",
                     str(waivers_file),
-                    "--strict",
+                    "--strict-warnings",
                     "--out-json",
                     str(waived_json),
                 ],

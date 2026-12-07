@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess  # nosec B404 - used with explicit list args (shell=False) for local Java/FreeRouting invocation
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +33,61 @@ RECOMMENDED_FREEROUTING_VERSION = "1.9.0"
 MIN_JAVA_MAJOR_VERSION = 17
 UPSTREAM_RELEASES_URL = "https://github.com/freerouting/freerouting/releases"
 
-_VALID_CLI_PROFILES = ("auto", "v1.9", "v2.0")
+_VALID_CLI_PROFILES = ("auto", "v1.9", "v2.0", "v2.6")
+_JAR_NAME_VER_RE = re.compile(r"freerouting[-_]?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
+_MANIFEST_VER_RE = re.compile(r"(?:Implementation-Version|Bundle-Version)\s*:\s*(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _JAVA_QUOTED_VER_RE = re.compile(r'"(\d+)(?:\.(\d+))?[^"]*"')
 _JAVA_BARE_VER_RE = re.compile(r"(?:version\s+|java\s+|openjdk\s+)(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _JAVA_FALLBACK_VER_RE = re.compile(r"\b(\d+)(?:\.(\d+))?")
+
+
+def detect_freerouting_jar_version(jar_path: str | Path | None) -> tuple[int, int, int] | None:
+    """Detect FreeRouting (major, minor, patch) version from JAR filename or MANIFEST.MF."""
+    if not jar_path:
+        return None
+    p = Path(jar_path)
+    m = _JAR_NAME_VER_RE.search(p.name)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    if p.is_file() and zipfile.is_zipfile(p):
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "META-INF/MANIFEST.MF" in zf.namelist():
+                    manifest = zf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="ignore")
+                    mm = _MANIFEST_VER_RE.search(manifest)
+                    if mm:
+                        return (int(mm.group(1)), int(mm.group(2)), int(mm.group(3) or 0))
+        except (OSError, zipfile.BadZipFile):
+            pass
+    return None
+
+
+def required_java_major_for_jar(jar_path: str | Path | None) -> int:
+    """Return minimum required Java major version for the given FreeRouting JAR."""
+    ver = detect_freerouting_jar_version(jar_path)
+    if ver is None:
+        return MIN_JAVA_MAJOR_VERSION
+    if ver >= (2, 6, 0):
+        return 25
+    if ver >= (2, 0, 0):
+        return 21
+    return 17
+
+
+def _resolve_effective_cli_profile(cli_profile: str, jar_path: str | Path | None) -> str:
+    profile = str(cli_profile or "auto").strip().lower()
+    if profile not in _VALID_CLI_PROFILES:
+        raise ValueError(
+            f"Unsupported FreeRouting cli_profile {cli_profile!r}; expected one of {_VALID_CLI_PROFILES}."
+        )
+    if profile != "auto":
+        return profile
+    ver = detect_freerouting_jar_version(jar_path)
+    if ver is not None and ver >= (2, 6, 0):
+        return "v2.6"
+    if ver is not None and ver >= (2, 0, 0):
+        return "v2.0"
+    return "v1.9"
 
 
 def parse_java_major_version(version_output: str) -> int | None:
@@ -176,20 +229,22 @@ def check_freerouting_env(
     explicit_java: str | None = None,
     explicit_jar: str | None = None,
 ) -> dict[str, Any]:
-    """Check Java 17+ and external FreeRouting JAR availability."""
+    """Check Java runtime (version-matched to JAR) and external FreeRouting JAR availability."""
     java_path, java_major, java_raw = find_java(explicit_java=explicit_java)
     jar_path = find_freerouting_jar(explicit_jar=explicit_jar)
+    jar_ver = detect_freerouting_jar_version(jar_path)
+    min_java = required_java_major_for_jar(jar_path)
 
     missing_reasons: list[str] = []
     if java_path is None:
-        missing_reasons.append(f"Java runtime not found (requires Java {MIN_JAVA_MAJOR_VERSION}+).")
+        missing_reasons.append(f"Java runtime not found (requires Java {min_java}+).")
     elif java_major is None:
         missing_reasons.append(
-            f"Unable to parse Java version from {java_path} (requires Java {MIN_JAVA_MAJOR_VERSION}+)."
+            f"Unable to parse Java version from {java_path} (requires Java {min_java}+)."
         )
-    elif java_major < MIN_JAVA_MAJOR_VERSION:
+    elif java_major < min_java:
         missing_reasons.append(
-            f"Java {java_major} found at {java_path}, but FreeRouting requires Java {MIN_JAVA_MAJOR_VERSION}+."
+            f"Java {java_major} found at {java_path}, but FreeRouting requires Java {min_java}+."
         )
 
     if jar_path is None:
@@ -201,7 +256,7 @@ def check_freerouting_env(
     ready = (
         java_path is not None
         and java_major is not None
-        and java_major >= MIN_JAVA_MAJOR_VERSION
+        and java_major >= min_java
         and jar_path is not None
     )
 
@@ -211,8 +266,9 @@ def check_freerouting_env(
         "java_major": java_major,
         "java_version_raw": java_raw,
         "freerouting_jar": jar_path,
+        "detected_jar_version": ".".join(str(x) for x in jar_ver) if jar_ver else None,
         "recommended_version": RECOMMENDED_FREEROUTING_VERSION,
-        "min_java_major": MIN_JAVA_MAJOR_VERSION,
+        "min_java_major": min_java,
         "releases_url": UPSTREAM_RELEASES_URL,
         "missing_reasons": missing_reasons,
     }
@@ -226,15 +282,33 @@ def build_freerouting_cmd(
     *,
     max_passes: int = 20,
     cli_profile: str = "auto",
+    user_data_dir: str | Path | None = None,
 ) -> list[str]:
-    """Construct the headless FreeRouting CLI command list for v1.9/auto or v2.0."""
-    profile = str(cli_profile or "auto").strip().lower()
-    if profile not in _VALID_CLI_PROFILES:
-        raise ValueError(
-            f"Unsupported FreeRouting cli_profile {cli_profile!r}; expected one of {_VALID_CLI_PROFILES}."
-        )
+    """Construct the headless FreeRouting CLI command list for v1.9, v2.0, or v2.6+."""
+    profile = _resolve_effective_cli_profile(cli_profile, jar_path)
     if int(max_passes) < 1:
         raise ValueError(f"max_passes must be >= 1, got {max_passes!r}")
+
+    if profile == "v2.6":
+        cmd = [str(java_exe)]
+        if user_data_dir is not None:
+            cmd.append(f"-Duser.home={user_data_dir}")
+        cmd.extend(
+            [
+                "-jar",
+                str(jar_path),
+                "-de",
+                str(dsn_path),
+                "-do",
+                str(ses_path),
+                "--gui.enabled=false",
+                "--usage_and_diagnostic_data.disable_analytics=true",
+                f"--router.autorouter.max_passes={int(max_passes)}",
+                "--router.optimizer.enabled=false",
+                "--router.autorouter.fallback_strategies=none",
+            ]
+        )
+        return cmd
 
     cmd = [
         str(java_exe),
@@ -259,49 +333,58 @@ def run_freerouting_cli(
     ses_path: str | Path,
     *,
     max_passes: int = 20,
-    timeout_sec: float = 120.0,
+    timeout_sec: float = 300.0,
     cli_profile: str = "auto",
 ) -> dict[str, Any]:
     """Execute FreeRouting headlessly via subprocess with timeout and error diagnostics."""
-    cmd = build_freerouting_cmd(
-        java_exe,
-        jar_path,
-        dsn_path,
-        ses_path,
-        max_passes=max_passes,
-        cli_profile=cli_profile,
-    )
-    try:
-        proc = subprocess.run(  # nosec B603 - explicit list args, shell=False, runs user-installed FreeRouting JAR
-            cmd,
-            timeout=float(timeout_sec),
-            capture_output=True,
-            text=True,
-            check=False,
+    min_java = required_java_major_for_jar(jar_path)
+    with tempfile.TemporaryDirectory(prefix="freerouting_home_") as tmp_home:
+        cmd = build_freerouting_cmd(
+            java_exe,
+            jar_path,
+            dsn_path,
+            ses_path,
+            max_passes=max_passes,
+            cli_profile=cli_profile,
+            user_data_dir=tmp_home,
         )
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "ok": False,
-            "returncode": None,
-            "timed_out": True,
-            "cmd": cmd,
-            "error": (
-                f"FreeRouting timed out after {timeout_sec}s; "
-                "try increasing --timeout-sec or reducing --max-passes."
-            ),
-            "stdout_tail": (exc.stdout or "").splitlines()[-10:] if isinstance(exc.stdout, str) else [],
-            "stderr_tail": (exc.stderr or "").splitlines()[-10:] if isinstance(exc.stderr, str) else [],
-        }
-    except OSError as exc:
-        return {
-            "ok": False,
-            "returncode": None,
-            "timed_out": False,
-            "cmd": cmd,
-            "error": f"Failed to launch Java/FreeRouting: {exc}",
-            "stdout_tail": [],
-            "stderr_tail": [],
-        }
+        sub_env = dict(os.environ)
+        sub_env["APPDATA"] = tmp_home
+        sub_env["LOCALAPPDATA"] = tmp_home
+        sub_env["USERPROFILE"] = tmp_home
+        sub_env["HOME"] = tmp_home
+        try:
+            proc = subprocess.run(  # nosec B603 - explicit list args, shell=False, runs user-installed FreeRouting JAR
+                cmd,
+                timeout=float(timeout_sec),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=sub_env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "ok": False,
+                "returncode": None,
+                "timed_out": True,
+                "cmd": cmd,
+                "error": (
+                    f"FreeRouting timed out after {timeout_sec}s; "
+                    "try increasing --timeout-sec or reducing --max-passes."
+                ),
+                "stdout_tail": (exc.stdout or "").splitlines()[-10:] if isinstance(exc.stdout, str) else [],
+                "stderr_tail": (exc.stderr or "").splitlines()[-10:] if isinstance(exc.stderr, str) else [],
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "returncode": None,
+                "timed_out": False,
+                "cmd": cmd,
+                "error": f"Failed to launch Java/FreeRouting: {exc}",
+                "stdout_tail": [],
+                "stderr_tail": [],
+            }
 
     stdout_str = proc.stdout or ""
     stderr_str = proc.stderr or ""
@@ -312,7 +395,7 @@ def run_freerouting_cli(
     if "UnsupportedClassVersionError" in combined:
         error_msg = (
             "Java runtime is too old for this freerouting.jar (UnsupportedClassVersionError). "
-            f"Install Java {MIN_JAVA_MAJOR_VERSION}+ and retry."
+            f"Install Java {min_java}+ and retry."
         )
     elif proc.returncode != 0:
         error_msg = f"FreeRouting exited with code {proc.returncode}."
@@ -372,7 +455,7 @@ def _resolve_routing_options(
         fr_cfg = {}
 
     max_passes = args.max_passes if args.max_passes is not None else int(fr_cfg.get("max_passes", 20))
-    timeout_sec = args.timeout_sec if args.timeout_sec is not None else float(fr_cfg.get("timeout_sec", 120.0))
+    timeout_sec = args.timeout_sec if args.timeout_sec is not None else float(fr_cfg.get("timeout_sec", 300.0))
     cli_profile = args.cli_profile if args.cli_profile is not None else str(fr_cfg.get("cli_profile", "auto"))
     if args.polish is True:
         use_polish = True
@@ -413,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cli-profile",
         choices=_VALID_CLI_PROFILES,
         default=None,
-        help="FreeRouting CLI flag profile (auto, v1.9, or v2.0)",
+        help="FreeRouting CLI flag profile (auto, v1.9, v2.0, or v2.6)",
     )
     parser.add_argument(
         "--protect-existing",
@@ -678,6 +761,27 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (OSError, ValueError, ImportError) as exc:
         print(f"[FAIL] Post-routing import failed: {exc}", file=sys.stderr)
+        return 1
+
+    if dsn_meta["nets_exported"] > 0 and imp_summary["nets_imported"] == 0:
+        err_msg = (
+            f"FreeRouting imported 0 of {dsn_meta['nets_exported']} exported net(s); "
+            "refusing to report success (check DSN pin syntax or FreeRouting logs)."
+        )
+        payload = {
+            "status": "failed",
+            "mode": "end_to_end",
+            "pcb": str(args.pcb),
+            "dsn_path": str(dsn_path),
+            "ses_path": str(ses_path),
+            "dsn_meta": dsn_meta,
+            "freerouting": run_res,
+            "import_summary": imp_summary,
+            "error": err_msg,
+        }
+        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=False)
+        if not args.json:
+            print(f"[FAIL] {err_msg}", file=sys.stderr)
         return 1
 
     bak_path = None if args.no_backup else backup_file(out_pcb)

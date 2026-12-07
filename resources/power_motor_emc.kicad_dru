@@ -4,7 +4,7 @@
 # Prevents motor/switching noise coupling into 3.3V logic and sensors
 
 (rule "Motor & VM High-Current Trace Width"
-  (condition "A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'MOTOR*'")
+  (condition "A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'MOTOR*'")
   (constraint track_width (min 1.5mm))
 )
 
@@ -14,7 +14,7 @@
 )
 
 (rule "Motor/SMPS to 3V3 Logic Clearance"
-  (condition "(A.NetClass == 'POWER' || A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'SW*' || A.NetName == 'MOTOR*') && (B.NetName == '3V3' || B.NetName == '+3V3' || B.NetClass == 'LOGIC')")
+  (condition "(A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'SW*' || A.NetName == 'MOTOR*') && (B.NetName == '3V3' || B.NetName == '+3V3' || B.NetClass == 'LOGIC')")
   (constraint clearance (min 0.8mm))
 )
 

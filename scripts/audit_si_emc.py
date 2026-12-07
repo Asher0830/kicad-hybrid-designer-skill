@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import heapq
 import json
 import math
 import re
@@ -43,32 +44,32 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
     "SI-001": {
         "category": "acute_or_90deg_bends",
         "severity": "warning",
-        "basis": "IPC-2221 acid-trap etching & high-speed impedance discontinuity (45-deg chamfer heuristic)",
-        "description": "Simple bends <= 92 deg or multi-way junctions < 85 deg",
+        "basis": "IPC-2221 acid-trap etching (<85 deg error) & high-speed impedance discontinuity (90 deg HS warning)",
+        "description": "Acute bends < 85 deg (error on all nets) or <= 92 deg simple bends on high-speed nets (warning)",
     },
     "SI-002": {
         "category": "diff_pair_skew_warnings",
         "severity": "error",
-        "basis": "USB 2.0 / IEEE 802.3 intra-pair skew budget (default <= 0.5 mm)",
-        "description": "Differential pair length mismatch exceeding --max-diff-skew-mm",
+        "basis": "USB 2.0 (1.0 mm) / IEEE 802.3 (1.5 mm) / generic diff pair (0.5 mm) intra-pair skew budget",
+        "description": "Differential pair main-path length mismatch exceeding NetClass skew budget",
     },
     "SI-003": {
         "category": "missing_return_vias",
         "severity": "warning",
         "basis": "EMC return-path loop inductance & lambda/10 stitching rule (<= 2.0 mm near HS vias)",
-        "description": "High-speed signal via without nearby GND return stitching via",
+        "description": "High-speed signal via without nearby GND return stitching via or PTH GND pad",
     },
     "SI-004": {
         "category": "far_decoupling_caps",
         "severity": "warning",
         "basis": "Power Integrity (PI) local decoupling loop inductance rule",
-        "description": "Non-bulk decoupling capacitor pad-to-IC distance exceeds --max-cap-dist-mm",
+        "description": "Non-bulk decoupling capacitor pad-to-IC/connector/inductor distance exceeds --max-cap-dist-mm",
     },
     "SI-005": {
         "category": "keepout_intrusions",
         "severity": "error",
         "basis": "RF antenna / mechanical exclusion zone clearance",
-        "description": "Copper trace or arc enters a specified or board-native keepout zone",
+        "description": "Copper trace, arc, via, or pad enters a specified or board-native keepout zone",
     },
     "SI-006": {
         "category": "diff_pair_vias",
@@ -78,7 +79,15 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
     },
 }
 
+NON_WAIVABLE_RULES = frozenset({"SI-005"})
 DIFF_PAIR_NETCLASSES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
+HS_90DEG_NETCLASSES = frozenset({"RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF", "HS_CLK"})
+HS_RETURN_VIA_NETCLASSES = frozenset({"HS_CLK", "SPI", "RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
+DIFF_SKEW_DEFAULT_BY_NETCLASS: dict[str, float] = {
+    "USB_DIFF": 1.0,
+    "ETH_DIFF": 1.5,
+    "DIFF_PAIR": 0.5,
+}
 
 HS_KEYWORDS = (
     "CLK",
@@ -322,11 +331,19 @@ def extract_board_data(root: list) -> dict:
             if at and net_sub and len(net_sub) >= 2:
                 layers_sub = find_sub(item, "layers")
                 via_layers = [str(x) for x in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
+                size_sub = find_sub(item, "size")
+                via_size = 0.6
+                if size_sub and len(size_sub) >= 2 and not isinstance(size_sub[1], bool):
+                    try:
+                        via_size = float(size_sub[1])
+                    except (TypeError, ValueError):
+                        via_size = 0.6
                 vias.append(
                     {
                         "at": at,
                         "net": _extract_net_from_sub(item, nets),
                         "layers": via_layers,
+                        "size": via_size,
                     }
                 )
         elif tag == "footprint":
@@ -372,6 +389,7 @@ def extract_board_data(root: list) -> dict:
             pads: list[dict] = []
             pad_nets: set[str] = set()
             for pad in find_all_sub(item, "pad"):
+                pad_type = str(pad[2]).lower() if len(pad) >= 3 else "smd"
                 pnet = find_sub(pad, "net")
                 net_name = ""
                 if pnet and len(pnet) >= 3:
@@ -381,11 +399,24 @@ def extract_board_data(root: list) -> dict:
                 if net_name:
                     pad_nets.add(net_name)
                 pat = parse_xy(find_sub(pad, "at"))
+                size_sub = find_sub(pad, "size")
+                pw, ph = 0.5, 0.5
+                if size_sub and len(size_sub) >= 3:
+                    try:
+                        pw = float(size_sub[1])
+                        ph = float(size_sub[2])
+                    except (TypeError, ValueError):
+                        pass
+                players_sub = find_sub(pad, "layers")
+                pad_layers = [str(x) for x in players_sub[1:]] if players_sub and len(players_sub) >= 2 else []
                 if at and pat is not None:
                     pads.append(
                         {
                             "at": local_to_board_xy(pat[0], pat[1], at[0], at[1], rot),
                             "net": net_name,
+                            "type": pad_type,
+                            "size": (pw, ph),
+                            "layers": pad_layers,
                         }
                     )
 
@@ -406,8 +437,19 @@ def extract_board_data(root: list) -> dict:
             ko_sub = find_sub(item, "keepout")
             if ko_sub is None:
                 continue
-            tracks_rule = find_sub(ko_sub, "tracks")
-            if tracks_rule and len(tracks_rule) >= 2 and str(tracks_rule[1]).lower() == "allowed":
+
+            def _is_disallowed(rule_name: str) -> bool:
+                rule_sub = find_sub(ko_sub, rule_name)
+                return not (rule_sub and len(rule_sub) >= 2 and str(rule_sub[1]).lower() == "allowed")
+
+            disallow = {
+                "tracks": _is_disallowed("tracks"),
+                "vias": _is_disallowed("vias"),
+                "pads": _is_disallowed("pads"),
+                "footprints": _is_disallowed("footprints"),
+                "copperpour": _is_disallowed("copperpour"),
+            }
+            if not (disallow["tracks"] or disallow["vias"] or disallow["pads"] or disallow["footprints"]):
                 continue
 
             zlayers: list[str] = []
@@ -452,6 +494,7 @@ def extract_board_data(root: list) -> dict:
                     "name": zname,
                     "layers": zlayers,
                     "points": pts,
+                    "disallow": disallow,
                 }
             )
 
@@ -470,8 +513,27 @@ def extract_board_data(root: list) -> dict:
     }
 
 
-def check_acute_bends(segments: list[dict], arcs: list[dict] | None = None) -> list[dict]:
-    """Detect <= 92 deg turns on simple bends (2 segments/arcs) and < 85 deg acute angles at junctions (>= 3)."""
+def _is_hs_90deg_net(
+    net_name: str,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> bool:
+    if is_gnd_name(net_name) or is_pwr_name(net_name):
+        return False
+    if pro_netclasses or pro_patterns:
+        classes = _resolve_net_classes(net_name, pro_netclasses, pro_patterns)
+        return any(c.upper() in HS_90DEG_NETCLASSES for c in classes)
+    return is_high_speed_name(net_name)
+
+
+def check_acute_bends(
+    segments: list[dict],
+    arcs: list[dict] | None = None,
+    *,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> list[dict]:
+    """Detect < 85 deg acid-trap bends (error on all nets) and <= 92 deg 90-deg turns on HS nets (warning)."""
     by_group_segs: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for seg in segments:
         if not seg["net"]:
@@ -524,6 +586,7 @@ def check_acute_bends(segments: list[dict], arcs: list[dict] | None = None) -> l
             adj[k1].append(v_start)
             adj[k2].append(v_end)
 
+        hs_90_enabled = _is_hs_90deg_net(net_name, pro_netclasses, pro_patterns)
         for pt, vecs in adj.items():
             n_vecs = len(vecs)
             if n_vecs < 2:
@@ -537,16 +600,21 @@ def check_acute_bends(segments: list[dict], arcs: list[dict] | None = None) -> l
                         continue
                     cos_ang = max(-1.0, min(1.0, (ax * bx + ay * by) / (na * nb)))
                     angle_deg = math.degrees(math.acos(cos_ang))
-                    is_bad = (angle_deg <= 92.0) if n_vecs == 2 else (angle_deg < 85.0)
-                    if is_bad:
-                        findings.append(
-                            {
-                                "net": net_name,
-                                "layer": layer,
-                                "at_mm": [pt[0] / 100.0, pt[1] / 100.0],
-                                "angle_deg": round(angle_deg, 1),
-                            }
-                        )
+                    if angle_deg < 85.0:
+                        sev = "error"
+                    elif n_vecs == 2 and angle_deg <= 92.0 and hs_90_enabled:
+                        sev = "warning"
+                    else:
+                        continue
+                    findings.append(
+                        {
+                            "net": net_name,
+                            "layer": layer,
+                            "at_mm": [pt[0] / 100.0, pt[1] / 100.0],
+                            "angle_deg": round(angle_deg, 1),
+                            "severity": sev,
+                        }
+                    )
     return findings
 
 
@@ -623,6 +691,20 @@ def _resolve_net_classes(
 
 
 _NON_DIFF_BASE_NO_SEP = frozenset({"E", "I", "VI", "CS", "BT", "PI", "O", "R", "S", "T"})
+_NON_DIFF_BASE_TOKENS = frozenset({"LED", "BTN", "DIS", "KEY", "SW"})
+_NON_DIFF_TOKEN_RE = re.compile(r"^(?:LED|BTN|DIS|KEY|SW)\d*$")
+
+
+def _is_non_diff_base(base: str, explicit_sep: bool) -> bool:
+    upper = base.upper()
+    if not explicit_sep and (len(base) < 2 or upper in _NON_DIFF_BASE_NO_SEP):
+        return True
+    tokens = [tok for tok in upper.split("_") if tok]
+    if any(_NON_DIFF_TOKEN_RE.match(tok) for tok in tokens):
+        return True
+    if not explicit_sep and any(upper.startswith(pfx) for pfx in _NON_DIFF_BASE_TOKENS):
+        return True
+    return False
 
 
 def extract_diff_pairs(
@@ -662,60 +744,269 @@ def extract_diff_pairs(
             if not (is_diff_p or is_diff_n):
                 continue
         else:
-            if not has_sep.get(base, False) and (
-                len(base) < 2 or base.upper() in _NON_DIFF_BASE_NO_SEP
-            ):
+            if _is_non_diff_base(base, has_sep.get(base, False)):
                 continue
         pairs[base] = sides
     return pairs
 
 
+def _resolve_diff_skew_limit_mm(
+    base: str,
+    sides: dict[str, str],
+    pro_netclasses: dict[str, set[str]] | None,
+    pro_patterns: list[tuple[str, str]] | None,
+) -> float:
+    classes = _resolve_net_classes(sides["P"], pro_netclasses, pro_patterns) | _resolve_net_classes(
+        sides["N"], pro_netclasses, pro_patterns
+    )
+    upper_classes = {c.upper() for c in classes}
+    for nc_name in ("ETH_DIFF", "USB_DIFF", "DIFF_PAIR"):
+        if nc_name in upper_classes:
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS[nc_name]
+    up_base = base.upper()
+    if up_base.startswith("ETH") or "RGMII" in up_base or "MDI" in up_base:
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["ETH_DIFF"]
+    if up_base.startswith("USB"):
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["USB_DIFF"]
+    return DIFF_SKEW_DEFAULT_BY_NETCLASS["DIFF_PAIR"]
+
+
+def _dijkstra_distances(adj: dict[int, list[tuple[int, float]]], start: int) -> dict[int, float]:
+    dist: dict[int, float] = {start: 0.0}
+    pq: list[tuple[float, int]] = [(0.0, start)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist.get(u, float("inf")) + 1e-12:
+            continue
+        for v, w in adj.get(u, ()):
+            nd = d + w
+            if nd + 1e-12 < dist.get(v, float("inf")):
+                dist[v] = nd
+                heapq.heappush(pq, (nd, v))
+    return dist
+
+
+def _compute_diff_net_length_mm(
+    net_name: str,
+    net_segs: list[dict],
+    net_arcs: list[dict],
+    net_vias: list[dict],
+    footprints: list[dict] | None,
+    board_thickness_mm: float,
+    layer_index: dict[str, int],
+) -> tuple[float, float, bool]:
+    """Return `(main_or_raw_len, raw_total_len, used_main_path)` for a differential net."""
+    raw_total = (
+        sum(math.hypot(s["end"][0] - s["start"][0], s["end"][1] - s["start"][1]) for s in net_segs)
+        + sum(arc_length(a["start"], a["mid"], a["end"]) for a in net_arcs)
+        + sum(_via_z_length(v, board_thickness_mm, layer_index) for v in net_vias)
+    )
+    if not footprints or (not net_segs and not net_arcs):
+        return raw_total, raw_total, False
+
+    net_pads: list[tuple[str, dict]] = []
+    for fp in footprints:
+        if fp.get("dnp"):
+            continue
+        ref = str(fp.get("ref") or "")
+        for p in fp.get("pads") or ():
+            if p.get("net") == net_name:
+                net_pads.append((ref, p))
+    if len(net_pads) < 2:
+        return raw_total, raw_total, False
+
+    # Build node graph keyed by (layer, qx, qy) at 0.01 mm resolution.
+    node_ids: dict[tuple[str, int, int], int] = {}
+    node_coords: list[tuple[str, float, float]] = []
+    adj: dict[int, list[tuple[int, float]]] = defaultdict(list)
+
+    def _get_node(layer: str, pt: tuple[float, float]) -> int:
+        key = (layer, round(pt[0] * 100.0), round(pt[1] * 100.0))
+        idx = node_ids.get(key)
+        if idx is None:
+            idx = len(node_coords)
+            node_ids[key] = idx
+            node_coords.append((layer, float(pt[0]), float(pt[1])))
+        return idx
+
+    def _add_edge(u: int, v: int, w: float) -> None:
+        if u == v:
+            return
+        adj[u].append((v, w))
+        adj[v].append((u, w))
+
+    # Collect all anchor points on each layer (endpoints + vias + pads) so T-junctions split segments.
+    anchors_by_layer: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for s in net_segs:
+        anchors_by_layer[s["layer"]].append(s["start"])
+        anchors_by_layer[s["layer"]].append(s["end"])
+    for a in net_arcs:
+        anchors_by_layer[a["layer"]].append(a["start"])
+        anchors_by_layer[a["layer"]].append(a["end"])
+    all_layers = set(anchors_by_layer.keys()) | set(layer_index.keys())
+    for v in net_vias:
+        vlayers = [str(ly) for ly in (v.get("layers") or []) if str(ly).endswith(".Cu")]
+        if not vlayers or "*.Cu" in vlayers or ("F.Cu" in vlayers and "B.Cu" in vlayers):
+            target_layers = [ly for ly in all_layers if ly.endswith(".Cu")] or ["F.Cu", "B.Cu"]
+        else:
+            target_layers = vlayers
+        for ly in target_layers:
+            anchors_by_layer[ly].append(v["at"])
+
+    for s in net_segs:
+        ly = s["layer"]
+        x1, y1 = s["start"]
+        x2, y2 = s["end"]
+        dx, dy = x2 - x1, y2 - y1
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-6:
+            continue
+        split_pts: list[tuple[float, tuple[float, float]]] = [(0.0, (x1, y1)), (1.0, (x2, y2))]
+        for pt in anchors_by_layer.get(ly, ()):
+            t = ((pt[0] - x1) * dx + (pt[1] - y1) * dy) / (seg_len * seg_len)
+            if 1e-4 < t < 1.0 - 1e-4:
+                proj_x, proj_y = x1 + t * dx, y1 + t * dy
+                if math.hypot(pt[0] - proj_x, pt[1] - proj_y) <= 0.05:
+                    split_pts.append((t, pt))
+        split_pts.sort(key=lambda item: item[0])
+        prev_node = _get_node(ly, split_pts[0][1])
+        prev_pt = split_pts[0][1]
+        for _, cur_pt in split_pts[1:]:
+            cur_node = _get_node(ly, cur_pt)
+            if cur_node != prev_node:
+                _add_edge(prev_node, cur_node, math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]))
+                prev_node = cur_node
+                prev_pt = cur_pt
+
+    for a in net_arcs:
+        u = _get_node(a["layer"], a["start"])
+        v = _get_node(a["layer"], a["end"])
+        _add_edge(u, v, arc_length(a["start"], a["mid"], a["end"]))
+
+    for v in net_vias:
+        vx, vy = v["at"]
+        z_len = _via_z_length(v, board_thickness_mm, layer_index)
+        same_xy_nodes = [
+            idx
+            for idx, (ly, nx, ny) in enumerate(node_coords)
+            if math.hypot(nx - vx, ny - vy) <= 0.05
+        ]
+        for i in range(len(same_xy_nodes)):
+            for j in range(i + 1, len(same_xy_nodes)):
+                _add_edge(same_xy_nodes[i], same_xy_nodes[j], z_len)
+
+    if not node_coords:
+        return raw_total, raw_total, False
+
+    pad_entries: list[tuple[str, int]] = []
+    for ref, pad in net_pads:
+        px, py = pad["at"]
+        players = [str(ly) for ly in (pad.get("layers") or [])]
+        is_pth = pad.get("type") == "thru_hole" or "*.Cu" in players or not players
+        best_idx: int | None = None
+        best_dist = 0.25
+        for idx, (ly, nx, ny) in enumerate(node_coords):
+            if not is_pth and ly not in players:
+                continue
+            d = math.hypot(nx - px, ny - py)
+            if d <= best_dist:
+                best_dist = d
+                best_idx = idx
+        if best_idx is not None:
+            pad_entries.append((ref, best_idx))
+
+    if len(pad_entries) < 2:
+        return raw_total, raw_total, False
+
+    # Prefer primary active IC/connector endpoints over passive 2-pin termination resistors (R*).
+    primary_entries = [pe for pe in pad_entries if not re.match(r"^R\d+", pe[0], re.IGNORECASE)]
+    target_entries = primary_entries if len(primary_entries) >= 2 else pad_entries
+
+    best_path_len = -1.0
+    for i, (_, start_node) in enumerate(target_entries):
+        dists = _dijkstra_distances(adj, start_node)
+        for j in range(i + 1, len(target_entries)):
+            end_node = target_entries[j][1]
+            if end_node in dists and dists[end_node] > best_path_len:
+                best_path_len = dists[end_node]
+
+    if best_path_len >= 0.0:
+        return best_path_len, raw_total, True
+    return raw_total, raw_total, False
+
+
 def check_diff_skew(
     segments: list[dict],
-    max_skew_mm: float,
+    max_skew_mm: float | None = None,
     arcs: list[dict] | None = None,
     vias: list[dict] | None = None,
     board_thickness_mm: float = DEFAULT_BOARD_THICKNESS_MM,
     copper_layers: list[str] | None = None,
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
+    footprints: list[dict] | None = None,
 ) -> list[dict]:
-    net_len: dict[str, float] = defaultdict(float)
+    segs_by_net: dict[str, list[dict]] = defaultdict(list)
     for s in segments:
-        name = s["net"]
-        if name:
-            net_len[name] += math.hypot(s["end"][0] - s["start"][0], s["end"][1] - s["start"][1])
+        if s.get("net"):
+            segs_by_net[s["net"]].append(s)
 
+    arcs_by_net: dict[str, list[dict]] = defaultdict(list)
     for a in arcs or ():
-        name = a.get("net", "")
-        if name:
-            net_len[name] += arc_length(a["start"], a["mid"], a["end"])
+        if a.get("net"):
+            arcs_by_net[a["net"]].append(a)
 
-    layer_index = {name: idx for idx, name in enumerate(copper_layers or ())}
+    vias_by_net: dict[str, list[dict]] = defaultdict(list)
     for v in vias or ():
-        name = v.get("net", "")
-        if name:
-            net_len[name] += _via_z_length(v, board_thickness_mm, layer_index)
+        if v.get("net"):
+            vias_by_net[v["net"]].append(v)
 
+    all_nets = set(segs_by_net.keys()) | set(arcs_by_net.keys()) | set(vias_by_net.keys())
     pairs = extract_diff_pairs(
-        net_len.keys(),
+        all_nets,
         pro_netclasses=pro_netclasses,
         pro_patterns=pro_patterns,
     )
 
+    layer_index = {name: idx for idx, name in enumerate(copper_layers or ())}
     warnings: list[dict] = []
     for base, sides in pairs.items():
-        len_p = net_len[sides["P"]]
-        len_n = net_len[sides["N"]]
+        p_net = sides["P"]
+        n_net = sides["N"]
+        main_p, raw_p, ok_p = _compute_diff_net_length_mm(
+            p_net,
+            segs_by_net.get(p_net, []),
+            arcs_by_net.get(p_net, []),
+            vias_by_net.get(p_net, []),
+            footprints,
+            board_thickness_mm,
+            layer_index,
+        )
+        main_n, raw_n, ok_n = _compute_diff_net_length_mm(
+            n_net,
+            segs_by_net.get(n_net, []),
+            arcs_by_net.get(n_net, []),
+            vias_by_net.get(n_net, []),
+            footprints,
+            board_thickness_mm,
+            layer_index,
+        )
+        if ok_p and ok_n:
+            len_p, len_n = main_p, main_n
+        else:
+            len_p, len_n = raw_p, raw_n
+        limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_diff_skew_limit_mm(
+            base, sides, pro_netclasses, pro_patterns
+        )
         skew = abs(len_p - len_n)
-        if skew > max_skew_mm:
+        if skew > limit:
             warnings.append(
                 {
                     "pair": base,
                     "len_p_mm": round(len_p, 2),
                     "len_n_mm": round(len_n, 2),
                     "skew_mm": round(skew, 2),
-                    "limit_mm": max_skew_mm,
+                    "limit_mm": limit,
                 }
             )
     return warnings
@@ -761,15 +1052,36 @@ def check_diff_pair_vias(
     return findings
 
 
-def check_return_vias(vias: list[dict], radius_mm: float) -> list[dict]:
-    gnd_vias = [v["at"] for v in vias if is_gnd_name(v["net"])]
+def check_return_vias(
+    vias: list[dict],
+    radius_mm: float,
+    *,
+    footprints: list[dict] | None = None,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> list[dict]:
+    gnd_refs: list[tuple[float, float]] = [v["at"] for v in vias if is_gnd_name(v["net"])]
+    for fp in footprints or ():
+        if fp.get("dnp"):
+            continue
+        for p in fp.get("pads") or ():
+            if p.get("type") == "thru_hole" and is_gnd_name(str(p.get("net") or "")):
+                gnd_refs.append(p["at"])
+
+    has_pro = bool(pro_netclasses or pro_patterns)
     warnings: list[dict] = []
     for v in vias:
         name = v["net"]
-        if not name or is_gnd_name(name) or not is_high_speed_name(name):
+        if not name or is_gnd_name(name):
+            continue
+        if has_pro:
+            classes = _resolve_net_classes(name, pro_netclasses, pro_patterns)
+            if not any(c.upper() in HS_RETURN_VIA_NETCLASSES for c in classes):
+                continue
+        elif not is_high_speed_name(name):
             continue
         vx, vy = v["at"]
-        min_d = min((math.hypot(vx - gx, vy - gy) for gx, gy in gnd_vias), default=float("inf"))
+        min_d = min((math.hypot(vx - gx, vy - gy) for gx, gy in gnd_refs), default=float("inf"))
         if min_d > radius_mm:
             warnings.append(
                 {
@@ -790,9 +1102,15 @@ def check_decoupling_caps(
     ics = [
         fp
         for fp in footprints
-        if re.match(r"^U\d+", fp["ref"], re.IGNORECASE) and not fp.get("dnp", False)
+        if re.match(r"^(?:U|IC|MOD)\d+", fp["ref"], re.IGNORECASE) and not fp.get("dnp", False)
     ]
-    if not ics:
+    conn_inductors = [
+        fp
+        for fp in footprints
+        if re.match(r"^(?:J|L)(?:\d+|_[A-Za-z0-9_]+|$)", fp["ref"], re.IGNORECASE)
+        and not fp.get("dnp", False)
+    ]
+    if not ics and not conn_inductors:
         return []
 
     warnings: list[dict] = []
@@ -810,37 +1128,41 @@ def check_decoupling_caps(
         if not (has_gnd and cap_pwr_nets):
             continue
 
-        matching_ics = [ic for ic in ics if any(n in cap_pwr_nets for n in ic.get("nets", []))]
-        candidate_ics = matching_ics if matching_ics else ics
+        matching_targets = [
+            tgt for tgt in (ics + conn_inductors) if any(n in cap_pwr_nets for n in tgt.get("nets", []))
+        ]
+        candidate_targets = matching_targets if matching_targets else ics
+        if not candidate_targets:
+            continue
 
         cap_pads = fp.get("pads") or []
         cap_pwr_pts = [p["at"] for p in cap_pads if p.get("net") in cap_pwr_nets]
         cap_all_pts = [p["at"] for p in cap_pads] if cap_pads else [fp["at"]]
 
-        best_ic = None
+        best_target = None
         best_pad_dist = float("inf")
         best_center_dist = float("inf")
-        for ic in candidate_ics:
-            ic_pads = ic.get("pads") or []
-            ic_pwr_pts = [p["at"] for p in ic_pads if p.get("net") in cap_pwr_nets]
-            if cap_pwr_pts and ic_pwr_pts:
-                pts_c, pts_i = cap_pwr_pts, ic_pwr_pts
+        for tgt in candidate_targets:
+            tgt_pads = tgt.get("pads") or []
+            tgt_pwr_pts = [p["at"] for p in tgt_pads if p.get("net") in cap_pwr_nets]
+            if cap_pwr_pts and tgt_pwr_pts:
+                pts_c, pts_i = cap_pwr_pts, tgt_pwr_pts
             else:
                 pts_c = cap_all_pts
-                pts_i = [p["at"] for p in ic_pads] if ic_pads else [ic["at"]]
+                pts_i = [p["at"] for p in tgt_pads] if tgt_pads else [tgt["at"]]
 
             pad_dist = min(math.hypot(cx - ix, cy - iy) for cx, cy in pts_c for ix, iy in pts_i)
-            center_dist = math.hypot(fp["at"][0] - ic["at"][0], fp["at"][1] - ic["at"][1])
+            center_dist = math.hypot(fp["at"][0] - tgt["at"][0], fp["at"][1] - tgt["at"][1])
             if (pad_dist, center_dist) < (best_pad_dist, best_center_dist):
                 best_pad_dist = pad_dist
                 best_center_dist = center_dist
-                best_ic = ic
+                best_target = tgt
 
-        if best_ic is not None and best_pad_dist > max_dist_mm:
+        if best_target is not None and best_pad_dist > max_dist_mm:
             warnings.append(
                 {
                     "cap": fp["ref"],
-                    "nearest_ic": best_ic["ref"],
+                    "nearest_ic": best_target["ref"],
                     "pad_dist_mm": round(best_pad_dist, 2),
                     "center_dist_mm": round(best_center_dist, 2),
                     "limit_mm": max_dist_mm,
@@ -1029,11 +1351,51 @@ def _layer_matches_zone(layer: str, zlayers: list[str]) -> bool:
     return layer in zlayers
 
 
+def _layers_match_zone(item_layers: list[str], zlayers: list[str]) -> bool:
+    if not zlayers or not item_layers:
+        return True
+    if "*.Cu" in zlayers and any(ly == "*.Cu" or ly.endswith(".Cu") for ly in item_layers):
+        return True
+    if "*.Cu" in item_layers and any(ly.endswith(".Cu") for ly in zlayers):
+        return True
+    return any(ly in zlayers for ly in item_layers)
+
+
+def _pad_hits_box(pad: dict, x_lo: float, y_lo: float, x_hi: float, y_hi: float) -> bool:
+    px, py = pad["at"]
+    pw, ph = pad.get("size") or (0.0, 0.0)
+    hw, hh = 0.5 * float(pw), 0.5 * float(ph)
+    return (px + hw >= x_lo - 1e-6) and (px - hw <= x_hi + 1e-6) and (py + hh >= y_lo - 1e-6) and (py - hh <= y_hi + 1e-6)
+
+
+def _pad_hits_polygon(pad: dict, poly: list[tuple[float, float]], bbox: tuple[float, float, float, float]) -> bool:
+    px, py = pad["at"]
+    pw, ph = pad.get("size") or (0.0, 0.0)
+    hw, hh = 0.5 * float(pw), 0.5 * float(ph)
+    if px + hw < bbox[0] - 1e-6 or px - hw > bbox[2] + 1e-6 or py + hh < bbox[1] - 1e-6 or py - hh > bbox[3] + 1e-6:
+        return False
+    if _point_in_polygon((px, py), poly):
+        return True
+    if hw > 0.0 or hh > 0.0:
+        corners = [
+            (px - hw, py - hh),
+            (px + hw, py - hh),
+            (px + hw, py + hh),
+            (px - hw, py + hh),
+        ]
+        for i in range(4):
+            if _segment_intersects_polygon(corners[i], corners[(i + 1) % 4], poly, bbox=bbox):
+                return True
+    return False
+
+
 def check_keepout(
     segments: list[dict],
     boxes: list[tuple[float, float, float, float]],
     arcs: list[dict] | None = None,
     keepout_zones: list[dict] | None = None,
+    vias: list[dict] | None = None,
+    footprints: list[dict] | None = None,
 ) -> list[dict]:
     violations: list[dict] = []
     for bx1, by1, bx2, by2 in boxes:
@@ -1043,6 +1405,7 @@ def check_keepout(
             if _segment_intersects_box_liang_barsky(s["start"], s["end"], x_lo, y_lo, x_hi, y_hi):
                 violations.append(
                     {
+                        "kind": "segment",
                         "net": s["net"],
                         "layer": s["layer"],
                         "box": [x_lo, y_lo, x_hi, y_hi],
@@ -1054,12 +1417,42 @@ def check_keepout(
                 if _segment_intersects_box_liang_barsky(pts[i], pts[i + 1], x_lo, y_lo, x_hi, y_hi):
                     violations.append(
                         {
+                            "kind": "arc",
                             "net": a["net"],
                             "layer": a["layer"],
                             "box": [x_lo, y_lo, x_hi, y_hi],
                         }
                     )
                     break
+        for v in vias or ():
+            vx, vy = v["at"]
+            vr = 0.5 * float(v.get("size") or 0.6)
+            if (x_lo - vr - 1e-6) <= vx <= (x_hi + vr + 1e-6) and (y_lo - vr - 1e-6) <= vy <= (y_hi + vr + 1e-6):
+                violations.append(
+                    {
+                        "kind": "via",
+                        "net": v.get("net", ""),
+                        "layer": ",".join(v.get("layers") or ("F.Cu", "B.Cu")),
+                        "at_mm": [round(vx, 2), round(vy, 2)],
+                        "box": [x_lo, y_lo, x_hi, y_hi],
+                    }
+                )
+        for fp in footprints or ():
+            if fp.get("dnp"):
+                continue
+            ref = str(fp.get("ref") or "")
+            for p in fp.get("pads") or ():
+                if _pad_hits_box(p, x_lo, y_lo, x_hi, y_hi):
+                    violations.append(
+                        {
+                            "kind": "pad",
+                            "ref": ref,
+                            "net": p.get("net", ""),
+                            "layer": ",".join(p.get("layers") or ([fp.get("layer", "")] if fp.get("layer") else [])),
+                            "at_mm": [round(p["at"][0], 2), round(p["at"][1], 2)],
+                            "box": [x_lo, y_lo, x_hi, y_hi],
+                        }
+                    )
 
     for zone in keepout_zones or ():
         poly = zone.get("points") or []
@@ -1070,34 +1463,79 @@ def check_keepout(
         zbbox = (min(xs), min(ys), max(xs), max(ys))
         zlayers = zone.get("layers") or []
         zname = zone.get("name", "KEEPOUT")
+        disallow = zone.get("disallow") or {"tracks": True, "vias": True, "pads": True, "footprints": True}
 
-        for s in segments:
-            if not _layer_matches_zone(s["layer"], zlayers):
-                continue
-            if _segment_intersects_polygon(s["start"], s["end"], poly, bbox=zbbox):
-                violations.append(
-                    {
-                        "net": s["net"],
-                        "layer": s["layer"],
-                        "zone_name": zname,
-                        "source": "pcb_keepout_zone",
-                    }
-                )
-        for a in arcs or ():
-            if not _layer_matches_zone(a["layer"], zlayers):
-                continue
-            pts = _sample_arc_points(a["start"], a["mid"], a["end"])
-            for i in range(len(pts) - 1):
-                if _segment_intersects_polygon(pts[i], pts[i + 1], poly, bbox=zbbox):
+        if disallow.get("tracks", True):
+            for s in segments:
+                if not _layer_matches_zone(s["layer"], zlayers):
+                    continue
+                if _segment_intersects_polygon(s["start"], s["end"], poly, bbox=zbbox):
                     violations.append(
                         {
-                            "net": a["net"],
-                            "layer": a["layer"],
+                            "kind": "segment",
+                            "net": s["net"],
+                            "layer": s["layer"],
                             "zone_name": zname,
                             "source": "pcb_keepout_zone",
                         }
                     )
-                    break
+            for a in arcs or ():
+                if not _layer_matches_zone(a["layer"], zlayers):
+                    continue
+                pts = _sample_arc_points(a["start"], a["mid"], a["end"])
+                for i in range(len(pts) - 1):
+                    if _segment_intersects_polygon(pts[i], pts[i + 1], poly, bbox=zbbox):
+                        violations.append(
+                            {
+                                "kind": "arc",
+                                "net": a["net"],
+                                "layer": a["layer"],
+                                "zone_name": zname,
+                                "source": "pcb_keepout_zone",
+                            }
+                        )
+                        break
+
+        if disallow.get("vias", True):
+            for v in vias or ():
+                vlayers = [str(ly) for ly in (v.get("layers") or ("F.Cu", "B.Cu"))]
+                if not _layers_match_zone(vlayers, zlayers):
+                    continue
+                vx, vy = v["at"]
+                if _point_in_polygon((vx, vy), poly):
+                    violations.append(
+                        {
+                            "kind": "via",
+                            "net": v.get("net", ""),
+                            "layer": ",".join(vlayers),
+                            "at_mm": [round(vx, 2), round(vy, 2)],
+                            "zone_name": zname,
+                            "source": "pcb_keepout_zone",
+                        }
+                    )
+
+        if disallow.get("pads", True) or disallow.get("footprints", True):
+            for fp in footprints or ():
+                if fp.get("dnp"):
+                    continue
+                ref = str(fp.get("ref") or "")
+                fp_layer = str(fp.get("layer") or "")
+                for p in fp.get("pads") or ():
+                    players = [str(ly) for ly in (p.get("layers") or ([fp_layer] if fp_layer else []))]
+                    if not _layers_match_zone(players, zlayers):
+                        continue
+                    if _pad_hits_polygon(p, poly, zbbox):
+                        violations.append(
+                            {
+                                "kind": "pad",
+                                "ref": ref,
+                                "net": p.get("net", ""),
+                                "layer": ",".join(players),
+                                "at_mm": [round(p["at"][0], 2), round(p["at"][1], 2)],
+                                "zone_name": zname,
+                                "source": "pcb_keepout_zone",
+                            }
+                        )
     return violations
 
 
@@ -1107,15 +1545,28 @@ def _annotate_findings(findings: list[dict], rule_id: str) -> list[dict]:
     for item in findings:
         entry = dict(item)
         entry["rule_id"] = rule_id
-        entry["severity"] = meta["severity"]
+        entry["severity"] = str(entry.get("severity") or meta["severity"]).lower()
         entry["basis"] = meta["basis"]
         annotated.append(entry)
     return annotated
 
 
 def _load_waivers(waive_file: str | None, waive_rules: list[str]) -> list[dict[str, str]]:
-    """Load and validate rule waivers; every waiver requires a non-empty reason."""
+    """Load and validate rule waivers; reject non-waivable rules and blank-target wildcard waivers."""
     waivers: list[dict[str, str]] = []
+
+    def _validate_and_append(rid: str, target: str, reason: str, source_desc: str) -> None:
+        if rid not in RULE_CATALOG:
+            raise ValueError(f"{source_desc} has unknown rule_id {rid!r}; valid: {', '.join(sorted(RULE_CATALOG))}")
+        if rid in NON_WAIVABLE_RULES:
+            raise ValueError(f"{source_desc}: rule {rid} is a non-waivable hard error and cannot be waived")
+        if not reason:
+            raise ValueError(f"{source_desc} for {rid} requires a non-empty 'reason'")
+        if not target:
+            raise ValueError(
+                f"{source_desc} for {rid} requires a non-empty named 'target' (blank wildcard waivers are forbidden)"
+            )
+        waivers.append({"rule_id": rid, "reason": reason, "target": target})
 
     if waive_file:
         wp = Path(waive_file).resolve()
@@ -1129,18 +1580,16 @@ def _load_waivers(waive_file: str | None, waive_rules: list[str]) -> list[dict[s
             if not isinstance(entry, dict):
                 raise ValueError(f"Waiver entry[{idx}] must be a JSON object")
             rid = str(entry.get("rule_id", "")).strip().upper()
-            if rid not in RULE_CATALOG:
-                raise ValueError(f"Waiver entry[{idx}] has unknown rule_id {rid!r}; valid: {', '.join(sorted(RULE_CATALOG))}")
             reason = str(entry.get("reason", "")).strip()
-            if not reason:
-                raise ValueError(f"Waiver entry[{idx}] for {rid} requires a non-empty 'reason'")
             target = str(entry.get("target", "")).strip()
-            waivers.append({"rule_id": rid, "reason": reason, "target": target})
+            _validate_and_append(rid, target, reason, f"Waiver entry[{idx}]")
 
     for raw_spec in waive_rules:
         rule_part, sep, reason_part = raw_spec.partition(":")
         if not sep or not reason_part.strip():
-            raise ValueError(f"Invalid --waive-rule '{raw_spec}'; expected 'RULE_ID:REASON' or 'RULE_ID@TARGET:REASON' with non-empty reason")
+            raise ValueError(
+                f"Invalid --waive-rule '{raw_spec}'; expected 'RULE_ID@TARGET:REASON' with non-empty target and reason"
+            )
         if "@" in rule_part:
             rid_raw, _, target_raw = rule_part.partition("@")
             target = target_raw.strip()
@@ -1148,9 +1597,7 @@ def _load_waivers(waive_file: str | None, waive_rules: list[str]) -> list[dict[s
             rid_raw = rule_part
             target = ""
         rid = rid_raw.strip().upper()
-        if rid not in RULE_CATALOG:
-            raise ValueError(f"Unknown rule_id {rid!r} in --waive-rule; valid: {', '.join(sorted(RULE_CATALOG))}")
-        waivers.append({"rule_id": rid, "reason": reason_part.strip(), "target": target})
+        _validate_and_append(rid, target, reason_part.strip(), f"--waive-rule '{raw_spec}'")
 
     return waivers
 
@@ -1160,10 +1607,10 @@ def _matches_waiver(finding: dict, waiver: dict[str, str]) -> bool:
         return False
     target = waiver.get("target", "").strip().lower()
     if not target:
-        return True
+        return False
     candidates = [
         str(finding.get(k, "")).lower()
-        for k in ("net", "pair", "cap", "nearest_ic", "layer", "zone_name")
+        for k in ("net", "pair", "cap", "nearest_ic", "layer", "zone_name", "ref")
         if finding.get(k)
     ]
     return any(target == c or target in c for c in candidates)
@@ -1178,6 +1625,10 @@ def _apply_waivers(
     active: list[dict] = []
     waived: list[dict] = []
     for item in findings:
+        rid = item.get("rule_id")
+        if rid in NON_WAIVABLE_RULES or (rid == "SI-001" and item.get("severity") == "error"):
+            active.append(item)
+            continue
         matched = next((w for w in waivers if _matches_waiver(item, w)), None)
         if matched is not None:
             w_item = dict(item)
@@ -1192,7 +1643,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static SI / EMC / PI audit for KiCad .kicad_pcb files.")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
     parser.add_argument("--pro", help="Optional path to .kicad_pro for NetClass filtering (auto-detected if adjacent)")
-    parser.add_argument("--max-diff-skew-mm", type=float, default=0.5)
+    parser.add_argument(
+        "--max-diff-skew-mm",
+        type=float,
+        default=None,
+        help="Override diff-pair skew limit (mm); defaults to USB_DIFF=1.0, ETH_DIFF=1.5, DIFF_PAIR=0.5",
+    )
     parser.add_argument("--return-via-radius-mm", type=float, default=2.0)
     parser.add_argument("--max-cap-dist-mm", type=float, default=15.0)
     parser.add_argument(
@@ -1207,15 +1663,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enable SI-006: flag vias on high-speed differential pair nets",
     )
-    parser.add_argument("--waive", help="Optional JSON file of rule waivers (each requiring rule_id and reason)")
+    parser.add_argument("--waive", help="Optional JSON file of rule waivers (each requiring rule_id, target, reason)")
     parser.add_argument(
         "--waive-rule",
         action="append",
         default=[],
-        help="Inline waiver 'RULE_ID:REASON' or 'RULE_ID@TARGET:REASON' (non-empty reason required)",
+        help="Inline waiver 'RULE_ID@TARGET:REASON' (non-empty target and reason required)",
     )
     parser.add_argument("--out-json", help="Optional path to save full JSON audit report")
-    parser.add_argument("--strict", action="store_true", help="Exit with code 1 if any unwaived SI/EMC finding remains")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 1 if any unwaived error finding remains")
+    parser.add_argument(
+        "--strict-warnings",
+        action="store_true",
+        help="Exit with code 1 if any unwaived error OR warning finding remains",
+    )
     args = parser.parse_args(argv)
 
     pcb_path = Path(args.pcb).resolve()
@@ -1254,7 +1715,15 @@ def main(argv: list[str] | None = None) -> int:
     pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
     pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
 
-    acute_raw = _annotate_findings(check_acute_bends(data["segments"], arcs=data["arcs"]), "SI-001")
+    acute_raw = _annotate_findings(
+        check_acute_bends(
+            data["segments"],
+            arcs=data["arcs"],
+            pro_netclasses=pro_netclasses,
+            pro_patterns=pro_patterns,
+        ),
+        "SI-001",
+    )
     skew_raw = _annotate_findings(
         check_diff_skew(
             data["segments"],
@@ -1265,10 +1734,20 @@ def main(argv: list[str] | None = None) -> int:
             copper_layers=data["copper_layers"],
             pro_netclasses=pro_netclasses,
             pro_patterns=pro_patterns,
+            footprints=data["footprints"],
         ),
         "SI-002",
     )
-    ret_vias_raw = _annotate_findings(check_return_vias(data["vias"], args.return_via_radius_mm), "SI-003")
+    ret_vias_raw = _annotate_findings(
+        check_return_vias(
+            data["vias"],
+            args.return_via_radius_mm,
+            footprints=data["footprints"],
+            pro_netclasses=pro_netclasses,
+            pro_patterns=pro_patterns,
+        ),
+        "SI-003",
+    )
     caps_raw = _annotate_findings(
         check_decoupling_caps(
             data["footprints"],
@@ -1283,6 +1762,8 @@ def main(argv: list[str] | None = None) -> int:
             boxes,
             arcs=data["arcs"],
             keepout_zones=data["keepout_zones"],
+            vias=data["vias"],
+            footprints=data["footprints"],
         ),
         "SI-005",
     )
@@ -1308,6 +1789,9 @@ def main(argv: list[str] | None = None) -> int:
     keepout_hits, w_keepout = _apply_waivers(keepout_raw, waivers)
     diff_vias, w_diff_vias = _apply_waivers(diff_vias_raw, waivers)
     all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias
+    all_active = acute + skew + ret_vias + caps + keepout_hits + diff_vias
+    error_count = sum(1 for item in all_active if item.get("severity") == "error")
+    warning_count = sum(1 for item in all_active if item.get("severity") != "error")
 
     active_nets = (
         {s["net"] for s in data["segments"] if s["net"]}
@@ -1330,6 +1814,8 @@ def main(argv: list[str] | None = None) -> int:
             "far_decoupling_caps": len(caps),
             "keepout_intrusions": len(keepout_hits),
             "diff_pair_vias": len(diff_vias),
+            "error_count": error_count,
+            "warning_count": warning_count,
             "waived_count": len(all_waived),
         },
         "findings": {
@@ -1349,23 +1835,19 @@ def main(argv: list[str] | None = None) -> int:
         out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     s = report["summary"]
-    total_warnings = (
-        s["acute_or_90deg_bends"]
-        + s["diff_pair_skew_warnings"]
-        + s["missing_return_vias"]
-        + s["far_decoupling_caps"]
-        + s["keepout_intrusions"]
-        + s["diff_pair_vias"]
-    )
     print(
         f"[SI/EMC AUDIT] nets={s['nets_count']} segs={s['segments_count']} arcs={s['arcs_count']} "
         f"vias={s['vias_count']} fps={s['footprints_count']} | "
         f"90/acute={s['acute_or_90deg_bends']}, skew={s['diff_pair_skew_warnings']}, "
         f"ret_via={s['missing_return_vias']}, far_cap={s['far_decoupling_caps']}, "
-        f"keepout={s['keepout_intrusions']}, diff_via={s['diff_pair_vias']}, waived={s['waived_count']}"
+        f"keepout={s['keepout_intrusions']}, diff_via={s['diff_pair_vias']}, "
+        f"errors={error_count}, warnings={warning_count}, waived={s['waived_count']}"
     )
 
-    if args.strict and total_warnings > 0:
+    if args.strict_warnings and (error_count + warning_count) > 0:
+        print("[FAIL] SI/EMC audit failed in --strict-warnings mode.")
+        return 1
+    if args.strict and error_count > 0:
         print("[FAIL] SI/EMC audit failed in --strict mode.")
         return 1
     return 0

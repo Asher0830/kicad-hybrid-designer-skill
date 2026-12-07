@@ -123,6 +123,8 @@ def _via_layers_for_board(via: dict[str, Any], copper_layers: list[str]) -> list
     raw_layers = [str(ly) for ly in (via.get("layers") or []) if str(ly).endswith(".Cu")]
     if not copper_layers:
         return raw_layers or ["F.Cu", "B.Cu"]
+    if "F.Cu" in raw_layers and "B.Cu" in raw_layers:
+        return list(copper_layers)
     if len(raw_layers) >= 2 and raw_layers[0] in copper_layers and raw_layers[1] in copper_layers:
         i0 = copper_layers.index(raw_layers[0])
         i1 = copper_layers.index(raw_layers[1])

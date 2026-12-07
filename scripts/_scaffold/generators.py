@@ -644,6 +644,22 @@ def build_kicad_pro(
     fab_rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a companion .kicad_pro JSON preserving 'Default' and canonical NetClasses."""
+    if __package__ == "scripts._scaffold":
+        from scripts import calc_impedance
+    else:
+        import calc_impedance
+
+    fab = contract.get("fab") if isinstance(contract.get("fab"), dict) else {}
+    layers = int((contract.get("board") or {}).get("layers") or 2)
+    inferred_mode = str(fab.get("mode") or "").strip().lower() or (
+        "diy-water-wash" if layers == 1 else ("jlcpcb-4l-highspeed" if layers == 4 else ("jlcpcb-6l-highspeed" if layers == 6 else "jlcpcb-2l"))
+    )
+    board_rules = (
+        dict(fab_rules["board_design_rules"])
+        if fab_rules and isinstance(fab_rules.get("board_design_rules"), dict)
+        else calc_impedance.get_board_design_rules(inferred_mode)
+    )
+
     classes: list[dict[str, Any]] = [{"name": "Default"}]
     nc_settings = fab_rules.get("netclass_settings", {}) if fab_rules else {}
     for nc in CANONICAL_NETCLASSES:
@@ -665,7 +681,8 @@ def build_kicad_pro(
             "design_settings": {
                 "defaults": {
                     "board_outline_line_width": 0.1,
-                }
+                },
+                "rules": board_rules,
             }
         },
         "meta": {

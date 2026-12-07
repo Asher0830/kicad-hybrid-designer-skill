@@ -140,19 +140,27 @@ def parse_drc_report(drc_json_path: Path | None) -> dict[str, Any]:
 def _count_si_findings(si_report: dict[str, Any] | None) -> tuple[int, int, int]:
     if not si_report:
         return 0, 0, 0
+    summary = si_report.get("summary") or {}
+    waived = int(summary.get("waived_count", 0))
+    if "error_count" in summary and "warning_count" in summary:
+        return int(summary["error_count"]), int(summary["warning_count"]), waived
     catalog = si_report.get("rule_catalog") or {}
     findings_dict = si_report.get("findings") or {}
+    cat_to_default_sev: dict[str, str] = {}
+    for meta in catalog.values():
+        cat = meta.get("category")
+        if cat:
+            cat_to_default_sev[cat] = str(meta.get("severity") or "warning").lower()
     errors = 0
     warnings = 0
-    for rule_id, meta in catalog.items():
-        cat = meta.get("category")
-        sev = str(meta.get("severity") or "warning").lower()
-        count = len(findings_dict.get(cat) or []) if cat else 0
-        if sev == "error":
-            errors += count
-        else:
-            warnings += count
-    waived = int((si_report.get("summary") or {}).get("waived_count", 0))
+    for cat, items in findings_dict.items():
+        default_sev = cat_to_default_sev.get(cat, "warning")
+        for item in items or ():
+            sev = str(item.get("severity") or default_sev).lower() if isinstance(item, dict) else default_sev
+            if sev == "error":
+                errors += 1
+            else:
+                warnings += 1
     return errors, warnings, waived
 
 
@@ -170,11 +178,15 @@ def evaluate_iron_laws(
     symbol_fallbacks: list[str],
 ) -> dict[str, Any]:
     """Evaluate the 4 automated Iron Laws for KiCad Hybrid Designer acceptance."""
-    erc_skipped = (not kicad_cli_used) or pcb_only or (not erc_report.get("present"))
-    erc_ok = (True if pcb_only else (not erc_skipped and erc_report["error_count"] == 0))
+    erc_cli_failed = bool(erc_report.get("cli_failed")) or (
+        kicad_cli_used and (not pcb_only) and (not erc_report.get("present"))
+    )
+    erc_skipped = (not kicad_cli_used) or pcb_only or ((not erc_report.get("present")) and (not erc_cli_failed))
+    erc_ok = True if pcb_only else ((not erc_cli_failed) and (not erc_skipped) and erc_report["error_count"] == 0)
 
-    drc_skipped = (not kicad_cli_used) or (not drc_report.get("present"))
-    drc_ok = (not drc_skipped) and (drc_report["error_count"] == 0) and (len(diy_errors) == 0)
+    drc_cli_failed = bool(drc_report.get("cli_failed")) or (kicad_cli_used and (not drc_report.get("present")))
+    drc_skipped = (not kicad_cli_used) or ((not drc_report.get("present")) and (not drc_cli_failed))
+    drc_ok = (not drc_cli_failed) and (not drc_skipped) and (drc_report["error_count"] == 0) and (len(diy_errors) == 0)
 
     ast_incomplete = len(connectivity.get("incomplete_nets") or [])
     ast_shorts = len(connectivity.get("same_layer_shorts") or [])
@@ -211,6 +223,9 @@ def evaluate_iron_laws(
         "erc_zero_errors": {
             "passed": erc_ok if kicad_cli_used else (True if pcb_only else None),
             "skipped": erc_skipped,
+            "cli_failed": erc_cli_failed,
+            "returncode": erc_report.get("returncode"),
+            "stderr": erc_report.get("stderr", ""),
             "error_count": erc_report["error_count"],
             "warning_count": erc_report["warning_count"],
             "symbol_fallbacks": list(symbol_fallbacks),
@@ -225,6 +240,9 @@ def evaluate_iron_laws(
         "drc_zero_errors": {
             "passed": drc_ok if kicad_cli_used else (len(diy_errors) == 0),
             "skipped": drc_skipped,
+            "cli_failed": drc_cli_failed,
+            "returncode": drc_report.get("returncode"),
+            "stderr": drc_report.get("stderr", ""),
             "error_count": drc_report["error_count"],
             "diy_guardrail_errors": len(diy_errors),
         },
@@ -268,6 +286,36 @@ def build_repair_suggestions(
                     "suggested_action": "Fix component pins, footprint pad mapping, or DIY package size in design.json.",
                 }
             )
+
+    if erc_report.get("cli_failed"):
+        rc = erc_report.get("returncode")
+        err_msg = str(erc_report.get("stderr") or "").strip()
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "erc",
+                "code": "ERC_CLI_CRASH",
+                "at_mm": None,
+                "target": "/",
+                "message": f"kicad-cli sch erc failed (exit {rc}){': ' + err_msg if err_msg else ''}.",
+                "suggested_action": "Inspect the generated .kicad_sch syntax / embedded symbols and re-run kicad-cli sch erc.",
+            }
+        )
+
+    if drc_report.get("cli_failed"):
+        rc = drc_report.get("returncode")
+        err_msg = str(drc_report.get("stderr") or "").strip()
+        suggestions.append(
+            {
+                "priority": "high",
+                "source": "drc",
+                "code": "DRC_CLI_CRASH",
+                "at_mm": None,
+                "target": "",
+                "message": f"kicad-cli pcb drc failed (exit {rc}){': ' + err_msg if err_msg else ''}.",
+                "suggested_action": "Inspect .kicad_pcb / .kicad_dru / .kicad_pro syntax and re-run kicad-cli pcb drc.",
+            }
+        )
 
     for v in erc_report.get("violations") or []:
         if v["severity"] != "error":
