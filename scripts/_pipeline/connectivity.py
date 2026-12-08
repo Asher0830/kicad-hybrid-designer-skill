@@ -266,7 +266,8 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
             for si, seg in enumerate(net_segs):
                 if not _pad_matches_layer(seg["layer"], pad):
                     continue
-                if _segment_to_pad_edge_dist(seg["start"], seg["end"], pad) <= tol_mm:
+                s_tol = tol_mm + 0.5 * float(seg.get("width_mm") or 0.0)
+                if _segment_to_pad_edge_dist(seg["start"], seg["end"], pad) <= s_tol:
                     uf.union(pi, off_s + si)
 
             for ai, arc in enumerate(net_arcs):

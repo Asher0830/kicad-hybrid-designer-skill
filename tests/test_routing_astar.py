@@ -531,6 +531,170 @@ class TestAstarCoreAndSafety(unittest.TestCase):
             self.assertEqual(routing_stage["plane_island_recovery"]["recovered_nets"], ["GND"])
             self.assertTrue(check_pcb_connectivity(_sexp.parse_sexp(pcb_path.read_text(encoding="utf-8")))["all_connected"])
 
+    def test_no_ep_lqfp_belly_inward_vias_and_adjacent_same_net_shared_via(self) -> None:
+        # 4-layer no-EP 0.5mm LQFP-16 with empty belly room, 3 consecutive +3V3 pins (<=1.2*pitch), and non-plane AVDD_3V3
+        offs = (-0.75, -0.25, 0.25, 0.75)
+        u1_pads = []
+        # Left side (pins 1..4): 1=SIG_A, 2=GND, 3=AVDD_3V3, 4=SIG_B
+        left_nets = [(1, "SIG_A"), (2, "GND"), (3, "AVDD_3V3"), (2, "GND")]
+        for i, (o, (nid, nm)) in enumerate(zip(offs, left_nets), start=1):
+            u1_pads.append(f'    (pad "{i}" smd rect (at -4.0 {o}) (size 1.45 0.28) (layers "F.Cu") (net {nid} "{nm}"))')
+        # Bottom side (pins 5..8): 5=AVDD_3V3, 6=SIG_B, 7=AVDD_3V3, 8=SIG_A
+        bot_nets = [(3, "AVDD_3V3"), (5, "SIG_B"), (3, "AVDD_3V3"), (1, "SIG_A")]
+        for i, (o, (nid, nm)) in enumerate(zip(offs, bot_nets), start=5):
+            u1_pads.append(f'    (pad "{i}" smd rect (at {o} 4.0) (size 0.28 1.45) (layers "F.Cu") (net {nid} "{nm}"))')
+        # Right side (pins 9..12): 9=SIG_B, 10=+3V3, 11=+3V3, 12=+3V3 (3 consecutive <= 1.2*pitch!)
+        right_nets = [(5, "SIG_B"), (4, "+3V3"), (4, "+3V3"), (4, "+3V3")]
+        for i, (o, (nid, nm)) in enumerate(zip(reversed(offs), right_nets), start=9):
+            u1_pads.append(f'    (pad "{i}" smd rect (at 4.0 {o}) (size 1.45 0.28) (layers "F.Cu") (net {nid} "{nm}"))')
+        # Top side (pins 13..16): 13=GND, 14=AVDD_3V3, 15=GND, 16=+3V3
+        top_nets = [(2, "GND"), (3, "AVDD_3V3"), (2, "GND"), (4, "+3V3")]
+        for i, (o, (nid, nm)) in enumerate(zip(reversed(offs), top_nets), start=13):
+            u1_pads.append(f'    (pad "{i}" smd rect (at {o} -4.0) (size 0.28 1.45) (layers "F.Cu") (net {nid} "{nm}"))')
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "SIG_A") (net 2 "GND") (net 3 "AVDD_3V3") (net 4 "+3V3") (net 5 "SIG_B")\n'
+            '  (gr_rect (start 0 0) (end 60 50) (stroke (width 0.1)) (layer "Edge.Cuts"))\n'
+            '  (footprint "QFP:LQFP16_NO_EP" (layer "F.Cu") (at 28 25 0) (property "Reference" "U1")\n'
+            + "\n".join(u1_pads) + "\n"
+            '  )\n'
+            '  (footprint "C:C0603" (layer "F.Cu") (at 46 25 0) (property "Reference" "C1")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu") (net 3 "AVDD_3V3"))\n'
+            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (footprint "R:R0603" (layer "F.Cu") (at 46 33 0) (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu") (net 4 "+3V3"))\n'
+            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (zone (net 2) (net_name "GND") (layer "In1.Cu")\n'
+            '    (polygon (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n'
+            '  )\n'
+            '  (zone (net 4) (net_name "+3V3") (layer "In2.Cu")\n'
+            '    (polygon (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n'
+            '    (filled_polygon (layer "In2.Cu") (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n'
+            '  )\n'
+            ')\n'
+        )
+        dru_text = (
+            '(version 1)\n'
+            '(rule "Std" (constraint clearance (min 0.15mm)))\n'
+            '(rule "Power 2A" (condition "A.NetClass == \'POWER\'") (constraint track_width (min 0.513mm)))\n'
+            '(rule "Fine-Pitch Pad Fanout Clearance" (condition "A.Type == \'Pad\' || B.Type == \'Pad\'") (constraint clearance (min 0.15mm)))\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb_p = tdir / "belly.kicad_pcb"
+            dru_p = tdir / "belly.kicad_dru"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            dru_p.write_text(dru_text, encoding="utf-8")
+
+            contract = {"netclasses": {"POWER": ["GND", "+3V3", "AVDD_3V3"], "LOGIC": ["SIG_A", "SIG_B"]}}
+            pcb_root = _sexp.parse_sexp(pcb_text)
+            rules = RoutingRules.from_sources(pcb_p, dru_path=dru_p, contract=contract)
+            rep = route_pcb_astar(pcb_root, rules, contract=contract)
+            self.assertEqual(rep["failed_connections"], [], msg=rep)
+            self.assertEqual(rep["ep_packages"], [])
+            self.assertGreaterEqual(rep["adjacent_shared_bridges"], 1)
+            self.assertGreaterEqual(rep["belly_vias_placed"], 3)
+
+            ctx = extract_routing_context(pcb_root)
+            u1_fp = next(fp for fp in ctx["footprints"] if fp["ref"] == "U1")
+            ep_res = detect_exposed_pad({**u1_fp, "pads": [p for p in ctx["pads"] if p["ref"] == "U1"]})
+            self.assertFalse(ep_res["has_ep"])
+            self.assertTrue(ep_res["has_belly_room"])
+            bx0, by0, bx1, by1 = ep_res["belly_bbox"]
+
+            # Right-side consecutive +3V3 pins (10,11,12) should share ONE +3V3 via inside belly_bbox
+            v3v3_under_u1 = [
+                v for v in ctx["vias"]
+                if v["net"] == "+3V3" and bx0 <= v["at"][0] <= bx1 and by0 <= v["at"][1] <= by1
+            ]
+            self.assertGreaterEqual(len(v3v3_under_u1), 1)
+            self.assertLessEqual(len(v3v3_under_u1), 2)
+
+            conn = check_pcb_connectivity(pcb_root)
+            self.assertTrue(conn["all_connected"], msg=conn["incomplete_nets"])
+            self.assertEqual(conn["same_layer_shorts"], [])
+
+    def test_intra_component_preclustering_and_si001_si003_tight_fix(self) -> None:
+        # Interleaved symmetric connector pins (<= 1.0mm) + post-A* HS 90-deg junction chamfer + tight 0.85..1.95mm stitch
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "USB_D_P") (net 3 "USB_D_N") (net 4 "CLK_X")\n'
+            '  (gr_rect (start 0 0) (end 60 45) (stroke (width 0.1)) (layer "Edge.Cuts"))\n'
+            '  (footprint "Conn:USBC_SYM" (layer "F.Cu") (at 10 22 0) (property "Reference" "J1")\n'
+            '    (pad "B7" smd rect (at 0 -0.75) (size 1.4 0.28) (layers "F.Cu") (net 3 "USB_D_N"))\n'
+            '    (pad "A6" smd rect (at 0 -0.25) (size 1.4 0.28) (layers "F.Cu") (net 2 "USB_D_P"))\n'
+            '    (pad "A7" smd rect (at 0 0.25) (size 1.4 0.28) (layers "F.Cu") (net 3 "USB_D_N"))\n'
+            '    (pad "B6" smd rect (at 0 0.75) (size 1.4 0.28) (layers "F.Cu") (net 2 "USB_D_P"))\n'
+            '  )\n'
+            '  (footprint "IC:RX" (layer "F.Cu") (at 34 22 0) (property "Reference" "U2")\n'
+            '    (pad "1" smd rect (at -1.5 -0.25) (size 0.8 0.28) (layers "F.Cu") (net 2 "USB_D_P"))\n'
+            '    (pad "2" smd rect (at -1.5 0.25) (size 0.8 0.28) (layers "F.Cu") (net 3 "USB_D_N"))\n'
+            '    (pad "3" smd rect (at 1.5 0) (size 0.8 0.28) (layers "F.Cu") (net 4 "CLK_X"))\n'
+            '  )\n'
+            '  (footprint "OSC:XTAL" (layer "F.Cu") (at 44 14 0) (property "Reference" "Y1")\n'
+            '    (pad "1" smd rect (at 0 0) (size 0.9 0.9) (layers "B.Cu") (net 4 "CLK_X"))\n'
+            '    (pad "2" smd rect (at 0 2.0) (size 0.9 0.9) (layers "F.Cu") (net 1 "GND"))\n'
+            '  )\n'
+            '  (footprint "C:CGND" (layer "F.Cu") (at 44 28 0) (property "Reference" "C1")\n'
+            '    (pad "1" smd rect (at -1.0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "2" smd rect (at 1.0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))\n'
+            '  )\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+            '    (polygon (pts (xy 1 1) (xy 59 1) (xy 59 44) (xy 1 44)))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 59 1) (xy 59 44) (xy 1 44)))\n'
+            '  )\n'
+            ')\n'
+        )
+        dru_text = (
+            '(version 1)\n'
+            '(rule "Std" (constraint clearance (min 0.15mm)))\n'
+            '(rule "Fine-Pitch Pad Fanout Clearance" (condition "A.Type == \'Pad\' || B.Type == \'Pad\'") (constraint clearance (min 0.15mm)))\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pcb_p = tdir / "precluster.kicad_pcb"
+            dru_p = tdir / "precluster.kicad_dru"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            dru_p.write_text(dru_text, encoding="utf-8")
+            contract = {"netclasses": {"POWER": ["GND"], "USB_DIFF": ["USB_D_P", "USB_D_N"], "HS_CLK": ["CLK_X"]}}
+            pcb_root = _sexp.parse_sexp(pcb_text)
+            rules = RoutingRules.from_sources(pcb_p, dru_path=dru_p, contract=contract)
+
+            # Inject an explicit 90-deg HS segment junction via BoardRouter to verify chamfer_hs_90deg_junctions + tight stitch
+            router = BoardRouter(pcb_root, rules, contract=contract)
+            router.commit_polyline("CLK_X", "F.Cu", [(38.0, 22.0), (41.0, 22.0)], 0.25, role="hs")
+            router.commit_polyline("CLK_X", "F.Cu", [(41.0, 22.0), (41.0, 18.0)], 0.25, role="hs")
+            self.assertGreaterEqual(router.chamfer_hs_90deg_junctions(), 1)
+            # Tight stitch near (25.0, 22.0) even with close keepout/pads around
+            stitch_pt = router.place_gnd_stitch_near(25.0, 22.0)
+            self.assertIsNotNone(stitch_pt)
+            self.assertLessEqual(math.hypot(stitch_pt[0] - 25.0, stitch_pt[1] - 22.0), 1.98)
+
+            # Full pipeline run: interleaved USB_D_P / USB_D_N pre-clustered locally, skew <= 1.0mm
+            pcb_root2 = _sexp.parse_sexp(pcb_text)
+            rep = route_pcb_astar(pcb_root2, rules, contract=contract)
+            self.assertEqual(rep["failed_connections"], [], msg=rep)
+            self.assertEqual(len(rep["diff_pairs"]), 1)
+            self.assertLessEqual(rep["diff_pairs"][0]["skew_mm"], 1.0)
+            self.assertGreaterEqual(rep["gnd_stitch_vias_placed"], 1)
+
+            bdata = audit_si_emc.extract_board_data(pcb_root2)
+            pro_nc = {"GND": {"POWER"}, "USB_D_P": {"USB_DIFF"}, "USB_D_N": {"USB_DIFF"}, "CLK_X": {"HS_CLK"}}
+            bends = audit_si_emc.check_acute_bends(bdata["segments"], bdata["arcs"], pro_netclasses=pro_nc)
+            self.assertEqual(bends, [])
+            ret_v = audit_si_emc.check_return_vias(
+                bdata["vias"], 2.0, footprints=bdata["footprints"], pro_netclasses=pro_nc
+            )
+            self.assertEqual(ret_v, [])
+
 
 class TestAstarLiveKiCadE2E(unittest.TestCase):
     def test_live_kicad_2layer_mcu_auto_astar_zero_java(self) -> None:
