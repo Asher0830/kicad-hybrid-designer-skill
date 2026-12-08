@@ -544,6 +544,7 @@ def _build_dru_snippet(
     include_usb_eth: bool = False,
     eth_diff: dict[str, Any] | None = None,
     eth_pairs: dict[str, dict[str, str]] | None = None,
+    all_diff_pairs: list[tuple[str, str, str, float]] | None = None,
 ) -> str:
     params = result["params"]
     se = result["single_ended"]
@@ -571,7 +572,7 @@ def _build_dru_snippet(
         f'(rule "Computed {dp["target_ohm"]:g}-Ohm Differential Pair"',
         "  (condition \"A.NetClass == 'DIFF_PAIR'\")",
         f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
-        f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm) (max {g_diff * 1.1:.3f}mm))",
+        f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
         "  (constraint skew (max 0.5mm))",
         ")",
         "",
@@ -583,7 +584,7 @@ def _build_dru_snippet(
                 f'(rule "Computed USB {dp["target_ohm"]:g}-Ohm Differential Pair"',
                 "  (condition \"A.NetClass == 'USB_DIFF'\")",
                 f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
-                f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm) (max {g_diff * 1.1:.3f}mm))",
+                f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
                 "  (constraint skew (max 1.0mm))",
                 ")",
                 "",
@@ -597,7 +598,7 @@ def _build_dru_snippet(
                     '(rule "Computed Ethernet 100-Ohm Differential Pair"',
                     "  (condition \"A.NetClass == 'ETH_DIFF'\")",
                     f"  (constraint track_width (min {w_eth:.3f}mm) (opt {w_eth:.3f}mm))",
-                    f"  (constraint diff_pair_gap (min {g_eth:.3f}mm) (opt {g_eth:.3f}mm) (max {g_eth * 1.1:.3f}mm))",
+                    f"  (constraint diff_pair_gap (min {g_eth:.3f}mm) (opt {g_eth:.3f}mm))",
                     ")",
                     "",
                 ]
@@ -614,6 +615,19 @@ def _build_dru_snippet(
                         "",
                     ]
                 )
+
+    for base, p_net, n_net, intra_gap in (all_diff_pairs or ()):
+        p_esc = p_net.replace("'", "\\'")
+        n_esc = n_net.replace("'", "\\'")
+        lines.extend(
+            [
+                f'(rule "Computed Diff Pair {base} Intra-Pair Clearance"',
+                f'  (condition "(A.NetName == \'{p_esc}\' && B.NetName == \'{n_esc}\') || (A.NetName == \'{n_esc}\' && B.NetName == \'{p_esc}\')")',
+                f"  (constraint clearance (min {intra_gap:.3f}mm))",
+                ")",
+                "",
+            ]
+        )
 
     lines.extend(
         [
@@ -827,11 +841,16 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     netclasses_map = contract.get("netclasses") or {}
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)
     eth_pairs = _extract_eth_diff_pairs(netclasses_map.get("ETH_DIFF") or [])
+    all_diff_pairs: list[tuple[str, str, str, float]] = []
+    for nc_name, pair_gap in (("DIFF_PAIR", dp["gap_mm"]), ("USB_DIFF", dp["gap_mm"]), ("ETH_DIFF", eth_dp["gap_mm"])):
+        for base, sides in _extract_eth_diff_pairs(netclasses_map.get(nc_name) or []).items():
+            all_diff_pairs.append((base, sides["P"], sides["N"], float(pair_gap)))
     dru_snippet = _build_dru_snippet(
         summary,
         include_usb_eth=include_usb_eth,
         eth_diff=eth_dp if "ETH_DIFF" in netclasses_map else None,
         eth_pairs=eth_pairs,
+        all_diff_pairs=all_diff_pairs,
     )
 
     tpl_name = _MODE_TO_DRU_TEMPLATE.get(fab_mode)

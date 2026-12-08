@@ -1307,7 +1307,7 @@ class TestPhase4StdlibAndDualImport(unittest.TestCase):
             "_sexp",
             "scripts",
         }
-        allowed_rel = {"common", "corridor", "polish", "specctra", "_eco", "_placement", "_routing", "_scaffold", "_sexp"}
+        allowed_rel = {"astar", "common", "corridor", "polish", "specctra", "_eco", "_placement", "_routing", "_scaffold", "_sexp"}
         for fpath in files:
             tree = ast.parse(fpath.read_text(encoding="utf-8"))
             imported: set[str] = set()

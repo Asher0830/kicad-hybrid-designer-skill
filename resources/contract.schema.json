@@ -701,6 +701,7 @@
           ],
           "enum": [
             "auto",
+            "astar",
             "corridor",
             "freerouting",
             "hybrid",
@@ -751,6 +752,48 @@
               ],
               "exclusiveMinimum": 0,
               "default": 0.3
+            }
+          }
+        },
+        "astar": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "grid_mm": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0
+            },
+            "lock_mode": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "none",
+                "critical",
+                "all",
+                null
+              ],
+              "default": "none"
+            },
+            "skip_plane_trunks": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": true
+            },
+            "max_expansions": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 100
             }
           }
         },

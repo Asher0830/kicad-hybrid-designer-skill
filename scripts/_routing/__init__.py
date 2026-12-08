@@ -1,5 +1,6 @@
 """Modular hybrid routing and geometry post-processing internals."""
 
+from .astar import BoardRouter, deduplicate_close_pads, detect_exposed_pad, route_pcb_astar
 from .common import (
     RoutingRules,
     backup_file,
@@ -28,9 +29,12 @@ from .specctra import (
 )
 
 __all__ = [
+    "BoardRouter",
     "RoutingRules",
     "backup_file",
     "chamfer_bends_45deg",
+    "deduplicate_close_pads",
+    "detect_exposed_pad",
     "dump_specctra_sexp",
     "export_pcb_to_dsn",
     "extract_routing_context",
@@ -46,6 +50,7 @@ __all__ = [
     "point_hits_keepout",
     "point_to_segment_dist",
     "route_corridors_on_ast",
+    "route_pcb_astar",
     "segment_hits_foreign_pad",
     "segment_hits_keepout",
     "segment_to_segment_dist",

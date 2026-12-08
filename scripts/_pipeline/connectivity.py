@@ -291,8 +291,18 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
                     continue
                 x0, y0, x1, y1 = poly["bbox"]
                 px, py = float(pad["x_mm"]), float(pad["y_mm"])
-                if x0 - tol_mm <= px <= x1 + tol_mm and y0 - tol_mm <= py <= y1 + tol_mm:
-                    if point_in_outlines((px, py), [poly["points"]]):
+                pad_r = max(
+                    0.5 * float(pad.get("size_w_mm") or 0.0),
+                    0.5 * float(pad.get("size_h_mm") or 0.0),
+                    0.5 * float(pad.get("drill_mm") or 0.0),
+                )
+                reach = pad_r + tol_mm
+                if x0 - reach <= px <= x1 + reach and y0 - reach <= py <= y1 + reach:
+                    pts = poly["points"]
+                    if point_in_outlines((px, py), [pts]) or any(
+                        _segment_to_pad_edge_dist(pts[k], pts[(k + 1) % len(pts)], pad) <= tol_mm
+                        for k in range(len(pts))
+                    ):
                         uf.union(pi, off_z + zi)
 
         # 2. Segment <-> segment (same layer, endpoint-to-segment T-junction inclusive)
@@ -356,8 +366,16 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
                     ):
                         uf.union(off_v + vi, off_v + vj)
             for zi, poly in enumerate(net_polys):
-                if poly["layer"] in v_layers and point_in_outlines(vat, [poly["points"]]):
-                    uf.union(off_v + vi, off_z + zi)
+                if poly["layer"] not in v_layers:
+                    continue
+                x0, y0, x1, y1 = poly["bbox"]
+                if x0 - v_tol <= vat[0] <= x1 + v_tol and y0 - v_tol <= vat[1] <= y1 + v_tol:
+                    pts = poly["points"]
+                    if point_in_outlines(vat, [pts]) or any(
+                        point_to_segment_dist(vat, pts[k], pts[(k + 1) % len(pts)]) <= v_tol
+                        for k in range(len(pts))
+                    ):
+                        uf.union(off_v + vi, off_z + zi)
 
         # 5. Segment / arc <-> filled_polygon
         for zi, poly in enumerate(net_polys):

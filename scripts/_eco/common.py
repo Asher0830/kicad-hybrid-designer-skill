@@ -9,8 +9,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from _sexp import find_all_sub, find_sub, parse_xy, resolve_net_name
-
 if __package__ == "scripts._eco":
     from .._placement.geometry import (
         _OUTLINE_CHAIN_TOL_MM,
@@ -22,6 +20,7 @@ if __package__ == "scripts._eco":
         _sample_arc_points,
     )
     from .._scaffold.contract import _KEEPOUT_KEYS, _rf
+    from .._sexp import find_all_sub, find_sub, parse_xy, resolve_net_name
 else:
     from _placement.geometry import (
         _OUTLINE_CHAIN_TOL_MM,
@@ -33,6 +32,7 @@ else:
         _sample_arc_points,
     )
     from _scaffold.contract import _KEEPOUT_KEYS, _rf
+    from _sexp import find_all_sub, find_sub, parse_xy, resolve_net_name
 
 
 def backup_file(path: Path) -> Path | None:

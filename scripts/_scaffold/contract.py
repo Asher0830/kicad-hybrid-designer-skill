@@ -25,7 +25,8 @@ CANONICAL_NETCLASSES: tuple[str, ...] = (
 CANONICAL_NETCLASS_SET: frozenset[str] = frozenset(CANONICAL_NETCLASSES)
 
 PLACEMENT_MODES: tuple[str, ...] = ("balanced", "zero-jumper", "compact")
-ROUTING_STRATEGIES: tuple[str, ...] = ("auto", "corridor", "freerouting", "hybrid")
+ROUTING_STRATEGIES: tuple[str, ...] = ("auto", "astar", "corridor", "freerouting", "hybrid")
+ASTAR_LOCK_MODES: tuple[str, ...] = ("none", "critical", "all")
 BUS_SPACING_MODES: tuple[str, ...] = ("dru", "3w", "fixed")
 BUS_AXES: tuple[str, ...] = ("auto", "horizontal", "vertical")
 FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0", "v2.6")
@@ -294,6 +295,39 @@ def _normalize_bool(val: Any, default: bool, field: str) -> bool:
     return val
 
 
+def _normalize_astar_cfg(raw_astar: Any) -> dict[str, Any]:
+    if raw_astar is None:
+        raw_astar = {}
+    if not isinstance(raw_astar, dict):
+        raise ValueError("Contract 'routing.astar' must be an object")
+    raw_grid = raw_astar.get("grid_mm")
+    grid_mm = (
+        _rf(_require_positive_float(raw_grid, "routing.astar.grid_mm"))
+        if raw_grid is not None
+        else None
+    )
+    lock_mode = _normalize_enum_str(
+        raw_astar.get("lock_mode", "none"), "none", ASTAR_LOCK_MODES, "routing.astar.lock_mode"
+    )
+    skip_plane_trunks = _normalize_bool(
+        raw_astar.get("skip_plane_trunks", True), True, "routing.astar.skip_plane_trunks"
+    )
+    raw_max_exp = raw_astar.get("max_expansions")
+    max_expansions: int | None = None
+    if raw_max_exp is not None:
+        if isinstance(raw_max_exp, bool) or not isinstance(raw_max_exp, int) or raw_max_exp < 100:
+            raise ValueError(
+                f"Contract 'routing.astar.max_expansions' must be an integer >= 100, got {raw_max_exp!r}"
+            )
+        max_expansions = int(raw_max_exp)
+    return {
+        "grid_mm": grid_mm,
+        "lock_mode": lock_mode,
+        "skip_plane_trunks": skip_plane_trunks,
+        "max_expansions": max_expansions,
+    }
+
+
 def _normalize_routing(
     raw_routing: Any,
     board_copper_layers: list[str],
@@ -349,12 +383,15 @@ def _normalize_routing(
         "routing.freerouting.cli_profile",
     )
 
+    astar_cfg = _normalize_astar_cfg(raw_routing.get("astar"))
+
     return {
         "strategy": strategy,
         "polish_45deg": polish_45deg,
         "chamfer_mm": chamfer_mm,
         "default_layer": default_layer,
         "via": {"size_mm": via_size, "drill_mm": via_drill},
+        "astar": astar_cfg,
         "freerouting": {
             "max_passes": max_passes,
             "timeout_sec": timeout_sec,

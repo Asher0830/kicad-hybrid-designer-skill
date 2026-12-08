@@ -33,6 +33,7 @@ if __package__ == "scripts":
         parse_drc_report,
         parse_erc_report,
     )
+    from ._routing.astar import route_pcb_astar
     from ._routing.common import RoutingRules
     from ._routing.corridor import route_corridors_on_ast
     from ._routing.polish import polish_pcb_ast
@@ -55,6 +56,7 @@ else:
         parse_drc_report,
         parse_erc_report,
     )
+    from _routing.astar import route_pcb_astar
     from _routing.common import RoutingRules
     from _routing.corridor import route_corridors_on_ast
     from _routing.polish import polish_pcb_ast
@@ -184,21 +186,23 @@ def _run_placement_in_process(place_argv: list[str]) -> tuple[int, str]:
         return 1, f"{msg}\n{exc}".strip() if msg else str(exc)
 
 
-def _has_unfilled_copper_zones(pcb_path: Path) -> int:
-    """Count non-keepout copper zones in `pcb_path` that lack a `filled_polygon`."""
+def _has_unfilled_copper_zones(pcb_path: Path) -> tuple[int, int]:
+    """Return (total_copper_zones, unfilled_copper_zones) for non-keepout zones in `pcb_path`."""
     try:
         pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return 0
+        return 0, 0
+    total = 0
     unfilled = 0
     for item in pcb_root:
         if not isinstance(item, list) or not item or item[0] != "zone":
             continue
         if find_sub(item, "keepout") is not None:
             continue
+        total += 1
         if find_sub(item, "filled_polygon") is None:
             unfilled += 1
-    return unfilled
+    return total, unfilled
 
 
 def _stage_refill_zones(
@@ -206,10 +210,11 @@ def _stage_refill_zones(
     pcb_path: Path,
     kicad_cli: str | None,
     skip_kicad_cli: bool,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Stage 3.5: Headless copper zone refill before AST connectivity and DRC."""
-    unfilled_before = _has_unfilled_copper_zones(pcb_path)
-    if unfilled_before == 0:
+    total_zones, unfilled_before = _has_unfilled_copper_zones(pcb_path)
+    if total_zones == 0 or (unfilled_before == 0 and not force):
         return {
             "status": "skipped",
             "reason": "no_unfilled_zones",
@@ -247,7 +252,7 @@ def _stage_refill_zones(
             for var in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "KICAD_CONFIG_HOME", "KICAD10_CONFIG_HOME", "HOME"):
                 sub_env[var] = tmp_cfg
             proc = _run_subprocess([kicad_py, "-c", fill_script, str(pcb_path)], timeout=60.0, env=sub_env)
-        unfilled_after = _has_unfilled_copper_zones(pcb_path)
+        _, unfilled_after = _has_unfilled_copper_zones(pcb_path)
         if proc.returncode == 0 and unfilled_after == 0:
             return {
                 "status": "refilled_pcbnew",
@@ -593,16 +598,19 @@ def _stage_route(
     routing_strategy: str | None,
     java_exe: str | None,
     jar_path: str | None,
+    forbid_diff_vias: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Stage 3: Hybrid routing (Corridor / FreeRouting / Auto) + 45-deg polish."""
+    """Stage 3: Hybrid routing (Built-in A* / Corridor / FreeRouting / Auto) + 45-deg polish."""
     routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
+    ver_cfg = eff_contract.get("verification") if isinstance(eff_contract.get("verification"), dict) else {}
     eff_strategy = (routing_strategy or routing_cfg.get("strategy") or "auto").strip().lower()
     has_corridor_specs = bool(eff_contract.get("routes") or eff_contract.get("buses"))
     polish_enabled = bool(routing_cfg.get("polish_45deg", True))
     chamfer_mm = float(routing_cfg.get("chamfer_mm", 0.5))
+    eff_forbid_diff_vias = bool(forbid_diff_vias or ver_cfg.get("forbid_diff_vias", False) or fab_mode == "jlcpcb-6l-highspeed")
 
     freerouting_skipped = False
-    routing_stage: dict[str, Any] = {"strategy": eff_strategy, "corridor": None, "freerouting": None, "polish": None}
+    routing_stage: dict[str, Any] = {"strategy": eff_strategy, "corridor": None, "astar": None, "freerouting": None, "polish": None}
     if eff_strategy == "skip":
         routing_stage["status"] = "skipped"
         return routing_stage, freerouting_skipped
@@ -611,14 +619,31 @@ def _stage_route(
     rules = RoutingRules.from_sources(
         pcb_path, dru_path=dru_path if dru_path.is_file() else None, pro_path=pro_path if pro_path.is_file() else None, contract=eff_contract
     )
-    if eff_strategy in ("corridor", "hybrid", "auto") and has_corridor_specs:
+    if eff_strategy in ("corridor", "astar", "hybrid", "auto") and has_corridor_specs:
         cor_report = route_corridors_on_ast(pcb_root, eff_contract, rules, replace_existing=True)
         write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["corridor"] = cor_report
 
-    need_freerouting = eff_strategy in ("freerouting", "hybrid") or (
-        eff_strategy == "auto" and fab_mode != "diy-water-wash" and not check_pcb_connectivity(pcb_root)["all_connected"]
-    )
+    run_astar = eff_strategy == "astar" or (eff_strategy == "auto" and not check_pcb_connectivity(pcb_root)["all_connected"])
+    if run_astar:
+        astar_cfg = routing_cfg.get("astar") if isinstance(routing_cfg.get("astar"), dict) else {}
+        is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
+        astar_report = route_pcb_astar(
+            pcb_root,
+            rules,
+            contract=eff_contract,
+            grid_mm=astar_cfg.get("grid_mm"),
+            lock_mode=str(astar_cfg.get("lock_mode") or "none"),
+            forbid_diff_vias=eff_forbid_diff_vias,
+            skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
+            max_expansions=astar_cfg.get("max_expansions"),
+            allowed_layers=["B.Cu"] if is_diy_single else None,
+            allow_vias=False if is_diy_single else None,
+        )
+        write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["astar"] = astar_report
+
+    need_freerouting = eff_strategy in ("freerouting", "hybrid")
     if need_freerouting:
         fr_env = route_freerouting.check_freerouting_env(explicit_java=java_exe, explicit_jar=jar_path)
         dsn_path, ses_path = pcb_path.with_suffix(".dsn"), pcb_path.with_suffix(".ses")
@@ -650,7 +675,7 @@ def _stage_route(
                 "status": "skipped_missing_tool", "dsn_path": str(dsn_path), "dsn_meta": dsn_meta, "missing_reasons": fr_env["missing_reasons"],
             }
 
-    if polish_enabled:
+    if polish_enabled and (routing_stage["astar"] is None or routing_stage["freerouting"] is not None):
         pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
         polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True)
         if polish_summary["splits_performed"] > 0 or polish_summary["bends_chamfered"] > 0:
@@ -660,6 +685,56 @@ def _stage_route(
     cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
     routing_stage["status"] = "failed" if cor_errs else "passed"
     return routing_stage, freerouting_skipped
+
+
+def _stage_refill_and_recover(
+    *,
+    pcb_path: Path,
+    pro_path: Path,
+    dru_path: Path,
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    routing_stage: dict[str, Any],
+    kicad_cli: str | None,
+    skip_kicad_cli: bool,
+    forbid_diff_vias: bool,
+) -> dict[str, Any]:
+    """Run Stage 3.5 zone refill and bridge any plane nets left split into isolated copper islands."""
+    refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli)
+    astar_res = routing_stage.get("astar")
+    plane_nets = set(astar_res.get("plane_nets_via_only") or ()) if isinstance(astar_res, dict) else set()
+    if not plane_nets or refill_stage.get("unfilled_after", 1) != 0 or refill_stage.get("ast_unfilled_zones_skipped"):
+        return refill_stage
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    conn = check_pcb_connectivity(pcb_root)
+    split_nets = sorted(
+        item["net"] for item in (conn.get("incomplete_nets") or ()) if item.get("net") in plane_nets
+    )
+    if not split_nets:
+        return refill_stage
+
+    routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
+    astar_cfg = routing_cfg.get("astar") if isinstance(routing_cfg.get("astar"), dict) else {}
+    rules = RoutingRules.from_sources(
+        pcb_path, dru_path=dru_path if dru_path.is_file() else None, pro_path=pro_path if pro_path.is_file() else None, contract=eff_contract
+    )
+    is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
+    rec_res = route_pcb_astar(
+        pcb_root,
+        rules,
+        contract=eff_contract,
+        grid_mm=astar_cfg.get("grid_mm"),
+        lock_mode=str(astar_cfg.get("lock_mode") or "none"),
+        forbid_diff_vias=forbid_diff_vias,
+        skip_plane_trunks=False,
+        max_expansions=astar_cfg.get("max_expansions"),
+        allowed_layers=["B.Cu"] if is_diy_single else None,
+        allow_vias=False if is_diy_single else None,
+        target_nets=set(split_nets),
+    )
+    write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+    routing_stage["plane_island_recovery"] = {"recovered_nets": split_nets, "astar_recovery": rec_res}
+    return _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
 
 
 def _stage_export(
@@ -772,10 +847,13 @@ def run_pipeline(
     stages["routing"], freerouting_skipped = _stage_route(
         spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
         eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"],
-        routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path,
+        routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
     )
     kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
-    refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli)
+    refill_stage = _stage_refill_and_recover(
+        pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, eff_contract=eff_contract, fab_mode=fab_mode,
+        routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, forbid_diff_vias=forbid_diff_vias,
+    )
     stages["zone_refill"] = refill_stage
     v_res = _stage_verify_parallel(
         pcb_path=pcb_path, sch_path=sch_path, pro_path=pro_path, reports_dir=reports_dir, eff_contract=eff_contract,
@@ -812,10 +890,7 @@ def run_pipeline(
         "spec": str(spec_path), "out_dir": str(out_dir),
         "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
         "stages": stages, "iron_laws": iron_laws,
-        "diagnostics": {
-            "deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"],
-            "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"],
-        },
+        "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
     }
     write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
@@ -841,7 +916,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="Deterministic placement PRNG seed")
     parser.add_argument(
         "--routing-strategy",
-        choices=["auto", "corridor", "freerouting", "hybrid", "skip"],
+        choices=["auto", "astar", "corridor", "freerouting", "hybrid", "skip"],
         default=None,
         help="Override Stage 3 routing strategy",
     )
