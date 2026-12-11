@@ -155,9 +155,13 @@ class TestTier3PairwiseWorkflows(unittest.TestCase):
             self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
             self.assertTrue((exp / "etch_mirror_B_Cu.pdf").is_file())
 
-            # Connect F.Cu arc to J1 THT pad 1 (50, 23.73) on net 1 so KiCad DRC has 0 unconn and diy-water-wash fails on F.Cu arc
-            nids_35 = _net_id_map(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
-            _inject_pcb_sexp(pcb, [f'(arc (start 50 23.73) (mid 52 21.73) (end 54 23.73) (width 0.9) (layer "F.Cu") (net {nids_35["+3V3"]}))'])
+            # Connect F.Cu arc to J1 THT pad 1 (using actual sheet-centered coord) so KiCad DRC has 0 unconn and diy-water-wash fails on F.Cu arc
+            pcb_ast_35 = _sexp.parse_sexp(pcb.read_text(encoding="utf-8"))
+            nids_35 = _net_id_map(pcb_ast_35)
+            from scripts._routing.common import extract_routing_context as _erc_35
+            j1_pad1 = next(p for p in _erc_35(pcb_ast_35)["pads"] if p["ref"] == "J1" and p["num"] == "1")
+            jx, jy = j1_pad1["x_mm"], j1_pad1["y_mm"]
+            _inject_pcb_sexp(pcb, [f'(arc (start {jx} {jy}) (mid {jx + 2.0} {jy + 2.0}) (end {jx + 4.0} {jy}) (width 0.9) (layer "F.Cu") (net {nids_35["+3V3"]}))'])
             res_fail = _run_script("kicad_gate.py", ["--sch", str(sch), "--pcb", str(pcb), "--mode", "diy-water-wash", "--report-dir", str(tdir / "rep2")])
             self.assertEqual(res_fail.returncode, 1)
             self.assertIn("arc", res_fail.stdout.lower())

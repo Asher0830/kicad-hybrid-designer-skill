@@ -32,9 +32,15 @@
   (constraint clearance (min 0.6mm))
 )
 
-# Later rules take higher precedence in KiCad DRU; keep pad fanout exception last.
+# Later rules take higher precedence in KiCad DRU; keep pad fanout and neckdown exceptions last.
 (rule "Fine-Pitch Pad Fanout Clearance"
-  (condition "A.Type == 'Pad' || B.Type == 'Pad'")
+  (condition "A.Type == 'Pad' || B.Type == 'Pad' || ((A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*') && B.intersectsCourtyard('*'))")
   (constraint clearance (min 0.15mm))
 )
+
+(rule "Fine-Pitch Power Pad Neckdown"
+  (condition "A.NetClass == 'POWER' && (A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*')")
+  (constraint track_width (min 0.25mm))
+)
+
 

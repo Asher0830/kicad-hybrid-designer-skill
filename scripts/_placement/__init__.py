@@ -54,6 +54,7 @@ from .solvers import (
     run_force_directed,
     run_genetic_algorithm,
     run_simulated_annealing,
+    sweep_ic_rotations,
 )
 
 __all__ = [

@@ -366,7 +366,7 @@ class TestBidirectionalEcoSync(unittest.TestCase):
     def _base_contract(self) -> dict:
         return {
             "project": "eco_demo",
-            "board": {"width_mm": 80.0, "height_mm": 60.0, "layers": 2, "thickness_mm": 1.6, "outline": "rect"},
+            "board": {"width_mm": 80.0, "height_mm": 60.0, "layers": 2, "thickness_mm": 1.6, "outline": "rect", "center_on_sheet": False},
             "fab": {"mode": "jlcpcb-2l", "stackup": "jlc-2l-1.6", "power_current_a": 2.0},
             "netclasses": {"POWER": ["+3V3", "GND"], "SPI": ["SCK", "MOSI"]},
             "pours": [{"net": "GND", "layer": "B.Cu", "clearance_mm": 0.3, "priority": 0}],

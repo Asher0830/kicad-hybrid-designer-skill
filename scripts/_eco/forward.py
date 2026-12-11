@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
-from _sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp
+from _sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp, parse_xy
 
 from .common import (
     backup_file,
@@ -21,7 +22,7 @@ from .common import (
 )
 
 if __package__ == "scripts._eco":
-    from .._placement.geometry import _is_finite_float
+    from .._placement.geometry import _is_finite_float, local_to_board_xy
     from .._scaffold.contract import _KEEPOUT_KEYS, _rf, new_uuid, validate_and_normalize_contract
     from .._scaffold.footprints import (
         _ensure_justify_mirror,
@@ -33,7 +34,7 @@ if __package__ == "scripts._eco":
     )
     from .._scaffold.generators import _build_kicad_sch_with_meta, build_kicad_pro
 else:
-    from _placement.geometry import _is_finite_float
+    from _placement.geometry import _is_finite_float, local_to_board_xy
     from _scaffold.contract import _KEEPOUT_KEYS, _rf, new_uuid, validate_and_normalize_contract
     from _scaffold.footprints import (
         _ensure_justify_mirror,
@@ -541,22 +542,34 @@ def _sync_existing_footprint(
     fp_changed = bool(t_fp and t_fp != info["footprint"])
     changes: list[str] = []
 
-    if fp_changed or (sync_poses and t_data["layer"] != info["layer"]):
+    is_locked_target = bool(t_data.get("locked"))
+    pose_diff = (
+        abs(t_data["x_mm"] - info["x_mm"]) > 1e-4
+        or abs(t_data["y_mm"] - info["y_mm"]) > 1e-4
+        or abs((t_data["rot_deg"] - info["rot_deg"]) % 360.0) > 1e-4
+    )
+    layer_diff = t_data["layer"] != info["layer"]
+    eff_sync_poses = bool(sync_poses or is_locked_target)
+    is_forced_locked = bool((not sync_poses) and is_locked_target and (pose_diff or layer_diff))
+
+    if fp_changed or (eff_sync_poses and layer_diff):
         if fp_changed:
             changes.append("footprint")
-            use_x = t_data["x_mm"] if sync_poses else info["x_mm"]
-            use_y = t_data["y_mm"] if sync_poses else info["y_mm"]
-            use_rot = t_data["rot_deg"] if sync_poses else info["rot_deg"]
-            use_layer = t_data["layer"] if sync_poses else info["layer"]
-            use_locked = t_data["locked"] if sync_poses else info["locked"]
-            if sync_poses and (
-                abs(t_data["x_mm"] - info["x_mm"]) > 1e-4
-                or abs(t_data["y_mm"] - info["y_mm"]) > 1e-4
-                or abs((t_data["rot_deg"] - info["rot_deg"]) % 360.0) > 1e-4
-            ):
+            use_x = t_data["x_mm"] if eff_sync_poses else info["x_mm"]
+            use_y = t_data["y_mm"] if eff_sync_poses else info["y_mm"]
+            use_rot = t_data["rot_deg"] if eff_sync_poses else info["rot_deg"]
+            use_layer = t_data["layer"] if eff_sync_poses else info["layer"]
+            use_locked = t_data["locked"] if eff_sync_poses else info["locked"]
+            if eff_sync_poses and pose_diff:
                 changes.append("pose")
+            if eff_sync_poses and layer_diff:
+                changes.append("layer")
+            if is_forced_locked:
+                changes.append("forced_locked_pose")
         else:
             changes.extend(["layer", "pose"])
+            if is_forced_locked:
+                changes.append("forced_locked_pose")
             use_x, use_y, use_rot, use_layer, use_locked = (
                 t_data["x_mm"], t_data["y_mm"], t_data["rot_deg"], t_data["layer"], t_data["locked"]
             )
@@ -600,8 +613,10 @@ def _sync_existing_footprint(
 
     if _patch_footprint_pads(fp_node, t_pins, eco_net_to_id, existing_nets):
         changes.append("pins")
-    if sync_poses and _patch_footprint_pose_in_place(fp_node, x_mm=t_data["x_mm"], y_mm=t_data["y_mm"], rot_deg=t_data["rot_deg"], locked=t_data["locked"]):
+    if eff_sync_poses and _patch_footprint_pose_in_place(fp_node, x_mm=t_data["x_mm"], y_mm=t_data["y_mm"], rot_deg=t_data["rot_deg"], locked=t_data["locked"]):
         changes.append("pose")
+        if is_forced_locked:
+            changes.append("forced_locked_pose")
     return fp_node, changes
 
 
@@ -764,6 +779,109 @@ def _insert_new_footprints(
     return added_refs, new_fp_nodes
 
 
+def _extract_old_footprint_pads(
+    fp_node: list[Any],
+    info: dict[str, Any],
+    existing_nets: dict[int, str],
+) -> list[tuple[int, float, float, float, set[str]]]:
+    """Return old world pad footprints `(net_id, wx, wy, radius_mm, layers)` before a pose move."""
+    fx, fy, frot = float(info["x_mm"]), float(info["y_mm"]), float(info["rot_deg"])
+    fp_layer = str(info.get("layer") or "F.Cu")
+    pads_out: list[tuple[int, float, float, float, set[str]]] = []
+    for pad in find_all_sub(fp_node, "pad"):
+        ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
+        if ptype == "np_thru_hole":
+            continue
+        pat = parse_xy(find_sub(pad, "at"))
+        if pat is None:
+            continue
+        wx, wy = local_to_board_xy(pat[0], pat[1], fx, fy, frot)
+        size_sub = find_sub(pad, "size")
+        rad = 0.4
+        if size_sub and len(size_sub) >= 2:
+            ok_w, wv = _is_finite_float(size_sub[1])
+            ok_h, hv = _is_finite_float(size_sub[2]) if len(size_sub) >= 3 else (ok_w, wv)
+            if ok_w:
+                rad = 0.5 * max(abs(wv), abs(hv) if ok_h else abs(wv))
+        layers_sub = find_sub(pad, "layers")
+        pad_layers = {str(tok) for tok in layers_sub[1:]} if layers_sub and len(layers_sub) >= 2 else {fp_layer}
+        pnet = find_sub(pad, "net")
+        nid = 0
+        if pnet and len(pnet) >= 2:
+            try:
+                nid = int(pnet[1])
+            except (TypeError, ValueError):
+                nid = 0
+        pads_out.append((nid, wx, wy, rad, pad_layers))
+    return pads_out
+
+
+def _copper_touches_moved_pads(
+    item: list[Any],
+    moved_old_pads: list[tuple[int, float, float, float, set[str]]],
+) -> bool:
+    """Return True if a segment/arc endpoint or via center touches an old pad of a moved footprint."""
+    tag = item[0]
+    net_sub = find_sub(item, "net")
+    item_nid = 0
+    if net_sub and len(net_sub) >= 2:
+        try:
+            item_nid = int(net_sub[1])
+        except (TypeError, ValueError):
+            item_nid = 0
+    pts: list[tuple[float, float]] = []
+    item_layer: str | None = None
+    if tag in ("segment", "arc"):
+        s = parse_xy(find_sub(item, "start"))
+        e = parse_xy(find_sub(item, "end"))
+        if s is not None:
+            pts.append(s)
+        if e is not None:
+            pts.append(e)
+        lsub = find_sub(item, "layer")
+        item_layer = str(lsub[1]) if lsub and len(lsub) >= 2 else None
+    elif tag == "via":
+        at = parse_xy(find_sub(item, "at"))
+        if at is not None:
+            pts.append(at)
+    if not pts:
+        return False
+
+    for pad_nid, px, py, prad, players in moved_old_pads:
+        if item_nid != 0 and pad_nid != 0 and item_nid != pad_nid:
+            continue
+        if item_layer is not None and "*.Cu" not in players and item_layer not in players:
+            continue
+        thresh = prad + 0.15
+        for qx, qy in pts:
+            if math.hypot(qx - px, qy - py) <= thresh:
+                return True
+    return False
+
+
+def _prune_moved_pad_copper(
+    new_root: list[Any],
+    moved_old_pads: list[tuple[int, float, float, float, set[str]]],
+    *,
+    keep_orphan_copper: bool,
+    copper_preserved: dict[str, int],
+    copper_pruned: dict[str, int],
+) -> list[Any]:
+    """Prune stale copper touching old pads of moved footprints unless keep_orphan_copper is set."""
+    if not moved_old_pads or keep_orphan_copper:
+        return new_root
+    pruned_root: list[Any] = []
+    for it in new_root:
+        if isinstance(it, list) and it and it[0] in ("segment", "arc", "via") and _copper_touches_moved_pads(it, moved_old_pads):
+            ckey = it[0]
+            if copper_preserved[ckey] > 0:
+                copper_preserved[ckey] -= 1
+            copper_pruned[ckey] += 1
+            continue
+        pruned_root.append(it)
+    return pruned_root
+
+
 def _sync_footprints_and_zones(
     pcb_root: list[Any],
     *,
@@ -801,6 +919,8 @@ def _sync_footprints_and_zones(
     removed_refs: list[str] = []
     updated_entries: list[dict[str, Any]] = []
     unchanged_refs: list[str] = []
+    forced_locked_pose_updates: list[str] = []
+    moved_old_pads: list[tuple[int, float, float, float, set[str]]] = []
     matched_refs: set[str] = set()
     new_root: list[Any] = []
     first_net_idx: int | None = None
@@ -836,6 +956,10 @@ def _sync_footprints_and_zones(
                 ref_to_sch_uuid=ref_to_sch_uuid, eff_sch_path=eff_sch_path, sync_poses=sync_poses,
                 search_fp_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, fp_lib_cache=fp_lib_cache,
             )
+            if "forced_locked_pose" in changes:
+                forced_locked_pose_updates.append(ref)
+            if any(c in changes for c in ("pose", "layer", "forced_locked_pose")):
+                moved_old_pads.extend(_extract_old_footprint_pads(item, info, existing_nets))
             last_fp_out_idx = len(new_root)
             new_root.append(fp_out)
             (updated_entries.append({"ref": ref, "changes": changes}) if changes else unchanged_refs.append(ref))
@@ -858,6 +982,11 @@ def _sync_footprints_and_zones(
         insert_fp_at = (last_fp_out_idx + 1) if last_fp_out_idx is not None else (insert_net_at + len(net_nodes))
         new_root[insert_fp_at:insert_fp_at] = new_fp_nodes
 
+    new_root = _prune_moved_pad_copper(
+        new_root, moved_old_pads, keep_orphan_copper=keep_orphan_copper,
+        copper_preserved=copper_preserved, copper_pruned=copper_pruned,
+    )
+
     new_root, board_changed, keepouts_changed, pours_changed = _sync_outline_keepouts_pours(
         new_root, contract=contract, existing_nets=existing_nets, eco_net_to_id=eco_net_to_id,
         insert_net_at=insert_net_at, net_nodes_len=len(net_nodes),
@@ -868,6 +997,7 @@ def _sync_footprints_and_zones(
     return {
         "new_root": new_root, "added_refs": added_refs, "removed_refs": removed_refs,
         "updated_entries": updated_entries, "unchanged_refs": unchanged_refs,
+        "forced_locked_pose_updates": forced_locked_pose_updates,
         "board_changed": board_changed, "keepouts_changed": keepouts_changed, "pours_changed": pours_changed,
         "copper_preserved": copper_preserved, "copper_pruned": copper_pruned, "copper_reassigned": copper_reassigned,
     }
@@ -939,6 +1069,7 @@ def run_forward_eco(
         "components": {
             "added": sync_res["added_refs"], "removed": sync_res["removed_refs"],
             "updated": sync_res["updated_entries"], "unchanged": sync_res["unchanged_refs"],
+            "forced_locked_pose_updates": sync_res["forced_locked_pose_updates"],
         },
         "board_changed": sync_res["board_changed"], "keepouts_changed": sync_res["keepouts_changed"], "pours_changed": sync_res["pours_changed"],
         "copper": {"preserved": sync_res["copper_preserved"], "pruned": sync_res["copper_pruned"], "reassigned_net0": sync_res["copper_reassigned"]},

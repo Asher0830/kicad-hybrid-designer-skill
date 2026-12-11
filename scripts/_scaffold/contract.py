@@ -30,6 +30,14 @@ ASTAR_LOCK_MODES: tuple[str, ...] = ("none", "critical", "all")
 BUS_SPACING_MODES: tuple[str, ...] = ("dru", "3w", "fixed")
 BUS_AXES: tuple[str, ...] = ("auto", "horizontal", "vertical")
 FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0", "v2.6")
+DEFAULT_HYBRID_LOCK_CLASSES: tuple[str, ...] = ("RF_50", "HS_CLK", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF")
+SHEET_SIZES_MM: tuple[tuple[str, float, float], ...] = (
+    ("A4", 297.0, 210.0),
+    ("A3", 420.0, 297.0),
+    ("A2", 594.0, 420.0),
+    ("A1", 841.0, 594.0),
+)
+VALID_SHEET_NAMES: frozenset[str] = frozenset(name for name, _, _ in SHEET_SIZES_MM)
 
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -382,8 +390,51 @@ def _normalize_routing(
         FREEROUTING_CLI_PROFILES,
         "routing.freerouting.cli_profile",
     )
+    raw_jar = raw_fr.get("jar")
+    fr_jar: str | None = None
+    if raw_jar is not None:
+        if not isinstance(raw_jar, str) or not raw_jar.strip():
+            raise ValueError("Contract 'routing.freerouting.jar' must be a non-empty string when provided")
+        fr_jar = raw_jar.strip()
+    raw_java = raw_fr.get("java")
+    fr_java: str | None = None
+    if raw_java is not None:
+        if not isinstance(raw_java, str) or not raw_java.strip():
+            raise ValueError("Contract 'routing.freerouting.java' must be a non-empty string when provided")
+        fr_java = raw_java.strip()
+
+    raw_hybrid = raw_routing.get("hybrid")
+    if raw_hybrid is None:
+        raw_hybrid = {}
+    if not isinstance(raw_hybrid, dict):
+        raise ValueError("Contract 'routing.hybrid' must be an object")
+    raw_lock_classes = raw_hybrid.get("lock_classes")
+    if raw_lock_classes is None:
+        hybrid_lock_classes = list(DEFAULT_HYBRID_LOCK_CLASSES)
+    else:
+        if not isinstance(raw_lock_classes, list):
+            raise ValueError("Contract 'routing.hybrid.lock_classes' must be a list of canonical NetClass names")
+        hybrid_lock_classes = []
+        for lci, lc in enumerate(raw_lock_classes):
+            if not isinstance(lc, str) or lc.strip() not in CANONICAL_NETCLASS_SET:
+                raise ValueError(
+                    f"Contract 'routing.hybrid.lock_classes[{lci}]' ({lc!r}) must be a canonical NetClass"
+                )
+            lc_s = lc.strip()
+            if lc_s not in hybrid_lock_classes:
+                hybrid_lock_classes.append(lc_s)
 
     astar_cfg = _normalize_astar_cfg(raw_routing.get("astar"))
+
+    fr_out: dict[str, Any] = {
+        "max_passes": max_passes,
+        "timeout_sec": timeout_sec,
+        "cli_profile": cli_profile,
+    }
+    if fr_jar is not None:
+        fr_out["jar"] = fr_jar
+    if fr_java is not None:
+        fr_out["java"] = fr_java
 
     return {
         "strategy": strategy,
@@ -392,11 +443,8 @@ def _normalize_routing(
         "default_layer": default_layer,
         "via": {"size_mm": via_size, "drill_mm": via_drill},
         "astar": astar_cfg,
-        "freerouting": {
-            "max_passes": max_passes,
-            "timeout_sec": timeout_sec,
-            "cli_profile": cli_profile,
-        },
+        "hybrid": {"lock_classes": hybrid_lock_classes},
+        "freerouting": fr_out,
     }
 
 
@@ -813,6 +861,16 @@ def _normalize_board(raw: dict[str, Any]) -> dict[str, Any]:
     if raw_layers not in (1, 2, 4, 6):
         raise ValueError(f"Contract 'board.layers' must be 1, 2, 4, or 6, got {raw_layers}")
 
+    center_on_sheet = _normalize_bool(raw_board.get("center_on_sheet", True), True, "board.center_on_sheet")
+    raw_paper = raw_board.get("paper")
+    paper: str | None = None
+    if raw_paper is not None:
+        if not isinstance(raw_paper, str) or raw_paper.strip().upper() not in VALID_SHEET_NAMES:
+            raise ValueError(
+                f"Contract 'board.paper' must be one of {sorted(VALID_SHEET_NAMES)}, got {raw_paper!r}"
+            )
+        paper = raw_paper.strip().upper()
+
     return {
         "width_mm": _rf(width_mm),
         "height_mm": _rf(height_mm),
@@ -821,7 +879,84 @@ def _normalize_board(raw: dict[str, Any]) -> dict[str, Any]:
         "layers": raw_layers,
         "outline": outline,
         "outline_points_mm": [[_rf(px), _rf(py)] for px, py in outline_points],
+        "center_on_sheet": center_on_sheet,
+        "paper": paper or _select_pcb_sheet_name(width_mm, height_mm),
     }
+
+
+def _select_pcb_sheet_name(width_mm: float, height_mm: float) -> str:
+    """Choose the smallest standard landscape sheet that comfortably fits the board + antenna margin."""
+    for name, pw, ph in SHEET_SIZES_MM:
+        # Leave >= 20mm horizontal margin each side, >= 35mm top (antenna protrusion) and >= 25mm bottom margin
+        if width_mm <= pw - 40.0 and height_mm <= ph - 60.0:
+            return name
+    return "A1"
+
+
+def _compute_sheet_centering_offset(board: dict[str, Any]) -> tuple[float, float]:
+    """Compute idempotent (dx, dy) centering offset if board.center_on_sheet is active and origin is at (0, 0)."""
+    if not board.get("center_on_sheet", True):
+        return 0.0, 0.0
+    ox, oy = board["origin_mm"]
+    if abs(ox) > 1e-6 or abs(oy) > 1e-6:
+        return 0.0, 0.0
+    if board["outline"] == "poly" and board["outline_points_mm"]:
+        min_x = min(pt[0] for pt in board["outline_points_mm"])
+        min_y = min(pt[1] for pt in board["outline_points_mm"])
+        if abs(min_x) > 1.0 or abs(min_y) > 1.0:
+            return 0.0, 0.0
+
+    paper_name = str(board.get("paper") or "A4").upper()
+    pw, ph = 297.0, 210.0
+    for name, sw, sh in SHEET_SIZES_MM:
+        if name == paper_name:
+            pw, ph = sw, sh
+            break
+    w = float(board["width_mm"])
+    h = float(board["height_mm"])
+    dx = _rf(max(20.0, round((pw - w) / 2.0)))
+    dy = _rf(max(35.0, round((ph - h) / 2.0)))
+    return dx, dy
+
+
+def _apply_board_origin_shift(
+    dx: float,
+    dy: float,
+    *,
+    board: dict[str, Any],
+    components: list[dict[str, Any]],
+    mounting_holes: list[dict[str, Any]],
+    keepouts: list[dict[str, Any]],
+    pours: list[dict[str, Any]],
+    routes: list[dict[str, Any]] | None,
+    buses: list[dict[str, Any]] | None,
+) -> None:
+    """Shift all board-local coordinates uniformly by (dx, dy) once during normalization."""
+    if abs(dx) <= 1e-9 and abs(dy) <= 1e-9:
+        return
+    board["origin_mm"] = [_rf(board["origin_mm"][0] + dx), _rf(board["origin_mm"][1] + dy)]
+    if board["outline_points_mm"]:
+        board["outline_points_mm"] = [[_rf(px + dx), _rf(py + dy)] for px, py in board["outline_points_mm"]]
+    for comp in components:
+        comp["x_mm"] = _rf(comp["x_mm"] + dx)
+        comp["y_mm"] = _rf(comp["y_mm"] + dy)
+    for hole in mounting_holes:
+        hole["x_mm"] = _rf(hole["x_mm"] + dx)
+        hole["y_mm"] = _rf(hole["y_mm"] + dy)
+    for ko in keepouts:
+        ko["points_mm"] = [[_rf(px + dx), _rf(py + dy)] for px, py in ko["points_mm"]]
+    for pour in pours:
+        pour["points_mm"] = [[_rf(px + dx), _rf(py + dy)] for px, py in pour["points_mm"]]
+    if routes is not None:
+        for route in routes:
+            route["points_mm"] = [[_rf(px + dx), _rf(py + dy)] for px, py in route["points_mm"]]
+            for via in route.get("vias", []):
+                via["x_mm"] = _rf(via["x_mm"] + dx)
+                via["y_mm"] = _rf(via["y_mm"] + dy)
+    if buses is not None:
+        for bus in buses:
+            if bus.get("waypoints_mm") is not None:
+                bus["waypoints_mm"] = [[_rf(px + dx), _rf(py + dy)] for px, py in bus["waypoints_mm"]]
 
 
 def _normalize_netclasses(raw: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, str]]:
@@ -920,6 +1055,11 @@ def _normalize_single_component(comp: Any, idx: int, used_refs: set[str]) -> dic
         if nc_key not in nc_list:
             nc_list.append(nc_key)
 
+    raw_jlc_rot = comp.get("jlcpcb_rot_offset")
+    jlc_rot_offset: float | None = None
+    if raw_jlc_rot is not None:
+        jlc_rot_offset = _rf(_require_finite_float(raw_jlc_rot, f"components[{ref}].jlcpcb_rot_offset") % 360.0)
+
     comp_norm: dict[str, Any] = {
         "ref": ref, "value": value, "footprint": footprint, "lib_id": lib_id,
         "x_mm": _rf(x_mm), "y_mm": _rf(y_mm), "rot_deg": _rf(rot_deg % 360.0), "layer": raw_layer,
@@ -928,6 +1068,8 @@ def _normalize_single_component(comp: Any, idx: int, used_refs: set[str]) -> dic
     }
     if sch_path:
         comp_norm["sch_path"] = sch_path
+    if jlc_rot_offset is not None:
+        comp_norm["jlcpcb_rot_offset"] = jlc_rot_offset
     return comp_norm
 
 
@@ -1248,6 +1390,20 @@ def validate_and_normalize_contract(
     routing = _normalize_routing(raw["routing"], board_copper_layers, is_single_sided) if raw.get("routing") is not None else None
     routes = _normalize_routes(raw["routes"], board_copper_layers, is_single_sided) if raw.get("routes") is not None else None
     buses = _normalize_buses(raw["buses"], board_copper_layers, is_single_sided) if raw.get("buses") is not None else None
+
+    # Idempotent one-time centering onto the drawing sheet when origin_mm is [0, 0] and center_on_sheet=True.
+    shift_dx, shift_dy = _compute_sheet_centering_offset(board)
+    _apply_board_origin_shift(
+        shift_dx,
+        shift_dy,
+        board=board,
+        components=components,
+        mounting_holes=mounting_holes,
+        keepouts=keepouts,
+        pours=pours,
+        routes=routes,
+        buses=buses,
+    )
 
     net_to_id = _build_net_to_id_registry(netclasses, components, mounting_holes, pours, routes, buses)
     normalized_out: dict[str, Any] = {

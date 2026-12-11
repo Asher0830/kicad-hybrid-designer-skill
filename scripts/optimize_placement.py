@@ -69,6 +69,7 @@ if __package__ == "scripts":
         run_simulated_annealing,
         segments_intersect,
         snap_to_grid,
+        sweep_ic_rotations,
     )
     from ._sexp import (  # noqa: F401
         dump_sexp,
@@ -132,6 +133,7 @@ else:
         run_simulated_annealing,
         segments_intersect,
         snap_to_grid,
+        sweep_ic_rotations,
     )
     from _sexp import (  # noqa: F401
         dump_sexp,
@@ -316,17 +318,34 @@ def main(argv: list[str] | None = None) -> int:
     comps = problem["components"]
     base_state = [(c["x"], c["y"], c["rot"]) for c in comps]
 
+    leg_base_state = base_state
+    if not args.no_legalize:
+        leg_base_state = legalize_placement(problem, base_state, weights, grid_mm=eff_grid_mm)
+        leg_base_state = sweep_ic_rotations(problem, leg_base_state, weights, grid_mm=eff_grid_mm)
+
     fd_state = run_force_directed(problem, base_state, weights)
+    fd_state = sweep_ic_rotations(problem, fd_state, weights, ignore_overlap_first=True)
     if not args.no_legalize:
         fd_state = legalize_placement(problem, fd_state, weights, grid_mm=eff_grid_mm)
+        fd_state = sweep_ic_rotations(problem, fd_state, weights, grid_mm=eff_grid_mm)
 
-    sa_state = run_simulated_annealing(problem, base_state, weights, rng, grid_mm=eff_grid_mm)
+    fd_score = evaluate_state(problem, fd_state, weights)["score"]
+    leg_base_score = evaluate_state(problem, leg_base_state, weights)["score"]
+    sa_seed_state = fd_state if fd_score < leg_base_score else leg_base_state
+    sa_state = run_simulated_annealing(problem, sa_seed_state, weights, rng, grid_mm=eff_grid_mm)
+    sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
     if not args.no_legalize:
         sa_state = legalize_placement(problem, sa_state, weights, grid_mm=eff_grid_mm)
+        sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
+        if evaluate_state(problem, sa_state, weights)["score"] > leg_base_score:
+            sa_state = leg_base_state
 
-    ga_state = run_genetic_algorithm(problem, [base_state, fd_state, sa_state], weights, rng)
+    ga_seeds = [leg_base_state, fd_state, sa_state] if not args.no_legalize else [base_state, fd_state, sa_state]
+    ga_state = run_genetic_algorithm(problem, ga_seeds, weights, rng)
+    ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
     if not args.no_legalize:
         ga_state = legalize_placement(problem, ga_state, weights, grid_mm=eff_grid_mm)
+        ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
 
     candidates = [
         ("Baseline (Original)", base_state),

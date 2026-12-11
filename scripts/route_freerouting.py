@@ -402,12 +402,30 @@ def run_freerouting_cli(
     elif not ses_exists:
         error_msg = f"FreeRouting exited 0 but did not produce output session file: {ses_path}"
 
+    pass_nums = [int(m.group(1)) for m in re.finditer(r"Auto-?routing\s+pass\s+#?(\d+)", combined, re.IGNORECASE)]
+    if not pass_nums:
+        pass_nums = [int(m.group(1)) for m in re.finditer(r"(?:pass(?:es)?\s*[:#]?\s*)(\d+)", combined, re.IGNORECASE)]
+    passes_observed = max(pass_nums) if pass_nums else None
+    fixable_match = re.search(r"(\d+)\s+potentially\s+fixable\s+violation", combined, re.IGNORECASE)
+    preexist_match = re.search(r"Board\s+has\s+(\d+)\s+pre-existing\s+clearance\s+violation", combined, re.IGNORECASE)
+    fixable_startup_violations = int(fixable_match.group(1)) if fixable_match else 0
+    preexisting_clearance_violations = int(preexist_match.group(1)) if preexist_match else 0
+    startup_violations = [
+        line.strip()
+        for line in combined.splitlines()
+        if re.search(r"(?:clearance\s+violation|unconnected|drc\s+error|startup\s+violation)", line, re.IGNORECASE)
+    ][:20]
+
     return {
         "ok": proc.returncode == 0 and ses_exists and error_msg is None,
         "returncode": proc.returncode,
         "timed_out": False,
         "cmd": cmd,
         "error": error_msg,
+        "passes_observed": passes_observed,
+        "startup_violations": startup_violations,
+        "fixable_startup_violations": fixable_startup_violations,
+        "preexisting_clearance_violations": preexisting_clearance_violations,
         "stdout_tail": stdout_str.strip().splitlines()[-10:] if stdout_str.strip() else [],
         "stderr_tail": stderr_str.strip().splitlines()[-10:] if stderr_str.strip() else [],
     }
@@ -665,7 +683,8 @@ def main(argv: list[str] | None = None) -> int:
     env = check_freerouting_env(explicit_java=args.java, explicit_jar=args.jar)
     if not env["ready"]:
         hints = [
-            f"Install Java {MIN_JAVA_MAJOR_VERSION}+ and FreeRouting v{RECOMMENDED_FREEROUTING_VERSION} from {UPSTREAM_RELEASES_URL}.",
+            f"For zero-Java built-in routing, run: python scripts/route_astar.py --pcb {args.pcb}",
+            f"For FreeRouting v2.6+, install Java 25+ (or Java {MIN_JAVA_MAJOR_VERSION}+ for v{RECOMMENDED_FREEROUTING_VERSION}) from {UPSTREAM_RELEASES_URL}.",
             "Set FREEROUTING_JAR=/path/to/freerouting.jar (or pass --jar).",
             f"Or import {dsn_path} in KiCad PCB Editor / FreeRouting GUI, save {ses_path}, and run: python scripts/route_freerouting.py --pcb {args.pcb} --import-ses {ses_path}",
             f"For bus/point-to-point routing without Java, use scripts/route_corridor.py --pcb {args.pcb}.",

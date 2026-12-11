@@ -4,6 +4,31 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-11
+
+### Added
+- **Anti-Crowding & Breathing Placement (`scripts/_placement/evaluator.py`, `scripts/_placement/legalizer.py`)**:
+  - Added smooth **Breathing Gap** soft penalty (`< 1.0 mm` courtyard clearance) and **4×3 Coarse-Grid Density Spreading** across usable board cells, synchronized across `evaluate_state()` and `IncrementalEvaluator`, while preserving `proximity_groups` max-distance bounds.
+  - Added occupancy-aware legalization clearance tiers in `legalizer.py`: boards with `< 45%` component area occupancy prioritize `0.6 mm` courtyard clearance and automatically fall back to tighter tiers (`0.35 / 0.25 / 0.0 mm`) on high-density designs.
+- **v0.3.0 / v0.3.1 Regression Coverage (`tests/test_v030_step1_placement_and_scaffold.py`, `tests/test_v030_step2_astar_upgrade.py`, `tests/test_v030_step3_hybrid_eco_fab.py`)**: Added placement parity, A\* stackup/corridor penalty, and hybrid ECO/fab verification tests (`315 passed, 1 skipped, 0 failed`).
+
+### Changed
+- **Fixed-Outline `bbox_area` Suppression (`scripts/_placement/evaluator.py`)**: Disabled bounding-box area compression penalty when a fixed `Edge.Cuts` board outline (`outline_polygons`) is present, eliminating corner crowding on under-populated boards.
+- **Fine-Pitch Corridor Penalty Tuning (`scripts/_routing/astar.py`)**: Tuned fine-pitch corridor step penalty from `10.0 * step_len` back to `2.5 * step_len` to reduce detour detents while still protecting dense pin-escape channels.
+
+### Fixed
+- **A\* vs. `SI-002` Via Z-Axis Length Alignment (`scripts/_routing/common.py`, `scripts/_routing/astar.py`, `scripts/audit_si_emc.py`)**: Unified PCB copper layer stackup ordering (fixing KiCad 10 non-contiguous inner-layer IDs `0, 4, 6, 2`) and via Z-axis electrical length calculations so A\* diff-pair skew estimation matches `audit_si_emc.py` `SI-002`.
+- **Off-Grid Endpoint Chamfering in Test Router (`tests/_e2e_helpers.py`)**: Fixed trace-width clearance checks, protected via nodes from collinear collapse, and repaired sub-`0.16 mm` off-grid T-junction/acute-angle geometry in `_route_board_nets()`.
+
+## [0.3.0-beta] - 2026-12-08
+
+### Added
+- **Phase 3 Hybrid Routing (`--routing-strategy hybrid` in `run_pipeline.py`)**:
+  - **Stage 1–2 Critical Pre-Route & Lock (`route_pcb_astar(..., critical_only=True, lock_mode="all")` / `route_astar.py --critical-only`)**: Completes EP-safe fine-pitch fanout, inner plane vias, `RF_50`/`HS_CLK`, meander-equalized differential pairs, `SPI`, and `SI-003` GND stitching vias, locking them natively in `.kicad_pcb` while deferring low-speed nets.
+  - **Stage 3 Specctra `.dsn` Alignment & FreeRouting 2.6.0 Handoff (`scripts/_routing/specctra.py`)**: Exports dedicated single-net inner copper pours as `(type power)` + `(plane ...)` (safely keeping split planes as `signal`), emits DRU-aligned `(class_class ...)` rules (fine-pitch `0.15 mm` pad floor + typed `0.45 mm` / `0.60 mm` wire/via clearances), preserves 100% locked copper via `(type protect)` and geometry-matched `.ses` deduplication, and runs FreeRouting 2.6.0 with Java 25+ (`max_passes=15`, optimizer/fallback disabled).
+  - **Stage 4 Built-In A\* Residual Fallback Finisher (`route_net_mst` fanout-via continuation)**: Routes any remaining unconnected low-speed nets directly from existing locked fanout vias without ever unlocking Stage 1–2 high-speed traces, followed by headless zone refill and 4-Iron-Law verification.
+  - **Regression & Live Integration Suite (`tests/test_hybrid_routing.py`)**: Added unit, mock residual fallback, graceful missing-JAR fallback, and live FreeRouting 2.6.0 + KiCad 4-layer QFN E2E tests.
+
 ## [0.2.6] - 2026-12-03
 
 ### Changed

@@ -17,7 +17,7 @@ A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining *
 
 - **Circuit simulation / SPICE analysis** (transient waveforms, Bode plots, analog bias design) — use a circuit simulator or analog design skill first.
 - **Full-wave 3D EM / > 6 GHz RF & microwave cavities** — `calc_impedance.py` uses closed-form microstrip/CBCPWG approximations, not a 3D field solver.
-- **BGA / large FPGA (> 256-ball) auto-design** — audit existing `.kicad_pcb` files only; do not attempt automated BGA fanout.
+- **BGA / large FPGA (> 256-ball, e.g. 400+ pin 0.8 mm BGA) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; use KiCad GUI or commercial EDA for microvia/HDI fanout and tight matched-group DDR4/PCIe tuning. Best suited for 2–6 layer embedded/IoT boards with 1–3 fine-pitch QFNs/LQFPs and standard high-speed interfaces (USB 2.0, 100M/1G Ethernet, SPI, CAN, low-speed LVDS).
 - **Panelization or rigid-flex 3D mechanical bend envelopes** — use KiKit/KiBot for panelization; placement heuristics assume planar rigid PCBs.
 
 ## Core Skill + Optional MCP Add-on (Silent Dispatch Matrix)
@@ -29,7 +29,7 @@ Do **not** interrupt the user with pre-flight MCP installation prompts. Silently
 | **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | — | Pure Python stdlib |
 | **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | — | Official `.kicad_sym`/`.kicad_mod` or parametric fallback |
 | **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Surgical `move_component` / `rotate_component` tweaks | Deterministic FD/SA/GA + 0-overlap legalization |
-| **Corridor / Bus / 45° Polish / FreeRouting** | `scripts/route_corridor.py`, `polish_routes.py`, `route_freerouting.py` | Interactive manual trace nudges | `.dsn` export for KiCad GUI / manual routing |
+| **Built-in A\* / Corridor / Hybrid Routing** | `scripts/route_astar.py` (default), `route_corridor.py`, `polish_routes.py`, `route_freerouting.py` (`--routing-strategy hybrid`) | Interactive manual trace nudges | Zero-Java A\* routing or `.dsn` export for KiCad GUI |
 | **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Live JLCPCB/LCSC stock & Basic-part lookup | Ask user or fill `lcsc` manually in `design.json` |
 | **Copper Pour Refill (`filled_polygon`)** | Declarative `pours` in `design.json` | `refill_zones` | Remind user to press `B` in KiCad PCB Editor before export |
 | **Closed-Loop Gate & Fab Packs** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py` | Live GUI inspection | Headless `kicad-cli` + AST connectivity + SI/EMC audit |
@@ -66,8 +66,10 @@ All `.kicad_dru` templates, `calc_impedance.py --emit-dru`, `scaffold_kicad.py`,
 ## AI Spec-Builder & Topology Guidance
 
 1. **Interview & Build `design.json` (Contract v2)** ([contract.schema.json](./resources/contract.schema.json)):
-   - Confirm board dimensions, layer count (`1 | 2 | 4 | 6`), `fab.mode`, `power_current_a`, `components` (prefer real KiCad `Lib:Footprint` + `Lib:Symbol`, optional `lcsc`/`mpn`/`datasheet`, explicit `nc` pins), `mounting_holes`, `keepouts` (RF antennas), `pours`, and `placement.groups` (decoupling caps within `4–6 mm` of ICs).
+   - Confirm board dimensions, layer count (`1 | 2 | 4 | 6`), `fab.mode`, `power_current_a`, `components` (prefer real KiCad `Lib:Footprint` + `Lib:Symbol`, optional `lcsc`/`mpn`/`datasheet`/`jlcpcb_rot_offset`, explicit `nc` pins), `mounting_holes`, `keepouts`, `pours`, and `placement.groups` (decoupling caps within `4–6 mm` of ICs).
+   - **RF Module Keepout Guardrail**: Do **not** declare an overlapping `RF_KEEPOUT` zone in `design.json` over official RF module footprints that already embed their own internal antenna keepout in KiCad's library (for example, `RF_Module:ESP32-S3-WROOM-1`, `ESP32-WROOM-32`, etc.)—duplicate keepouts cause false DRC overlaps and block nearby fanout. Only declare explicit `keepouts` for discrete PCB trace/chip antennas or custom mechanical exclusions.
    - If the user has not locked board-edge connectors, antennas, or mechanical parts, set `"locked": true` on those parts before placement.
+   - Optional v0.3.0 contract conveniences: `board.center_on_sheet` (default `true`, auto-centers the PCB on the KiCad sheet without double-shifting across ECO round-trips), `board.paper` (`"auto"` or `"A4"`..`"A1"`), `routing.freerouting.jar`/`java` (auto-resolved relative to `design.json`), and `routing.hybrid.lock_classes` (default `["RF_50", "HS_CLK", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF"]`).
 2. **Pin-Swapping & DIY Free-Bridge Topology** ([compact_planar_routing.md](./references/compact_planar_routing.md)):
    - Order swappable MCU GPIOs to match target headers top-to-bottom / left-to-right to cut crossings before routing.
    - For single-sided DIY boards (`diy-water-wash`), keep all copper strictly on `B.Cu`, include a `JP_5V_CHECK` isolation header, route through `2.54 mm` / `10.16 mm` THT belly gaps, and use orthogonal axial `free_bridge_refs` (or `JMP*` wire jumpers) over `buses` instead of extra jumper wires.
@@ -90,8 +92,8 @@ python ./scripts/run_pipeline.py \
   --export-dir path/to/fab_pack
 ```
 
-- **First run**: Runs `--validate --deep` (Pin-to-Pad + beginner subcircuit checks) → computes impedance/DRU/PRO → scaffolds `.kicad_sch`/`.kicad_pcb` (official single-unit `.kicad_sym` + `PWR_FLAG`) → runs `optimize_placement.py` (keepout + proximity groups + 0-overlap legalization) → executes Stage 3 routing (`corridor` / `freerouting` / `auto`) + 45° chamfer polish → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB or DIY fab pack only when all 4 pass.
-- **Subsequent runs on the same `--out-dir`**: Automatically runs **Forward ECO** (`sync_eco.py`), preserving existing component coordinates, locks, and surviving copper tracks/vias/pours.
+- **First run**: Runs `--validate --deep` (Pin-to-Pad + beginner subcircuit checks) → computes impedance/DRU/PRO (including outer-layer `Fine-Pitch Power Pad Neckdown` for fine-pitch power pads) → scaffolds KiCad 8/9/10 native `.kicad_sch`/`.kicad_pcb` (official single-unit `.kicad_sym` + `PWR_FLAG`, via tenting, hidden PCB `Value` silkscreen) → runs signal-flow `optimize_placement.py` (keepout + proximity groups + bus corridors + 4-way IC rotation + 0-overlap legalization) → executes Stage 3 routing (`auto`/`astar` default built-in 3-tuple A\* with octilinear tightening, coupled diff-pairs, and 3-round rip-up & reroute; `corridor`; or opt-in lean `hybrid` locking only `routing.hybrid.lock_classes` before FreeRouting + Stage 4 A\* residual fallback) + 45° chamfer polish + headless zone refill → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB (with CPL rotation compensation & 3D preview audit) or DIY fab pack only when all 4 pass → automatically renders visual previews (`reports/preview_pcb_top.png`, `reports/preview_pcb_bottom.png`, `reports/preview_sch.svg`; pass `--skip-preview` to disable).
+- **Subsequent runs on the same `--out-dir`**: Automatically runs **Forward ECO** (`sync_eco.py`), preserving unlocked component coordinates and surviving copper tracks/vias/pours, while automatically syncing `locked: true` pose updates and pruning stale copper touching moved pads.
 
 ### 2. AI Automated Repair Loop (`pipeline_report.json`)
 

@@ -9,20 +9,28 @@ from typing import Any
 if __package__ == "scripts._routing":
     from .._scaffold.contract import _rf
     from .common import (
+        RoutingRules,
+        _segment_to_pad_edge_dist,
+        detect_pad_fanout_clearance,
         extract_routing_context,
         make_segment_node,
         point_to_segment_dist,
         segment_hits_foreign_pad,
         segment_hits_keepout,
+        segment_to_segment_dist,
     )
 else:
     from _scaffold.contract import _rf
     from _routing.common import (
+        RoutingRules,
+        _segment_to_pad_edge_dist,
+        detect_pad_fanout_clearance,
         extract_routing_context,
         make_segment_node,
         point_to_segment_dist,
         segment_hits_foreign_pad,
         segment_hits_keepout,
+        segment_to_segment_dist,
     )
 
 _MIN_SEG_LEN_MM = 1e-4
@@ -294,11 +302,10 @@ def _foreign_pad_collision(
     hit = segment_hits_foreign_pad(p1, p2, width_mm, layer, net_name, pads, clearance_mm)
     if hit is None or not orig_segs:
         return hit
-    # Guard against false-positive skips when an original arm already ran closer
-    # than `clearance_mm` to `hit` (e.g. tight-pitch QFP fanout).
-    pad_pt = (float(hit["x_mm"]), float(hit["y_mm"]))
-    new_d = point_to_segment_dist(pad_pt, p1, p2)
-    orig_d = min(point_to_segment_dist(pad_pt, o1, o2) for o1, o2 in orig_segs)
+    # Compare pad-edge distances (handles rectangular/QFN corners accurately) so a
+    # chamfer is blocked whenever it moves closer than an existing tight fanout arm.
+    new_d = _segment_to_pad_edge_dist(p1, p2, hit)
+    orig_d = min(_segment_to_pad_edge_dist(o1, o2, hit) for o1, o2 in orig_segs)
     if new_d >= orig_d - 1e-6:
         # Check if any other pad not already violated by orig_segs is hit.
         for pad in pads:
@@ -310,13 +317,82 @@ def _foreign_pad_collision(
                 continue
             other_hit = segment_hits_foreign_pad(p1, p2, width_mm, layer, net_name, [pad], clearance_mm)
             if other_hit is not None:
-                op_pt = (float(pad["x_mm"]), float(pad["y_mm"]))
-                nd = point_to_segment_dist(op_pt, p1, p2)
-                od = min(point_to_segment_dist(op_pt, o1, o2) for o1, o2 in orig_segs)
+                nd = _segment_to_pad_edge_dist(p1, p2, pad)
+                od = min(_segment_to_pad_edge_dist(o1, o2, pad) for o1, o2 in orig_segs)
                 if nd < od - 1e-6:
                     return other_hit
         return None
     return hit
+
+
+def _foreign_copper_collision(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    width_mm: float,
+    layer: str,
+    nid: int,
+    net_name: str,
+    other_segs: list[dict[str, Any]],
+    vias: list[dict[str, Any]] | None,
+    copper_layers: list[str] | None,
+    clearance_mm: float,
+    *,
+    rules: RoutingRules | None = None,
+    orig_segs: list[tuple[tuple[float, float], tuple[float, float]]] = (),
+) -> bool:
+    """Return True if segment `(p1, p2)` violates clearance to any foreign trace or via."""
+    min_x, max_x = min(p1[0], p2[0]), max(p1[0], p2[0])
+    min_y, max_y = min(p1[1], p2[1]), max(p1[1], p2[1])
+    half_w = 0.5 * float(width_mm)
+
+    for via in vias or ():
+        v_nid = int(via.get("net_id", 0))
+        v_net = str(via.get("net") or "")
+        if (nid > 0 and v_nid == nid) or (net_name and v_net == net_name):
+            continue
+        if not _via_covers_layer(via, layer, copper_layers):
+            continue
+        v_at = via.get("at")
+        if v_at is None:
+            continue
+        vx, vy = float(v_at[0]), float(v_at[1])
+        v_size = float(via.get("size_mm") or 0.0)
+        req_clr = float(rules.clearance_mm(net_name, v_net)) if rules is not None else float(clearance_mm)
+        limit = req_clr + half_w + 0.5 * v_size - 1e-6
+        if vx < min_x - limit or vx > max_x + limit or vy < min_y - limit or vy > max_y + limit:
+            continue
+        new_d = point_to_segment_dist((vx, vy), p1, p2)
+        if new_d < limit:
+            if not orig_segs:
+                return True
+            orig_d = min(point_to_segment_dist((vx, vy), o1, o2) for o1, o2 in orig_segs)
+            if new_d < orig_d - 1e-6:
+                return True
+
+    for oseg in other_segs:
+        o_nid = int(oseg.get("net_id", 0))
+        o_net = str(oseg.get("net") or "")
+        if (nid > 0 and o_nid == nid) or (net_name and o_net == net_name):
+            continue
+        fs1, fs2 = oseg["start"], oseg["end"]
+        fs_w = float(oseg.get("width_mm") or 0.0)
+        req_clr = float(rules.clearance_mm(net_name, o_net)) if rules is not None else float(clearance_mm)
+        limit = req_clr + half_w + 0.5 * fs_w - 1e-6
+        if (
+            max(fs1[0], fs2[0]) < min_x - limit
+            or min(fs1[0], fs2[0]) > max_x + limit
+            or max(fs1[1], fs2[1]) < min_y - limit
+            or min(fs1[1], fs2[1]) > max_y + limit
+        ):
+            continue
+        new_d = segment_to_segment_dist(p1, p2, fs1, fs2)
+        if new_d < limit:
+            if not orig_segs:
+                return True
+            orig_d = min(segment_to_segment_dist(o1, o2, fs1, fs2) for o1, o2 in orig_segs)
+            if new_d < orig_d - 1e-6:
+                return True
+    return False
 
 
 def _angle_deg_between(v1: tuple[float, float], v2: tuple[float, float]) -> float | None:
@@ -339,7 +415,12 @@ def _resolve_acute_junctions_in_group(
     protect_margin: float,
     keepout_zones: list[dict] | None,
     pads: list[dict] | None,
+    other_segs: list[dict[str, Any]],
+    vias: list[dict] | None,
+    copper_layers: list[str] | None,
+    pad_clr: float,
     clearance_mm: float,
+    rules: RoutingRules | None,
     chamfer_mm: float,
     max_bend_angle_deg: float,
     respect_locked: bool,
@@ -463,7 +544,10 @@ def _resolve_acute_junctions_in_group(
                 if keepout_zones and segment_hits_keepout(q_pt, pb, layer, keepout_zones, check_tracks=True, check_vias=False):
                     blocked_reason = "keepout"
                 elif _foreign_pad_collision(
-                    q_pt, pb, float(seg_b["width_mm"]), layer, net_name, pads, clearance_mm, orig_segs=[(vh, ph), (vb, pb)]
+                    q_pt, pb, float(seg_b["width_mm"]), layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
+                ) or _foreign_copper_collision(
+                    q_pt, pb, float(seg_b["width_mm"]), layer, nid, net_name, other_segs, vias, copper_layers,
+                    clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
                 ):
                     blocked_reason = "obstacle"
                 else:
@@ -499,7 +583,10 @@ def _resolve_acute_junctions_in_group(
                     blocked_reason = "keepout"
                     continue
                 if _foreign_pad_collision(
-                    q_pt, e_pt, w_min, layer, net_name, pads, clearance_mm, orig_segs=[(vh, ph), (vb, pb)]
+                    q_pt, e_pt, w_min, layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
+                ) or _foreign_copper_collision(
+                    q_pt, e_pt, w_min, layer, nid, net_name, other_segs, vias, copper_layers,
+                    clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
                 ):
                     blocked_reason = "obstacle"
                     continue
@@ -581,9 +668,15 @@ def chamfer_bends_45deg(
     respect_locked: bool = True,
     pad_protect_margin_mm: float = 0.05,
     clearance_mm: float = _DEFAULT_PAD_CLEARANCE_MM,
+    rules: RoutingRules | None = None,
+    all_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict], dict[str, Any]]:
     """Chamfer <= `max_bend_angle_deg` degree-2 bends to 45 deg and offset safe acute junctions."""
     protect_margin = max(float(pad_protect_margin_mm), 0.05)
+    pad_fanout_clr = detect_pad_fanout_clearance(rules) if rules is not None else None
+    all_segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for oseg in (all_segments if all_segments is not None else segments):
+        all_segs_by_layer[str(oseg.get("layer", ""))].append(oseg)
 
     by_group: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     group_net_name: dict[tuple[int, str], str] = {}
@@ -616,6 +709,14 @@ def chamfer_bends_45deg(
         nid, layer = key
         net_name = group_net_name.get(key, "")
         grp_segs = list(by_group[key])
+        layer_all_segs = all_segs_by_layer.get(layer, [])
+        if rules is not None:
+            net_clr = float(rules.clearance_mm(net_name))
+            pad_clr = min(net_clr, pad_fanout_clr) if pad_fanout_clr is not None else net_clr
+            eff_clr = net_clr
+        else:
+            pad_clr = float(clearance_mm)
+            eff_clr = float(clearance_mm)
         anchors = _build_pad_via_anchors(nid, net_name, layer, pads, vias, copper_layers)
         arc_anchors = arc_anchors_by_group.get(key, set())
 
@@ -735,7 +836,10 @@ def chamfer_bends_45deg(
                         last_block = "keepout"
                         continue
                     if _foreign_pad_collision(
-                        a_pt, b_pt, c_width, layer, net_name, pads, clearance_mm, orig_segs=[(v1, p1), (v2, p2)]
+                        a_pt, b_pt, c_width, layer, net_name, pads, pad_clr, orig_segs=[(v1, p1), (v2, p2)]
+                    ) or _foreign_copper_collision(
+                        a_pt, b_pt, c_width, layer, nid, net_name, layer_all_segs, vias, copper_layers,
+                        eff_clr, rules=rules, orig_segs=[(v1, p1), (v2, p2)],
                     ):
                         last_block = "obstacle"
                         continue
@@ -795,7 +899,12 @@ def chamfer_bends_45deg(
                 protect_margin=protect_margin,
                 keepout_zones=keepout_zones,
                 pads=pads,
-                clearance_mm=clearance_mm,
+                other_segs=layer_all_segs,
+                vias=vias,
+                copper_layers=copper_layers,
+                pad_clr=pad_clr,
+                clearance_mm=eff_clr,
+                rules=rules,
                 chamfer_mm=chamfer_mm,
                 max_bend_angle_deg=max_bend_angle_deg,
                 respect_locked=respect_locked,
@@ -939,6 +1048,7 @@ def polish_pcb_ast(
     split_junctions: bool = True,
     max_width_mm: float | None = 0.25,
     allowed_layers: tuple[str, ...] | None = ("F.Cu", "B.Cu"),
+    rules: RoutingRules | None = None,
 ) -> dict[str, Any]:
     """Split collinear T-junctions and chamfer sharp bends in-place on a KiCad PCB AST.
 
@@ -991,9 +1101,11 @@ def polish_pcb_ast(
         chamfer_mm=chamfer_mm,
         max_bend_angle_deg=max_bend_angle_deg,
         respect_locked=respect_locked,
+        rules=rules,
+        all_segments=orig_segments,
     )
 
-    final_segments = polished + bypassed
+    final_segments = _dedup_segments(polished + bypassed)
     _replace_pcb_segments(pcb_root, final_segments)
     bends_after = _count_bends(final_segments, arcs, max_bend_angle_deg)
 

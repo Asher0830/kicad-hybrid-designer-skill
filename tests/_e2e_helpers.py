@@ -232,7 +232,7 @@ def _route_board_nets(
 
     xs, ys = [], []
     for item in ast:
-        if isinstance(item, list) and item and item[0] in ("gr_rect", "gr_line", "gr_arc"):
+        if isinstance(item, list) and item and item[0] in ("gr_rect", "gr_line", "gr_arc", "gr_poly"):
             ln = _sexp.find_sub(item, "layer")
             if ln and len(ln) >= 2 and str(ln[1]) == "Edge.Cuts":
                 for tag in ("start", "end", "mid"):
@@ -240,6 +240,12 @@ def _route_board_nets(
                     if nd and len(nd) >= 3:
                         xs.append(float(nd[1]))
                         ys.append(float(nd[2]))
+                pts_nd = _sexp.find_sub(item, "pts")
+                if pts_nd is not None:
+                    for xy in _sexp.find_all_sub(pts_nd, "xy"):
+                        if len(xy) >= 3:
+                            xs.append(float(xy[1]))
+                            ys.append(float(xy[2]))
     min_x, max_x = (min(xs), max(xs)) if xs else (0.0, 80.0)
     min_y, max_y = (min(ys), max(ys)) if ys else (0.0, 60.0)
     nx = int(round((max_x - min_x) / step)) + 1
@@ -306,6 +312,26 @@ def _route_board_nets(
             for by in range(int(math.floor((y0 - pad_m) / 2.0)), int(math.floor((y1 + pad_m) / 2.0)) + 1):
                 pad_bins.setdefault((bx, by), []).append(bidx)
 
+    seg_bins: list[dict[tuple[int, int], list[tuple[float, float, float, float, int, float]]]] = [{} for _ in layers]
+
+    def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        vx, vy = x2 - x1, y2 - y1
+        l2 = vx * vx + vy * vy
+        if l2 <= 1e-12:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+        return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+    def pt_clear_of_segs(x: float, y: float, li: int, nid: int, rw: float, clr_override: float | None = None) -> bool:
+        eff_clr = clearance if clr_override is None else clr_override
+        sb = seg_bins[li]
+        for sx1, sy1, sx2, sy2, snid, srw in sb.get((int(math.floor(x / 2.0)), int(math.floor(y / 2.0))), ()):
+            if snid == nid:
+                continue
+            if _pt_seg_dist(x, y, sx1, sy1, sx2, sy2) < eff_clr + (rw + srw) * 0.5 + 0.04:
+                return False
+        return True
+
     def pt_clear_of_pads(x: float, y: float, lay: str, nid: int, rw: float, clr_override: float | None = None) -> bool:
         for bidx in pad_bins.get((int(math.floor(x / 2.0)), int(math.floor(y / 2.0))), ()):
             pid, plays, x0, y0, x1, y1, drill_r = pad_boxes[bidx]
@@ -326,6 +352,10 @@ def _route_board_nets(
                 need = max(need, drill_r + 0.26 + rw * 0.5)
             if math.hypot(dx, dy) < need:
                 return False
+            if pid > 0 and lay in plays:
+                pid_w = net_w(pid)
+                if math.hypot(x - 0.5 * (x0 + x1), y - 0.5 * (y0 + y1)) < eff_clr + (rw + pid_w) * 0.5 + 0.04:
+                    return False
         return True
 
     def cell_ok(gx: int, gy: int, li: int, nid: int, rw: float, clr_override: float | None = None) -> bool:
@@ -339,6 +369,8 @@ def _route_board_nets(
             if kx0 - km <= x <= kx1 + km and ky0 - km <= y <= ky1 + km:
                 return False
         if not pt_clear_of_pads(x, y, layers[li], nid, rw, clr_override):
+            return False
+        if not pt_clear_of_segs(x, y, li, nid, rw, clr_override):
             return False
         clr_r = max(1, int(math.ceil((eff_trace_clr + (rw + max_rw) * 0.5 + 0.08) / step)))
         tc = trace_cells[li]
@@ -396,14 +428,16 @@ def _route_board_nets(
 
     def stub_clear(x1: float, y1: float, x2: float, y2: float, lay: str, nid: int, rw: float, clr_override: float | None = None) -> bool:
         d = math.hypot(x2 - x1, y2 - y1)
-        steps = max(2, int(math.ceil(d / 0.15)))
+        steps = max(2, int(math.ceil(d / 0.08)))
         li = lay_idx[lay]
-        for k in range(1, steps + 1):
+        for k in range(0, steps + 1):
             t = k / steps
             px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
             if not pt_clear_of_pads(px, py, lay, nid, rw, clr_override):
                 return False
-            if not cell_ok(*to_grid(px, py), li, nid, rw, clr_override):
+            if not pt_clear_of_segs(px, py, li, nid, rw, clr_override):
+                return False
+            if k > 0 and not cell_ok(*to_grid(px, py), li, nid, rw, clr_override):
                 return False
         return True
 
@@ -414,6 +448,12 @@ def _route_board_nets(
         for k in range(steps + 1):
             t = k / steps
             tc[to_grid(x1 + t * (x2 - x1), y1 + t * (y2 - y1))] = (nid, rw)
+        seg_m = clearance + (rw + max_rw) * 0.5 + 0.5
+        sb = seg_bins[li]
+        seg_rec = (x1, y1, x2, y2, nid, rw)
+        for bx in range(int(math.floor((min(x1, x2) - seg_m) / 2.0)), int(math.floor((max(x1, x2) + seg_m) / 2.0)) + 1):
+            for by in range(int(math.floor((min(y1, y2) - seg_m) / 2.0)), int(math.floor((max(y1, y2) + seg_m) / 2.0)) + 1):
+                sb.setdefault((bx, by), []).append(seg_rec)
 
     pad_exit_cache: dict[tuple[int, float, float, float | None], tuple[int, int, int]] = {}
 
@@ -492,7 +532,7 @@ def _route_board_nets(
                         slist.insert(idx + 1, [p1x, p1y, p2x, p2y, a[4], nid, a[6]])
                         changed = True
                         break
-                    elif k_end not in pad_centers:
+                    elif k_end not in pad_centers and not (min(l1, l2) < 0.25 and ((round(a[0] * 100), round(a[1] * 100)) in pad_centers or (round(b[2] * 100), round(b[3] * 100)) in pad_centers)):
                         a[2], a[3] = b[2], b[3]
                         slist.pop(idx + 1)
                         changed = True
@@ -731,6 +771,9 @@ def _route_board_nets(
                     for tc in trace_cells:
                         for k_tc in [k for k, v in tc.items() if v[0] == nid]:
                             tc.pop(k_tc, None)
+                    for sb in seg_bins:
+                        for k_sb in list(sb.keys()):
+                            sb[k_sb] = [rec for rec in sb[k_sb] if rec[4] != nid]
                     pad_exit_cache.clear()
                     plist_alt = [
                         (p[0], p[1], ["B.Cu"] if len(p[2]) > 1 else p[2], p[3], p[4])
@@ -792,6 +835,8 @@ def _route_board_nets(
     for _attempt in range(len(base_order) + 1):
         for tc in trace_cells:
             tc.clear()
+        for sb in seg_bins:
+            sb.clear()
         via_cells.clear()
         via_coords.clear()
         used_segs.clear()
@@ -851,6 +896,9 @@ def _route_board_nets(
             dedup[ek] = [x1, y1, x2, y2, lay, nid, rw]
     used_segs = list(dedup.values())
 
+    via_centers = {(round(vx * 100), round(vy * 100)) for vx, vy, _ in used_vias}
+    protected_centers = pad_centers | via_centers
+
     for _pass in range(64):
         adj: dict[tuple, list[tuple[int, int, float, float]]] = {}
         for idx, s in enumerate(used_segs):
@@ -870,24 +918,39 @@ def _route_board_nets(
                     if l1 < 1e-4 or l2 < 1e-4:
                         continue
                     ang = math.degrees(math.acos(max(-1.0, min(1.0, (vx1 * vx2 + vy1 * vy2) / (l1 * l2)))))
-                    if ang < 5.0 and len(inc) == 2 and (_px, _py) not in pad_centers:
-                        # Remove overlapping collinear fold at an isolated waypoint (both share endpoint C)
+                    if ang < 5.0:
                         s1, s2 = used_segs[i1], used_segs[i2]
                         cx, cy = (s1[0], s1[1]) if e1 == 0 else (s1[2], s1[3])
                         o1x, o1y = (s1[2], s1[3]) if e1 == 0 else (s1[0], s1[1])
                         o2x, o2y = (s2[2], s2[3]) if e2 == 0 else (s2[0], s2[1])
-                        if l1 <= l2:
+                        if len(inc) == 2 and (_px, _py) not in protected_centers:
+                            # Remove overlapping collinear fold at an isolated waypoint (both share endpoint C)
+                            if l1 <= l2:
+                                if e2 == 0:
+                                    s2[0], s2[1] = o1x, o1y
+                                else:
+                                    s2[2], s2[3] = o1x, o1y
+                                used_segs.pop(i1)
+                            else:
+                                if e1 == 0:
+                                    s1[0], s1[1] = o2x, o2y
+                                else:
+                                    s1[2], s1[3] = o2x, o2y
+                                used_segs.pop(i2)
+                            fixed_any = True
+                            break
+                        if l1 > l2 + 1e-4:
+                            s1, s2 = s2, s1
+                            i1, e1, vx1, vy1, l1, i2, e2, vx2, vy2, l2 = i2, e2, vx2, vy2, l2, i1, e1, vx1, vy1, l1
+                            o1x, o1y, o2x, o2y = o2x, o2y, o1x, o1y
+                        # Overlap C->o1 inside C->o2: shorten s2 to start at o1
+                        if abs(l1 - l2) < 1e-4:
+                            used_segs.pop(i2)
+                        else:
                             if e2 == 0:
                                 s2[0], s2[1] = o1x, o1y
                             else:
                                 s2[2], s2[3] = o1x, o1y
-                            used_segs.pop(i1)
-                        else:
-                            if e1 == 0:
-                                s1[0], s1[1] = o2x, o2y
-                            else:
-                                s1[2], s1[3] = o2x, o2y
-                            used_segs.pop(i2)
                         fixed_any = True
                         break
                     bad = (ang <= 92.5) if len(inc) == 2 else (ang < 85.0)
@@ -911,7 +974,7 @@ def _route_board_nets(
                         used_segs.append([p1x, p1y, p2x, p2y, lay, nid, s1[6]])
                         fixed_any = True
                         break
-                    elif len(inc) == 2 and (_px, _py) not in pad_centers:
+                    elif len(inc) == 2 and (_px, _py) not in protected_centers:
                         # Collapse short corner waypoint directly without forming a <85 deg stub
                         s1, s2 = used_segs[i1], used_segs[i2]
                         o1x, o1y = (s1[2], s1[3]) if e1 == 0 else (s1[0], s1[1])
@@ -967,6 +1030,131 @@ def _route_board_nets(
                                 used_segs.append([px_, py_, qx_, qy_, lay, nid, s1[6]])
                                 fixed_any = True
                                 break
+                    if not fixed_any and (_px, _py) not in protected_centers and ang < 85.0:
+                        if l1 < l2:
+                            i1, e1, vx1, vy1, l1, i2, e2, vx2, vy2, l2 = i2, e2, vx2, vy2, l2, i1, e1, vx1, vy1, l1
+                        s1, s2 = used_segs[i1], used_segs[i2]
+                        cx, cy = (s1[0], s1[1]) if e1 == 0 else (s1[2], s1[3])
+                        cos_a = max(0.0, math.cos(math.radians(ang)))
+                        sin_a = math.sin(math.radians(ang))
+                        # Repair A: Collapse short (<0.16mm) stub into leaf endpoint P if all angles at P stay >= 86 deg
+                        if True:
+                            repaired = False
+                            for s_can, e_can, l_can in ((s2, e2, l2), (s1, e1, l1)):
+                                if l_can > 0.16:
+                                    continue
+                                px_leaf = s_can[2] if e_can == 0 else s_can[0]
+                                py_leaf = s_can[3] if e_can == 0 else s_can[1]
+                                k_leaf = (nid, lay, round(px_leaf * 100), round(py_leaf * 100))
+                                if len(adj.get(k_leaf, ())) != 1:
+                                    continue
+                                new_vecs = []
+                                ok_ang = True
+                                for i_o, e_o, _, _ in inc:
+                                    so = used_segs[i_o]
+                                    if so is s_can:
+                                        continue
+                                    ox_o = so[2] if e_o == 0 else so[0]
+                                    oy_o = so[3] if e_o == 0 else so[1]
+                                    vx_n, vy_n = ox_o - px_leaf, oy_o - py_leaf
+                                    if math.hypot(vx_n, vy_n) < 0.06:
+                                        ok_ang = False
+                                        break
+                                    new_vecs.append((vx_n, vy_n))
+                                if not ok_ang or len(new_vecs) < 2:
+                                    continue
+                                for va_i in range(len(new_vecs)):
+                                    for vb_i in range(va_i + 1, len(new_vecs)):
+                                        ax_v, ay_v = new_vecs[va_i]
+                                        bx_v, by_v = new_vecs[vb_i]
+                                        ca = (ax_v * bx_v + ay_v * by_v) / (math.hypot(ax_v, ay_v) * math.hypot(bx_v, by_v))
+                                        if math.degrees(math.acos(max(-1.0, min(1.0, ca)))) < 86.0:
+                                            ok_ang = False
+                                            break
+                                    if not ok_ang:
+                                        break
+                                if ok_ang:
+                                    for i_o, e_o, _, _ in inc:
+                                        so = used_segs[i_o]
+                                        if so is s_can:
+                                            continue
+                                        if e_o == 0:
+                                            so[0], so[1] = px_leaf, py_leaf
+                                        else:
+                                            so[2], so[3] = px_leaf, py_leaf
+                                    used_segs.remove(s_can)
+                                    fixed_any = True
+                                    repaired = True
+                                    break
+                            if repaired:
+                                break
+                            # Repair B: T-foot onto straight line through C with minimal shift when 0 < d < 0.06
+                            if cos_a > 0.05 and sin_a > 0.05 and l2 <= 0.18:
+                                d_foot = l2 * cos_a
+                                bridge_f = l2 * sin_a
+                                if 0.0 < d_foot < 0.06 and bridge_f >= 0.055 and l1 - d_foot >= 0.06:
+                                    ux, uy = vx1 / l1, vy1 / l1
+                                    opp_match = None
+                                    for i_o, e_o, vx_o, vy_o in inc:
+                                        if i_o in (i1, i2):
+                                            continue
+                                        lo = math.hypot(vx_o, vy_o)
+                                        if lo >= 0.08 and (vx_o * ux + vy_o * uy) / lo < -0.999:
+                                            opp_match = (i_o, e_o, lo)
+                                            break
+                                    if opp_match is not None:
+                                        shift = max(0.0, 0.056 - d_foot)
+                                        if opp_match[2] - shift >= 0.06:
+                                            cx_n = round(cx - ux * shift, 4)
+                                            cy_n = round(cy - uy * shift, 4)
+                                            fx_p = round(cx + ux * d_foot, 4)
+                                            fy_p = round(cy + uy * d_foot, 4)
+                                            other_ok = True
+                                            n_vecs = [(fx_p - cx_n, fy_p - cy_n)]
+                                            for i_o, e_o, _, _ in inc:
+                                                if i_o in (i1, i2):
+                                                    continue
+                                                so = used_segs[i_o]
+                                                ox_o = so[2] if e_o == 0 else so[0]
+                                                oy_o = so[3] if e_o == 0 else so[1]
+                                                vx_n, vy_n = ox_o - cx_n, oy_o - cy_n
+                                                if math.hypot(vx_n, vy_n) < 0.055:
+                                                    other_ok = False
+                                                    break
+                                                n_vecs.append((vx_n, vy_n))
+                                            if other_ok:
+                                                for va_i in range(len(n_vecs)):
+                                                    for vb_i in range(va_i + 1, len(n_vecs)):
+                                                        ax_v, ay_v = n_vecs[va_i]
+                                                        bx_v, by_v = n_vecs[vb_i]
+                                                        ca = (ax_v * bx_v + ay_v * by_v) / (math.hypot(ax_v, ay_v) * math.hypot(bx_v, by_v))
+                                                        if math.degrees(math.acos(max(-1.0, min(1.0, ca)))) < 86.0:
+                                                            other_ok = False
+                                                            break
+                                                    if not other_ok:
+                                                        break
+                                            if other_ok:
+                                                o1x_s, o1y_s = (s1[2], s1[3]) if e1 == 0 else (s1[0], s1[1])
+                                                o2x_s, o2y_s = (s2[2], s2[3]) if e2 == 0 else (s2[0], s2[1])
+                                                for i_o, e_o, _, _ in inc:
+                                                    if i_o in (i1, i2):
+                                                        continue
+                                                    so = used_segs[i_o]
+                                                    if e_o == 0:
+                                                        so[0], so[1] = cx_n, cy_n
+                                                    else:
+                                                        so[2], so[3] = cx_n, cy_n
+                                                if e1 == 0:
+                                                    s1[0], s1[1], s1[2], s1[3] = cx_n, cy_n, fx_p, fy_p
+                                                else:
+                                                    s1[2], s1[3], s1[0], s1[1] = cx_n, cy_n, fx_p, fy_p
+                                                used_segs.append([fx_p, fy_p, o1x_s, o1y_s, lay, nid, s1[6]])
+                                                if e2 == 0:
+                                                    s2[0], s2[1], s2[2], s2[3] = fx_p, fy_p, o2x_s, o2y_s
+                                                else:
+                                                    s2[2], s2[3], s2[0], s2[1] = fx_p, fy_p, o2x_s, o2y_s
+                                                fixed_any = True
+                                                break
                 if fixed_any:
                     break
             if fixed_any:

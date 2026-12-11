@@ -52,6 +52,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force routing copper trunks on inner power/GND planes instead of relying on zone fill",
     )
+    parser.add_argument(
+        "--critical-only",
+        action="store_true",
+        help="Route Stage 1-2 fanout, planes, clocks, diff pairs, and lock_classes nets only (defaults lock-mode to all)",
+    )
+    parser.add_argument(
+        "--lock-classes",
+        default=None,
+        help="Comma-separated NetClasses to lock under --critical-only (default: RF_50,HS_CLK,DIFF_PAIR,USB_DIFF,ETH_DIFF)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Run routing without writing .kicad_pcb")
     parser.add_argument("--no-backup", action="store_true", help="Disable automatic .bak backup on in-place overwrite")
     parser.add_argument("--json", action="store_true", help="Print structured JSON report to stdout")
@@ -96,11 +106,21 @@ def main(argv: list[str] | None = None) -> int:
 
     routing_cfg = contract.get("routing") if isinstance(contract.get("routing"), dict) else {}
     astar_cfg = routing_cfg.get("astar") if isinstance(routing_cfg.get("astar"), dict) else {}
+    hybrid_cfg = routing_cfg.get("hybrid") if isinstance(routing_cfg.get("hybrid"), dict) else {}
 
     eff_grid = args.grid_mm if args.grid_mm is not None else astar_cfg.get("grid_mm")
-    eff_lock = args.lock_mode or str(astar_cfg.get("lock_mode") or "none")
+    eff_lock = args.lock_mode or (
+        str(astar_cfg.get("lock_mode"))
+        if astar_cfg.get("lock_mode") and astar_cfg.get("lock_mode") != "none"
+        else ("all" if args.critical_only else "none")
+    )
     eff_skip_planes = (not args.route_planes) and bool(astar_cfg.get("skip_plane_trunks", True))
     eff_max_exp = astar_cfg.get("max_expansions")
+    eff_lock_classes: list[str] | None = None
+    if args.lock_classes is not None:
+        eff_lock_classes = [tok.strip().upper() for tok in str(args.lock_classes).split(",") if tok.strip()]
+    elif isinstance(hybrid_cfg.get("lock_classes"), list):
+        eff_lock_classes = [str(c).strip().upper() for c in hybrid_cfg["lock_classes"] if str(c).strip()]
 
     report = route_pcb_astar(
         pcb_root,
@@ -111,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         forbid_diff_vias=bool(args.forbid_diff_vias),
         skip_plane_trunks=eff_skip_planes,
         max_expansions=eff_max_exp,
+        critical_only=bool(args.critical_only),
+        lock_classes=eff_lock_classes,
     )
 
     out_pcb_path = Path(args.out_pcb).resolve() if args.out_pcb else pcb_path

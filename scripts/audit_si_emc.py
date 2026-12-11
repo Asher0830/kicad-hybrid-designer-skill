@@ -39,6 +39,20 @@ else:
 
 DEFAULT_BOARD_THICKNESS_MM = 1.6
 DEFAULT_BULK_CAP_UF = 4.7
+_IN_LAYER_RE = re.compile(r"^In(\d+)\.Cu$", re.IGNORECASE)
+
+
+def _copper_stackup_sort_key(entry: tuple[int, str], file_idx: int) -> tuple[int, int, int, int]:
+    """Order KiCad copper layers in physical top-to-bottom stackup order (KiCad 8/9/10 ID safe)."""
+    ordinal, name = entry
+    if name == "F.Cu":
+        return (0, 0, ordinal, file_idx)
+    m = _IN_LAYER_RE.match(name)
+    if m:
+        return (1, int(m.group(1)), ordinal, file_idx)
+    if name == "B.Cu":
+        return (2, 0, ordinal, file_idx)
+    return (1, 10000 + ordinal, ordinal, file_idx)
 
 RULE_CATALOG: dict[str, dict[str, str]] = {
     "SI-001": {
@@ -498,7 +512,13 @@ def extract_board_data(root: list) -> dict:
                 }
             )
 
-    copper_layer_entries.sort(key=lambda pair: pair[0])
+    copper_layer_entries = [
+        pair
+        for _, pair in sorted(
+            enumerate(copper_layer_entries),
+            key=lambda idx_pair: _copper_stackup_sort_key(idx_pair[1], idx_pair[0]),
+        )
+    ]
     copper_layers = [name for _, name in copper_layer_entries]
 
     return {
@@ -905,13 +925,20 @@ def _compute_diff_net_length_mm(
         is_pth = pad.get("type") == "thru_hole" or "*.Cu" in players or not players
         best_idx: int | None = None
         best_dist = 0.25
+        pth_nodes: list[int] = []
         for idx, (ly, nx, ny) in enumerate(node_coords):
             if not is_pth and ly not in players:
                 continue
             d = math.hypot(nx - px, ny - py)
+            if d <= 0.25 and is_pth:
+                pth_nodes.append(idx)
             if d <= best_dist:
                 best_dist = d
                 best_idx = idx
+        if is_pth and len(pth_nodes) >= 2:
+            for i in range(len(pth_nodes)):
+                for j in range(i + 1, len(pth_nodes)):
+                    _add_edge(pth_nodes[i], pth_nodes[j], 0.0)
         if best_idx is not None:
             pad_entries.append((ref, best_idx))
 

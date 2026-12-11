@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from .evaluator import _eval_proximity_group, _pair_overlap
+from .evaluator import _eval_proximity_group
 from .geometry import (
     _comp_geom,
     _comp_keepout,
@@ -17,18 +17,100 @@ from .geometry import (
 )
 
 
+def _poly_area_mm2(poly: list[tuple[float, float]]) -> float:
+    if len(poly) < 3:
+        return 0.0
+    acc = 0.0
+    n_p = len(poly)
+    for i in range(n_p):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n_p]
+        acc += x1 * y2 - x2 * y1
+    return 0.5 * abs(acc)
+
+
+def _board_occupancy_ratio(
+    board: tuple[float, float, float, float],
+    outline_polygons: list[list[tuple[float, float]]],
+    keepout_zones: list[dict],
+    side_bboxes: list[dict[str, tuple[float, float, float, float]]],
+    comps: list[dict],
+) -> float:
+    bx1, by1, bx2, by2 = board
+    rect_area = max(1.0, (bx2 - bx1) * (by2 - by1))
+    if outline_polygons:
+        poly_areas = sorted((_poly_area_mm2(p) for p in outline_polygons), reverse=True)
+        outer_area = poly_areas[0] if poly_areas and poly_areas[0] > 1.0 else rect_area
+        holes_area = sum(a for a in poly_areas[1:] if a < outer_area * 0.9)
+        board_area = max(0.2 * rect_area, outer_area - holes_area)
+    else:
+        board_area = rect_area
+
+    ko_areas = {"F.Cu": 0.0, "B.Cu": 0.0}
+    for kz in keepout_zones:
+        ka = _poly_area_mm2(kz.get("polygon") or [])
+        if ka <= 0.0:
+            kbb = kz["bbox"]
+            ka = max(0.0, (kbb[2] - kbb[0]) * (kbb[3] - kbb[1]))
+        for side in ("F.Cu", "B.Cu"):
+            if side in (kz.get("sides") or ()):
+                ko_areas[side] += ka
+
+    comp_areas = {"F.Cu": 0.0, "B.Cu": 0.0}
+    for c, sb in zip(comps, side_bboxes):
+        if c["ref"].upper().startswith("JMP"):
+            continue
+        for side in ("F.Cu", "B.Cu"):
+            bb = sb.get(side)
+            if bb is not None:
+                comp_areas[side] += max(0.0, (bb[2] - bb[0]) * (bb[3] - bb[1]))
+
+    occ_max = 0.0
+    for side in ("F.Cu", "B.Cu"):
+        if comp_areas[side] > 0.0:
+            usable = max(0.2 * board_area, board_area - ko_areas[side])
+            occ_max = max(occ_max, comp_areas[side] / usable)
+    return occ_max
+
+
+def _pair_clearance_hit(
+    i: int,
+    j: int,
+    side_bboxes: list[dict[str, tuple[float, float, float, float]]],
+    comps: list[dict],
+    min_clearance: float = 0.0,
+) -> bool:
+    ci = comps[i]
+    cj = comps[j]
+    if (ci["locked"] and cj["locked"]) or ci["ref"].upper().startswith("JMP") or cj["ref"].upper().startswith("JMP"):
+        return False
+    sbi = side_bboxes[i]
+    sbj = side_bboxes[j]
+    thresh = 1e-9 - min_clearance
+    for side in ("F.Cu", "B.Cu"):
+        bi = sbi.get(side)
+        bj = sbj.get(side)
+        if bi is None or bj is None:
+            continue
+        ox = min(bi[2], bj[2]) - max(bi[0], bj[0])
+        oy = min(bi[3], bj[3]) - max(bi[1], bj[1])
+        if ox > thresh and oy > thresh:
+            return True
+    return False
+
+
 def _spatial_overlap_pairs(
     side_bboxes: list[dict[str, tuple[float, float, float, float]]],
     bboxes: list[tuple[float, float, float, float]],
     comps: list[dict],
+    min_clearance: float = 0.0,
 ) -> list[tuple[int, int]]:
     n = len(comps)
     if n <= 40:
         pairs: list[tuple[int, int]] = []
         for i in range(n):
             for j in range(i + 1, n):
-                hit, _ = _pair_overlap(i, j, side_bboxes, comps)
-                if hit:
+                if _pair_clearance_hit(i, j, side_bboxes, comps, min_clearance):
                     pairs.append((i, j))
         return pairs
 
@@ -36,11 +118,12 @@ def _spatial_overlap_pairs(
     heights = [max(0.5, b[3] - b[1]) for b in bboxes]
     widths.sort()
     heights.sort()
-    cell = max(4.0, max(widths[n // 2], heights[n // 2]) * 2.0)
+    margin = max(0.0, min_clearance)
+    cell = max(4.0, max(widths[n // 2], heights[n // 2]) * 2.0 + 2.0 * margin)
     grid: dict[tuple[int, int], list[int]] = defaultdict(list)
     for idx, (x1, y1, x2, y2) in enumerate(bboxes):
-        for gx in range(math.floor(x1 / cell), math.floor(x2 / cell) + 1):
-            for gy in range(math.floor(y1 / cell), math.floor(y2 / cell) + 1):
+        for gx in range(math.floor((x1 - margin) / cell), math.floor((x2 + margin) / cell) + 1):
+            for gy in range(math.floor((y1 - margin) / cell), math.floor((y2 + margin) / cell) + 1):
                 grid[(gx, gy)].append(idx)
 
     seen: set[tuple[int, int]] = set()
@@ -57,8 +140,7 @@ def _spatial_overlap_pairs(
                 if pair in seen:
                     continue
                 seen.add(pair)
-                hit, _ = _pair_overlap(pair[0], pair[1], side_bboxes, comps)
-                if hit:
+                if _pair_clearance_hit(pair[0], pair[1], side_bboxes, comps, min_clearance):
                     pairs.append(pair)
     pairs.sort()
     return pairs
@@ -141,6 +223,8 @@ def _pose_is_conflict_free(
     outline_polygons: list[list[tuple[float, float]]],
     keepout_zones: list[dict],
     other_indices: list[int] | set[int] | range,
+    *,
+    min_clearance: float = 0.0,
 ) -> tuple[bool, dict[str, tuple[float, float, float, float]], tuple[float, float, float, float]]:
     c = comps[idx]
     sb, bb = _comp_geom(c, x, y, rot)
@@ -153,6 +237,7 @@ def _pose_is_conflict_free(
     if is_jmp:
         return True, sb, bb
 
+    thresh = 1e-9 - min_clearance
     for j in other_indices:
         if j == idx:
             continue
@@ -164,29 +249,21 @@ def _pose_is_conflict_free(
             bj = sbj.get(side)
             if bi is None or bj is None:
                 continue
-            if bi[2] - bj[0] > 1e-9 and bj[2] - bi[0] > 1e-9 and bi[3] - bj[1] > 1e-9 and bj[3] - bi[1] > 1e-9:
+            if min(bi[2], bj[2]) - max(bi[0], bj[0]) > thresh and min(bi[3], bj[3]) - max(bi[1], bj[1]) > thresh:
                 return False, sb, bb
     return True, sb, bb
 
 
-def legalize_placement(
+def _legalize_with_clearance(
     problem: dict,
     state: list[tuple[float, float, float]],
-    weights: dict,
     *,
-    grid_mm: float | None = None,
-    max_passes: int = 60,
-) -> list[tuple[float, float, float]]:
-    """Deterministically eliminate overlaps, outline/keepout intrusions, and optionally snap to grid."""
-    del weights
+    grid_mm: float | None,
+    max_passes: int,
+    min_clearance: float,
+) -> tuple[list[tuple[float, float, float]], tuple[int, int, int]]:
     comps = problem["components"]
-    if not comps:
-        return list(state)
-
     movable = [i for i, c in enumerate(comps) if not c["locked"]]
-    if not movable:
-        return list(state)
-
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons", [])
     outline_anchor = problem.get("outline_anchor")
@@ -206,7 +283,7 @@ def legalize_placement(
         outline_viol += _comp_outline(c, bb, board, outline_polygons)[0]
         keepout_viol += _comp_keepout(c, sb, keepout_zones)[0]
 
-    overlap_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps)
+    clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
     group_viol = sum(_eval_proximity_group(grp, bboxes, comps)[0] for grp in proximity_groups)
 
     already_on_grid = True
@@ -217,8 +294,8 @@ def legalize_placement(
                 already_on_grid = False
                 break
 
-    if not overlap_pairs and outline_viol == 0 and keepout_viol == 0 and group_viol == 0 and already_on_grid:
-        return work
+    if not clr_pairs and outline_viol == 0 and keepout_viol == 0 and group_viol == 0 and already_on_grid:
+        return work, (0, 0, 0)
 
     # Stage L0: Clamp movable components into board outline and out of keepouts
     for idx in movable:
@@ -231,20 +308,21 @@ def legalize_placement(
         side_bboxes[idx], bboxes[idx] = _comp_geom(comps[idx], cx, cy, wrot)
 
     anchor_set = {grp["anchor_idx"] for grp in proximity_groups}
+    thresh = 1e-9 - min_clearance
 
-    # Stage L1: Spatial-hash Minimum Translation Vector (MTV) overlap separation
+    # Stage L1: Spatial-hash Minimum Translation Vector (MTV) separation with target clearance
     for _ in range(max_passes):
-        overlap_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps)
+        clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
         has_bad_bounds = any(
             _comp_outline(comps[idx], bboxes[idx], board, outline_polygons)[0] > 0
             or _comp_keepout(comps[idx], side_bboxes[idx], keepout_zones)[0] > 0
             for idx in movable
         )
-        if not overlap_pairs and not has_bad_bounds:
+        if not clr_pairs and not has_bad_bounds:
             break
 
         disp = [[0.0, 0.0] for _ in range(n)]
-        for i, j in overlap_pairs:
+        for i, j in clr_pairs:
             sbi = side_bboxes[i]
             sbj = side_bboxes[j]
             best_ox = 0.0
@@ -262,15 +340,17 @@ def legalize_placement(
                     continue
                 ox = min(bi[2], bj[2]) - max(bi[0], bj[0])
                 oy = min(bi[3], bj[3]) - max(bi[1], bj[1])
-                if ox > 1e-9 and oy > 1e-9:
+                if ox > thresh and oy > thresh:
+                    ox_req = ox + min_clearance
+                    oy_req = oy + min_clearance
                     side_hits += 1
                     acx_sum += 0.5 * (bi[0] + bi[2])
                     acy_sum += 0.5 * (bi[1] + bi[3])
                     bcx_sum += 0.5 * (bj[0] + bj[2])
                     bcy_sum += 0.5 * (bj[1] + bj[3])
-                    if ox * oy > best_area:
-                        best_area = ox * oy
-                        best_ox, best_oy = ox, oy
+                    if ox_req * oy_req > best_area:
+                        best_area = ox_req * oy_req
+                        best_ox, best_oy = ox_req, oy_req
             if side_hits == 0:
                 continue
 
@@ -326,9 +406,9 @@ def legalize_placement(
             side_bboxes[idx], bboxes[idx] = _comp_geom(comps[idx], nx, ny, wrot)
 
     # Stage L2: Spiral ring & coarse board-wide empty-slot placement for any residual violators
-    overlap_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps)
+    clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
     viol_set: set[int] = set()
-    for i, j in overlap_pairs:
+    for i, j in clr_pairs:
         if not comps[i]["locked"] and not comps[j]["locked"]:
             area_i = (bboxes[i][2] - bboxes[i][0]) * (bboxes[i][3] - bboxes[i][1])
             area_j = (bboxes[j][2] - bboxes[j][0]) * (bboxes[j][3] - bboxes[j][1])
@@ -374,7 +454,8 @@ def legalize_placement(
                     for r_cand in rots[:2]:
                         cx, cy = clamp_to_board(comps[idx], tx, ty, r_cand, board, outline_polygons, outline_anchor)
                         ok, sb, bb = _pose_is_conflict_free(
-                            idx, cx, cy, r_cand, comps, side_bboxes, board, outline_polygons, keepout_zones, valid_indices
+                            idx, cx, cy, r_cand, comps, side_bboxes, board, outline_polygons, keepout_zones, valid_indices,
+                            min_clearance=min_clearance,
                         )
                         if ok:
                             d = math.hypot(cx - orig_x, cy - orig_y)
@@ -404,7 +485,8 @@ def legalize_placement(
                     for r_cand in rots:
                         cx, cy = clamp_to_board(comps[idx], gx, gy, r_cand, board, outline_polygons, outline_anchor)
                         ok, sb, bb = _pose_is_conflict_free(
-                            idx, cx, cy, r_cand, comps, side_bboxes, board, outline_polygons, keepout_zones, valid_indices
+                            idx, cx, cy, r_cand, comps, side_bboxes, board, outline_polygons, keepout_zones, valid_indices,
+                            min_clearance=min_clearance,
                         )
                         if ok:
                             work[idx] = (cx, cy, r_cand)
@@ -420,6 +502,7 @@ def legalize_placement(
     # Stage L3: Conflict-free proximity group repair
     if proximity_groups:
         all_indices = range(n)
+        base_c = max(0.15, min_clearance + 0.05) if min_clearance > 0.0 else 0.15
         for grp in proximity_groups:
             a_idx = grp["anchor_idx"]
             max_dist = grp["max_dist_mm"]
@@ -439,11 +522,13 @@ def legalize_placement(
                 m_cy_off = 0.5 * (m_bb[1] + m_bb[3]) - my
                 acx, acy = 0.5 * (a_bb[0] + a_bb[2]), 0.5 * (a_bb[1] + a_bb[3])
 
-                clearances = [0.15, 0.35, 0.65, min(1.2, 0.5 * max_dist), max(0.2, 0.85 * max_dist)]
+                clearances = [
+                    c_val
+                    for c_val in (base_c, max(base_c, 0.35), max(base_c, 0.65), min(1.2, 0.5 * max_dist), max(0.2, 0.85 * max_dist))
+                    if c_val <= max_dist
+                ]
                 cand_pts: list[tuple[float, float]] = []
                 for clr in clearances:
-                    if clr > max_dist:
-                        continue
                     for frac in (0.5, 0.25, 0.75, 0.0, 1.0):
                         y_span = a_bb[1] + frac * (a_bb[3] - a_bb[1])
                         x_span = a_bb[0] + frac * (a_bb[2] - a_bb[0])
@@ -471,7 +556,8 @@ def legalize_placement(
                         cx = snap_to_grid(cx, grid_mm)
                         cy = snap_to_grid(cy, grid_mm)
                     ok, sb, bb = _pose_is_conflict_free(
-                        m_idx, cx, cy, mrot, comps, side_bboxes, board, outline_polygons, keepout_zones, all_indices
+                        m_idx, cx, cy, mrot, comps, side_bboxes, board, outline_polygons, keepout_zones, all_indices,
+                        min_clearance=min_clearance,
                     )
                     if not ok:
                         continue
@@ -496,21 +582,114 @@ def legalize_placement(
                 offsets.append((dx_i * dx_i + dy_i * dy_i, dx_i, dy_i))
         offsets.sort()
 
+        bx1, by1, bx2, by2 = board
+        max_ring = max(
+            12,
+            int(math.ceil(max(bx2 - bx1, by2 - by1) / max(grid_mm, 0.1))) + 1,
+        )
+
         for idx in movable:
             wx, wy, wrot = work[idx]
             gx0 = snap_to_grid(wx, grid_mm)
             gy0 = snap_to_grid(wy, grid_mm)
             if abs(wx - gx0) <= 1e-6 and abs(wy - gy0) <= 1e-6:
                 continue
+            placed_on_grid = False
             for _, dx_i, dy_i in offsets:
                 tx = round(gx0 + dx_i * grid_mm, 6)
                 ty = round(gy0 + dy_i * grid_mm, 6)
                 ok, sb, bb = _pose_is_conflict_free(
-                    idx, tx, ty, wrot, comps, side_bboxes, board, outline_polygons, keepout_zones, all_indices
+                    idx, tx, ty, wrot, comps, side_bboxes, board, outline_polygons, keepout_zones, all_indices,
+                    min_clearance=min_clearance,
                 )
                 if ok:
                     work[idx] = (tx, ty, wrot)
                     side_bboxes[idx], bboxes[idx] = sb, bb
+                    placed_on_grid = True
                     break
+            if not placed_on_grid:
+                for ring in range(11, max_ring + 1):
+                    ring_pts: list[tuple[int, int, int]] = []
+                    for d in range(-ring, ring + 1):
+                        ring_pts.append((ring * ring + d * d, ring, d))
+                        ring_pts.append((ring * ring + d * d, -ring, d))
+                        if abs(d) < ring:
+                            ring_pts.append((d * d + ring * ring, d, ring))
+                            ring_pts.append((d * d + ring * ring, d, -ring))
+                    ring_pts.sort()
+                    for _, dx_i, dy_i in ring_pts:
+                        tx = round(gx0 + dx_i * grid_mm, 6)
+                        ty = round(gy0 + dy_i * grid_mm, 6)
+                        if tx < bx1 or tx > bx2 or ty < by1 or ty > by2:
+                            continue
+                        ok, sb, bb = _pose_is_conflict_free(
+                            idx, tx, ty, wrot, comps, side_bboxes, board, outline_polygons, keepout_zones, all_indices,
+                            min_clearance=min_clearance,
+                        )
+                        if ok:
+                            work[idx] = (tx, ty, wrot)
+                            side_bboxes[idx], bboxes[idx] = sb, bb
+                            placed_on_grid = True
+                            break
+                    if placed_on_grid:
+                        break
 
-    return work
+    final_clr_pairs = len(_spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance))
+    final_real_ov = len(_spatial_overlap_pairs(side_bboxes, bboxes, comps, 0.0)) if min_clearance > 0.0 else final_clr_pairs
+    final_bounds = sum(
+        (_comp_outline(comps[idx], bboxes[idx], board, outline_polygons)[0] > 0)
+        or (_comp_keepout(comps[idx], side_bboxes[idx], keepout_zones)[0] > 0)
+        for idx in movable
+    )
+    final_grp = sum(_eval_proximity_group(grp, bboxes, comps)[0] for grp in proximity_groups)
+    grid_miss = 0
+    if grid_mm is not None and grid_mm > 0.0:
+        for idx in movable:
+            wx, wy, _ = work[idx]
+            if abs(wx - snap_to_grid(wx, grid_mm)) > 1e-6 or abs(wy - snap_to_grid(wy, grid_mm)) > 1e-6:
+                grid_miss += 1
+    return work, (final_clr_pairs, final_real_ov + final_bounds + final_grp + grid_miss, final_grp)
+
+
+def legalize_placement(
+    problem: dict,
+    state: list[tuple[float, float, float]],
+    weights: dict,
+    *,
+    grid_mm: float | None = None,
+    max_passes: int = 60,
+) -> list[tuple[float, float, float]]:
+    """Deterministically eliminate overlaps, outline/keepout intrusions, and optionally snap to grid."""
+    del weights
+    comps = problem["components"]
+    if not comps:
+        return list(state)
+
+    movable = [i for i, c in enumerate(comps) if not c["locked"]]
+    if not movable:
+        return list(state)
+
+    board = problem["board"]
+    outline_polygons = problem.get("outline_polygons", [])
+    keepout_zones = problem.get("keepout_zones", [])
+    init_sb = [_comp_geom(c, x, y, r)[0] for c, (x, y, r) in zip(comps, state)]
+    occupancy = _board_occupancy_ratio(board, outline_polygons, keepout_zones, init_sb, comps)
+    tiers = (0.6, 0.35, 0.25, 0.0) if occupancy < 0.45 else (0.35, 0.25, 0.0)
+
+    best_work: list[tuple[float, float, float]] | None = None
+    best_key: tuple[int, int] | None = None
+    for min_clr in tiers:
+        cand_work, (clr_hits, hard_hits, _) = _legalize_with_clearance(
+            problem,
+            state,
+            grid_mm=grid_mm,
+            max_passes=max_passes,
+            min_clearance=min_clr,
+        )
+        if clr_hits == 0 and hard_hits == 0:
+            return cand_work
+        key = (hard_hits, clr_hits)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_work = cand_work
+    return best_work if best_work is not None else list(state)

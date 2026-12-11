@@ -10,6 +10,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import subprocess  # nosec B404 - invokes sibling stdlib scripts and kicad-cli with explicit arg lists (shell=False)
 import sys
 import tempfile
@@ -34,7 +35,7 @@ if __package__ == "scripts":
         parse_erc_report,
     )
     from ._routing.astar import route_pcb_astar
-    from ._routing.common import RoutingRules
+    from ._routing.common import RoutingRules, is_item_locked
     from ._routing.corridor import route_corridors_on_ast
     from ._routing.polish import polish_pcb_ast
     from ._routing.specctra import export_pcb_to_dsn
@@ -57,7 +58,7 @@ else:
         parse_erc_report,
     )
     from _routing.astar import route_pcb_astar
-    from _routing.common import RoutingRules
+    from _routing.common import RoutingRules, is_item_locked
     from _routing.corridor import route_corridors_on_ast
     from _routing.polish import polish_pcb_ast
     from _routing.specctra import export_pcb_to_dsn
@@ -585,6 +586,159 @@ def _stage_place(
     }
 
 
+def _count_locked_copper(pcb_root: list) -> dict[str, int]:
+    """Count natively locked `(segment ...)` and `(via ...)` items in a KiCad PCB AST."""
+    segs = 0
+    vias = 0
+    for item in pcb_root:
+        if not isinstance(item, list) or not item:
+            continue
+        if item[0] == "segment" and is_item_locked(item):
+            segs += 1
+        elif item[0] == "via" and is_item_locked(item):
+            vias += 1
+    return {"segments": segs, "vias": vias, "total": segs + vias}
+
+
+def _execute_freerouting_step(
+    *,
+    eff_strategy: str,
+    spec_path: Path,
+    pcb_path: Path,
+    pcb_root: list,
+    reports_dir: Path,
+    eff_contract: dict[str, Any],
+    routing_cfg: dict[str, Any],
+    has_corridor_specs: bool,
+    is_existing_pcb: bool,
+    plane_nets: set[str],
+    java_exe: str | None,
+    jar_path: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """Run Stage 3 FreeRouting handoff (or skip cleanly if already routed or missing tools)."""
+    if eff_strategy == "hybrid":
+        conn_pre_fr = check_pcb_connectivity(pcb_root)
+        remaining_pre_fr = [
+            item["net"]
+            for item in (conn_pre_fr.get("incomplete_nets") or ())
+            if item.get("net") and item["net"] not in plane_nets
+        ]
+        if not remaining_pre_fr:
+            return {"status": "skipped_already_routed", "remaining_nets": []}, False
+
+    fr_cfg = routing_cfg.get("freerouting") if isinstance(routing_cfg.get("freerouting"), dict) else {}
+    raw_fr_max_passes: int | None = None
+    if eff_strategy == "hybrid" and spec_path.is_file():
+        raw_spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        raw_fr = (raw_spec.get("routing") or {}).get("freerouting") if isinstance(raw_spec, dict) and isinstance(raw_spec.get("routing"), dict) else {}
+        if isinstance(raw_fr, dict) and raw_fr.get("max_passes") is not None:
+            raw_fr_max_passes = int(raw_fr["max_passes"])
+    eff_max_passes = (
+        raw_fr_max_passes
+        if raw_fr_max_passes is not None
+        else (15 if eff_strategy == "hybrid" else int(fr_cfg.get("max_passes", 20)))
+    )
+    fr_timeout_sec = float(fr_cfg.get("timeout_sec", 300.0))
+    fr_cli_profile = str(fr_cfg.get("cli_profile", "auto"))
+    locked_before = _count_locked_copper(pcb_root)
+
+    eff_java = java_exe or (str(fr_cfg.get("java")).strip() if fr_cfg.get("java") else None)
+    raw_jar = jar_path or (str(fr_cfg.get("jar")).strip() if fr_cfg.get("jar") else None)
+    eff_jar: str | None = None
+    if raw_jar:
+        p_jar = Path(raw_jar)
+        if p_jar.is_absolute():
+            eff_jar = str(p_jar)
+        else:
+            rel_cand = (spec_path.parent / p_jar).resolve()
+            eff_jar = str(rel_cand if rel_cand.is_file() or not p_jar.is_file() else p_jar.resolve())
+
+    fr_env = route_freerouting.check_freerouting_env(explicit_java=eff_java, explicit_jar=eff_jar)
+    dsn_path, ses_path = pcb_path.with_suffix(".dsn"), pcb_path.with_suffix(".ses")
+    protect_flag = bool(has_corridor_specs) if eff_strategy == "hybrid" else bool(has_corridor_specs or is_existing_pcb)
+    if not fr_env["ready"]:
+        dsn_text, dsn_meta = export_pcb_to_dsn(
+            pcb_root, pcb_path=pcb_path, contract=eff_contract, protect_existing=protect_flag
+        )
+        write_utf8_no_bom(dsn_path, dsn_text)
+        return {
+            "status": "skipped_missing_tool",
+            "dsn_path": str(dsn_path),
+            "dsn_meta": dsn_meta,
+            "locked_before": locked_before,
+            "missing_reasons": fr_env["missing_reasons"],
+        }, True
+
+    fr_json = reports_dir / "freerouting_report.json"
+    fr_cmd = [
+        sys.executable, str(SCRIPT_DIR / "route_freerouting.py"), "--pcb", str(pcb_path),
+        "--spec", str(spec_path), "--dsn", str(dsn_path), "--ses", str(ses_path),
+        "--max-passes", str(eff_max_passes),
+        "--timeout-sec", str(fr_timeout_sec),
+        "--cli-profile", fr_cli_profile,
+        "--no-polish", "--no-backup", "--out-json", str(fr_json),
+    ]
+    if protect_flag:
+        fr_cmd.append("--protect-existing")
+    if eff_java:
+        fr_cmd.extend(["--java", eff_java])
+    if eff_jar:
+        fr_cmd.extend(["--jar", eff_jar])
+    fr_proc = _run_subprocess(fr_cmd, timeout=max(DEFAULT_SUBPROCESS_TIMEOUT_SEC, fr_timeout_sec + 30.0))
+    fr_data = json.loads(fr_json.read_text(encoding="utf-8")) if fr_json.is_file() else {}
+    pcb_post_fr = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    return {
+        "status": "passed" if fr_proc.returncode == 0 else "failed",
+        "returncode": fr_proc.returncode,
+        "max_passes": eff_max_passes,
+        "locked_before": locked_before,
+        "locked_after": _count_locked_copper(pcb_post_fr),
+        "detail": fr_data or (fr_proc.stderr or fr_proc.stdout).strip(),
+    }, False
+
+
+def _execute_hybrid_fallback(
+    *,
+    pcb_path: Path,
+    rules: RoutingRules,
+    eff_contract: dict[str, Any],
+    astar_cfg: dict[str, Any],
+    plane_nets: set[str],
+    eff_forbid_diff_vias: bool,
+    is_diy_single: bool,
+) -> dict[str, Any]:
+    """Run Stage 4 built-in A* residual fallback finisher without unlocking Stage 1-2 traces."""
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    conn_post_fr = check_pcb_connectivity(pcb_root)
+    residual_nets = sorted(
+        item["net"]
+        for item in (conn_post_fr.get("incomplete_nets") or ())
+        if item.get("net") and item["net"] not in plane_nets
+    )
+    if not residual_nets:
+        return {"status": "skipped_no_residual_nets", "residual_nets_before": []}
+    fallback_res = route_pcb_astar(
+        pcb_root,
+        rules,
+        contract=eff_contract,
+        grid_mm=astar_cfg.get("grid_mm"),
+        lock_mode="none",
+        forbid_diff_vias=eff_forbid_diff_vias,
+        skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
+        max_expansions=astar_cfg.get("max_expansions"),
+        allowed_layers=["B.Cu"] if is_diy_single else None,
+        allow_vias=False if is_diy_single else None,
+        target_nets=set(residual_nets),
+        critical_only=False,
+    )
+    write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+    return {
+        "status": fallback_res["status"],
+        "residual_nets_before": residual_nets,
+        "astar": fallback_res,
+    }
+
+
 def _stage_route(
     *,
     spec_path: Path,
@@ -610,7 +764,14 @@ def _stage_route(
     eff_forbid_diff_vias = bool(forbid_diff_vias or ver_cfg.get("forbid_diff_vias", False) or fab_mode == "jlcpcb-6l-highspeed")
 
     freerouting_skipped = False
-    routing_stage: dict[str, Any] = {"strategy": eff_strategy, "corridor": None, "astar": None, "freerouting": None, "polish": None}
+    routing_stage: dict[str, Any] = {
+        "strategy": eff_strategy,
+        "corridor": None,
+        "astar": None,
+        "freerouting": None,
+        "astar_fallback": None,
+        "polish": None,
+    }
     if eff_strategy == "skip":
         routing_stage["status"] = "skipped"
         return routing_stage, freerouting_skipped
@@ -624,61 +785,45 @@ def _stage_route(
         write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["corridor"] = cor_report
 
-    run_astar = eff_strategy == "astar" or (eff_strategy == "auto" and not check_pcb_connectivity(pcb_root)["all_connected"])
-    if run_astar:
-        astar_cfg = routing_cfg.get("astar") if isinstance(routing_cfg.get("astar"), dict) else {}
-        is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
+    astar_cfg = routing_cfg.get("astar") if isinstance(routing_cfg.get("astar"), dict) else {}
+    hybrid_cfg = routing_cfg.get("hybrid") if isinstance(routing_cfg.get("hybrid"), dict) else {}
+    is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
+    if eff_strategy in ("astar", "hybrid") or (eff_strategy == "auto" and not check_pcb_connectivity(pcb_root)["all_connected"]):
+        is_hybrid = eff_strategy == "hybrid"
         astar_report = route_pcb_astar(
-            pcb_root,
-            rules,
-            contract=eff_contract,
-            grid_mm=astar_cfg.get("grid_mm"),
-            lock_mode=str(astar_cfg.get("lock_mode") or "none"),
-            forbid_diff_vias=eff_forbid_diff_vias,
-            skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
-            max_expansions=astar_cfg.get("max_expansions"),
-            allowed_layers=["B.Cu"] if is_diy_single else None,
-            allow_vias=False if is_diy_single else None,
+            pcb_root, rules, contract=eff_contract, grid_mm=astar_cfg.get("grid_mm"),
+            lock_mode="all" if is_hybrid else str(astar_cfg.get("lock_mode") or "none"),
+            forbid_diff_vias=eff_forbid_diff_vias, skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
+            max_expansions=astar_cfg.get("max_expansions"), allowed_layers=["B.Cu"] if is_diy_single else None,
+            allow_vias=False if is_diy_single else None, critical_only=is_hybrid,
+            lock_classes=hybrid_cfg.get("lock_classes") if is_hybrid else None,
         )
         write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["astar"] = astar_report
 
-    need_freerouting = eff_strategy in ("freerouting", "hybrid")
-    if need_freerouting:
-        fr_env = route_freerouting.check_freerouting_env(explicit_java=java_exe, explicit_jar=jar_path)
-        dsn_path, ses_path = pcb_path.with_suffix(".dsn"), pcb_path.with_suffix(".ses")
-        if fr_env["ready"]:
-            fr_json = reports_dir / "freerouting_report.json"
-            fr_cmd = [
-                sys.executable, str(SCRIPT_DIR / "route_freerouting.py"), "--pcb", str(pcb_path),
-                "--spec", str(spec_path), "--dsn", str(dsn_path), "--ses", str(ses_path),
-                "--no-polish", "--no-backup", "--out-json", str(fr_json),
-            ]
-            if has_corridor_specs or is_existing_pcb:
-                fr_cmd.append("--protect-existing")
-            if java_exe:
-                fr_cmd.extend(["--java", java_exe])
-            if jar_path:
-                fr_cmd.extend(["--jar", jar_path])
-            fr_proc = _run_subprocess(fr_cmd)
-            fr_data = json.loads(fr_json.read_text(encoding="utf-8")) if fr_json.is_file() else {}
-            routing_stage["freerouting"] = {
-                "status": "passed" if fr_proc.returncode == 0 else "failed",
-                "returncode": fr_proc.returncode,
-                "detail": fr_data or (fr_proc.stderr or fr_proc.stdout).strip(),
-            }
-        else:
-            dsn_text, dsn_meta = export_pcb_to_dsn(pcb_root, pcb_path=pcb_path, contract=eff_contract, protect_existing=bool(has_corridor_specs or is_existing_pcb))
-            write_utf8_no_bom(dsn_path, dsn_text)
-            freerouting_skipped = True
-            routing_stage["freerouting"] = {
-                "status": "skipped_missing_tool", "dsn_path": str(dsn_path), "dsn_meta": dsn_meta, "missing_reasons": fr_env["missing_reasons"],
-            }
+    plane_nets = set((routing_stage["astar"] or {}).get("plane_nets_via_only") or ())
+    if eff_strategy in ("freerouting", "hybrid"):
+        routing_stage["freerouting"], freerouting_skipped = _execute_freerouting_step(
+            eff_strategy=eff_strategy, spec_path=spec_path, pcb_path=pcb_path, pcb_root=pcb_root,
+            reports_dir=reports_dir, eff_contract=eff_contract, routing_cfg=routing_cfg,
+            has_corridor_specs=has_corridor_specs, is_existing_pcb=is_existing_pcb, plane_nets=plane_nets,
+            java_exe=java_exe, jar_path=jar_path,
+        )
+
+    if eff_strategy == "hybrid":
+        routing_stage["astar_fallback"] = _execute_hybrid_fallback(
+            pcb_path=pcb_path, rules=rules, eff_contract=eff_contract, astar_cfg=astar_cfg,
+            plane_nets=plane_nets, eff_forbid_diff_vias=eff_forbid_diff_vias, is_diy_single=is_diy_single,
+        )
 
     if polish_enabled and (routing_stage["astar"] is None or routing_stage["freerouting"] is not None):
         pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-        polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True)
-        if polish_summary["splits_performed"] > 0 or polish_summary["bends_chamfered"] > 0:
+        polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True, rules=rules)
+        if (
+            polish_summary["splits_performed"] > 0
+            or polish_summary["bends_chamfered"] > 0
+            or polish_summary["segments_after"] != polish_summary["segments_before"]
+        ):
             write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["polish"] = polish_summary
 
@@ -737,6 +882,103 @@ def _stage_refill_and_recover(
     return _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
 
 
+def _stage_preview(
+    *,
+    pcb_path: Path,
+    sch_path: Path,
+    reports_dir: Path,
+    kicad_cli: str | None,
+    skip_preview: bool,
+) -> dict[str, Any]:
+    """Non-fatal visual preview export: top/bottom PCB PNG renders + schematic SVG."""
+    if skip_preview:
+        return {
+            "status": "skipped",
+            "reason": "skip_preview enabled",
+            "pcb_top_png": None,
+            "pcb_bottom_png": None,
+            "sch_svg": None,
+            "warnings": [],
+        }
+    if not kicad_cli:
+        return {
+            "status": "skipped_no_kicad_cli",
+            "reason": "kicad-cli unavailable",
+            "pcb_top_png": None,
+            "pcb_bottom_png": None,
+            "sch_svg": None,
+            "warnings": [],
+        }
+
+    top_png = reports_dir / "preview_pcb_top.png"
+    bot_png = reports_dir / "preview_pcb_bottom.png"
+    sch_svg = reports_dir / "preview_sch.svg"
+    warnings: list[str] = []
+    attempted = 2 + (1 if sch_path.is_file() else 0)
+    succeeded = 0
+
+    def _render_side(side: str, out_file: Path) -> tuple[str | None, str | None]:
+        out_file.unlink(missing_ok=True)
+        proc = _run_subprocess(
+            [
+                kicad_cli, "pcb", "render",
+                "--side", side,
+                "-w", "1600", "-h", "1000",
+                "--background", "opaque",
+                "-o", str(out_file),
+                str(pcb_path),
+            ],
+            timeout=90.0,
+        )
+        if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
+            return str(out_file), None
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return None, f"PCB {side} render failed: {detail}"
+
+    def _export_sch_svg() -> tuple[str | None, str | None]:
+        if not sch_path.is_file():
+            return None, None
+        sch_svg.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="kicad_sch_svg_") as tmp_dir:
+            proc = _run_subprocess(
+                [kicad_cli, "sch", "export", "svg", "-o", tmp_dir, str(sch_path)],
+                timeout=60.0,
+            )
+            tmp_root = Path(tmp_dir)
+            cand = tmp_root / f"{sch_path.stem}.svg"
+            if not cand.is_file():
+                svgs = sorted(tmp_root.glob("*.svg"))
+                cand = svgs[0] if svgs else cand
+            if proc.returncode == 0 and cand.is_file() and cand.stat().st_size > 0:
+                shutil.copyfile(cand, sch_svg)
+                return str(sch_svg), None
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return None, f"Schematic SVG export failed: {detail}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        fut_top = pool.submit(_render_side, "top", top_png)
+        fut_bot = pool.submit(_render_side, "bottom", bot_png)
+        fut_sch = pool.submit(_export_sch_svg)
+        top_out, top_warn = fut_top.result()
+        bot_out, bot_warn = fut_bot.result()
+        sch_out, sch_warn = fut_sch.result()
+
+    for res_path, warn in ((top_out, top_warn), (bot_out, bot_warn), (sch_out, sch_warn)):
+        if res_path is not None:
+            succeeded += 1
+        if warn:
+            warnings.append(warn)
+
+    status = "passed" if succeeded == attempted else ("partial" if succeeded > 0 else "failed")
+    return {
+        "status": status,
+        "pcb_top_png": top_out,
+        "pcb_bottom_png": bot_out,
+        "sch_svg": sch_out,
+        "warnings": warnings,
+    }
+
+
 def _stage_export(
     *,
     export_dir: Path | None,
@@ -759,14 +1001,22 @@ def _stage_export(
             "reason": "Export blocked because not all 4 Iron Laws passed (pass --export-anyway to force).",
         }, []
     if kicad_cli:
+        pack_info: dict[str, Any] = {}
         export_errors = kicad_gate.export_artifacts(
-            kicad_cli, sch_path if sch_path.is_file() else None, pcb_path, fab_mode, export_dir, spec_path=spec_path
+            kicad_cli,
+            sch_path if sch_path.is_file() else None,
+            pcb_path,
+            fab_mode,
+            export_dir,
+            spec_path=spec_path,
+            out_pack_info=pack_info,
         )
         manifest = {
             "export_dir": str(export_dir),
             "kicad_cli_used": True,
             "errors": export_errors,
             "files": sorted(str(p.relative_to(export_dir)) for p in export_dir.rglob("*") if p.is_file()),
+            "fab_pack": pack_info or None,
         }
         return manifest, {"status": "failed" if export_errors else "passed", **manifest}, export_errors
     pack_info = build_fab_pack(
@@ -774,6 +1024,47 @@ def _stage_export(
     )
     manifest = {"export_dir": str(export_dir), "kicad_cli_used": False, "errors": [], "fab_pack": pack_info}
     return manifest, {"status": "passed", **manifest}, []
+
+
+def _finalize_pipeline_report(
+    *,
+    contract: dict[str, Any],
+    fab_mode: str,
+    spec_path: Path,
+    out_dir: Path,
+    sch_path: Path,
+    pcb_path: Path,
+    pro_path: Path,
+    dru_path: Path,
+    final_report_path: Path,
+    stages: dict[str, Any],
+    iron_laws: dict[str, Any],
+    deep_res: dict[str, Any] | None,
+    refill_stage: dict[str, Any],
+    v_res: dict[str, Any],
+    repair_suggestions: list[dict[str, Any]],
+    exports_manifest: dict[str, Any] | None,
+    export_errors: list[str],
+    preview_stage: dict[str, Any],
+    skip_kicad_cli: bool,
+    t0: float,
+) -> tuple[int, dict[str, Any]]:
+    payload: dict[str, Any] = {
+        "schema_version": "1.0", "project": contract["project"], "project_stem": contract["project_stem"], "mode": fab_mode,
+        "spec": str(spec_path), "out_dir": str(out_dir),
+        "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
+        "previews": {
+            "pcb_top_png": preview_stage.get("pcb_top_png"),
+            "pcb_bottom_png": preview_stage.get("pcb_bottom_png"),
+            "sch_svg": preview_stage.get("sch_svg"),
+        },
+        "stages": stages, "iron_laws": iron_laws,
+        "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
+        "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
+    }
+    write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
+    exit_code = 1 if export_errors else (0 if (iron_laws["all_passed"] or (skip_kicad_cli and iron_laws["status"] == "partial_no_kicad")) else 1)
+    return exit_code, payload
 
 
 def run_pipeline(
@@ -797,6 +1088,7 @@ def run_pipeline(
     si_strict: bool = False,
     forbid_diff_vias: bool = False,
     skip_kicad_cli: bool = False,
+    skip_preview: bool = False,
     export_dir: Path | None = None,
     export_anyway: bool = False,
     report_path: Path | None = None,
@@ -807,29 +1099,24 @@ def run_pipeline(
     """Run the full closed-loop KiCad design pipeline and return `(exit_code, report_dict)`."""
     t0 = time.monotonic()
     spec_path, out_dir = spec_path.resolve(), out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
     reports_dir = out_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     final_report_path = report_path.resolve() if report_path else (reports_dir / "pipeline_report.json")
 
-    raw_data = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    contract = validate_and_normalize_contract(raw_data, default_project=spec_path.stem, base_dir=spec_path.parent)
+    contract = validate_and_normalize_contract(json.loads(spec_path.read_text(encoding="utf-8-sig")), default_project=spec_path.stem, base_dir=spec_path.parent)
     fab_mode = _infer_fab_mode(contract, mode)
     eff_contract = _effective_contract_for_fab(contract, fab_mode)
     stem = contract["project_stem"]
     sch_path, pcb_path = out_dir / f"{stem}.kicad_sch", out_dir / f"{stem}.kicad_pcb"
-
     stages: dict[str, Any] = {}
     pre_stage, deep_res, fail_payload = _stage_preflight(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
         final_report_path=final_report_path, skip_deep_validate=skip_deep_validate, strict_validate=strict_validate,
-        require_routed=require_routed, si_strict=si_strict, footprints_dirs=footprints_dirs,
-        symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, t0=t0,
+        require_routed=require_routed, si_strict=si_strict, footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, t0=t0,
     )
     stages["validate_deep"] = pre_stage
     if fail_payload is not None:
         return 1, fail_payload
-
     fab_rules, stages["fab_rules"] = _stage_rules(eff_contract)
     sync_res = _stage_sync(
         spec_path=spec_path, pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, eff_contract=eff_contract,
@@ -838,16 +1125,13 @@ def run_pipeline(
     )
     sch_path, pro_path, dru_path = sync_res["sch_path"], sync_res["pro_path"], sync_res["dru_path"]
     stages["project_sync"] = sync_res["stage_meta"]
-
     stages["placement"] = _stage_place(
         spec_path=spec_path, pcb_path=pcb_path, reports_dir=reports_dir, eff_contract=eff_contract, fab_mode=fab_mode,
-        is_existing_pcb=sync_res["is_existing_pcb"], skip_placement=skip_placement, reoptimize_placement=reoptimize_placement,
-        placement_mode=placement_mode, seed=seed,
+        is_existing_pcb=sync_res["is_existing_pcb"], skip_placement=skip_placement, reoptimize_placement=reoptimize_placement, placement_mode=placement_mode, seed=seed,
     )
     stages["routing"], freerouting_skipped = _stage_route(
-        spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
-        eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"],
-        routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
+        spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir, eff_contract=eff_contract,
+        fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"], routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
     )
     kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
     refill_stage = _stage_refill_and_recover(
@@ -884,18 +1168,18 @@ def run_pipeline(
     )
     if export_stage is not None:
         stages["export"] = export_stage
-
-    payload: dict[str, Any] = {
-        "schema_version": "1.0", "project": contract["project"], "project_stem": stem, "mode": fab_mode,
-        "spec": str(spec_path), "out_dir": str(out_dir),
-        "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
-        "stages": stages, "iron_laws": iron_laws,
-        "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
-        "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
-    }
-    write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
-    exit_code = 1 if export_errors else (0 if (iron_laws["all_passed"] or (skip_kicad_cli and iron_laws["status"] == "partial_no_kicad")) else 1)
-    return exit_code, payload
+    preview_stage = _stage_preview(
+        pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir,
+        kicad_cli=v_res["kicad_cli"], skip_preview=skip_preview,
+    )
+    stages["preview"] = preview_stage
+    return _finalize_pipeline_report(
+        contract=contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
+        pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, final_report_path=final_report_path,
+        stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
+        repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,
+        preview_stage=preview_stage, skip_kicad_cli=skip_kicad_cli, t0=t0,
+    )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -926,6 +1210,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--si-strict", action="store_true", help="Fail Iron Law #4 on any unwaived SI/EMC warning")
     parser.add_argument("--forbid-diff-vias", action="store_true", help="Enable SI-006 diff-pair via check")
     parser.add_argument("--skip-kicad-cli", action="store_true", help="Run offline AST/SI checks only without calling kicad-cli")
+    parser.add_argument("--skip-preview", action="store_true", help="Skip automatic top/bottom PCB PNG and schematic SVG preview renders")
     parser.add_argument("--export-dir", default=None, help="Optional directory for lightweight JLCPCB or DIY fab pack")
     parser.add_argument("--export-anyway", action="store_true", help="Export fab pack even if Iron Laws did not all pass")
     parser.add_argument("--report", default=None, help="Optional path for pipeline_report.json (default <out-dir>/reports/pipeline_report.json)")
@@ -966,6 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
             si_strict=bool(args.si_strict),
             forbid_diff_vias=bool(args.forbid_diff_vias),
             skip_kicad_cli=bool(args.skip_kicad_cli),
+            skip_preview=bool(args.skip_preview),
             export_dir=Path(args.export_dir) if args.export_dir else None,
             export_anyway=bool(args.export_anyway),
             report_path=Path(args.report) if args.report else None,

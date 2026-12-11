@@ -4,11 +4,20 @@
 from __future__ import annotations
 
 import glob
+import re
 import shutil
-import subprocess  # nosec B404 - invokes kicad-cli --help with explicit list args (shell=False)
+import subprocess  # nosec B404 - invokes kicad-cli with explicit list args (shell=False)
 from pathlib import Path
+from typing import Any
 
 _DRC_REFILL_FLAG_CACHE: dict[str, str | None] = {}
+_KICAD_VERSION_CACHE: dict[str, tuple[int, int, int] | None] = {}
+
+
+def _version_sort_key(path_str: str) -> tuple[tuple[int, ...], str]:
+    """Sort paths so higher numeric versions (e.g., 10.0 > 9.0) sort first when reversed."""
+    nums = tuple(int(tok) for tok in re.findall(r"\d+", path_str))
+    return (nums, path_str)
 
 
 def find_kicad_cli() -> str | None:
@@ -30,7 +39,7 @@ def find_kicad_cli() -> str | None:
         r"C:\Users\*\AppData\Local\Programs\KiCad\*\bin\kicad-cli.exe",
     ]
     for pat in patterns:
-        matches = sorted(glob.glob(pat), reverse=True)
+        matches = sorted(glob.glob(pat), key=_version_sort_key, reverse=True)
         for cand in matches:
             if Path(cand).is_file():
                 return cand
@@ -48,7 +57,11 @@ def find_kicad_python(kicad_cli: str | None = None) -> str | None:
         # macOS bundle layout: KiCad.app/Contents/MacOS/kicad-cli -> Frameworks/Python.framework/...
         frameworks_dir = cli_dir.parent / "Frameworks"
         if frameworks_dir.is_dir():
-            for cand in sorted(frameworks_dir.glob("Python.framework/Versions/*/bin/python3"), reverse=True):
+            for cand in sorted(
+                frameworks_dir.glob("Python.framework/Versions/*/bin/python3"),
+                key=lambda p: _version_sort_key(str(p)),
+                reverse=True,
+            ):
                 if cand.is_file():
                     return str(cand)
 
@@ -59,11 +72,75 @@ def find_kicad_python(kicad_cli: str | None = None) -> str | None:
         "/Applications/KiCad*/KiCad.app/Contents/Frameworks/Python.framework/Versions/*/bin/python3",
     ]
     for pat in patterns:
-        matches = sorted(glob.glob(pat), reverse=True)
+        matches = sorted(glob.glob(pat), key=_version_sort_key, reverse=True)
         for cand in matches:
             if Path(cand).is_file():
                 return cand
     return None
+
+
+def detect_kicad_version(kicad_cli: str | None = None) -> tuple[int, int, int] | None:
+    """Parse (major, minor, patch) from `kicad-cli --version` (cached)."""
+    cli = kicad_cli if kicad_cli is not None else find_kicad_cli()
+    if not cli:
+        return None
+    if cli in _KICAD_VERSION_CACHE:
+        return _KICAD_VERSION_CACHE[cli]
+    ver: tuple[int, int, int] | None = None
+    try:
+        proc = subprocess.run(  # nosec B603 - explicit list args, shell=False
+            [cli, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15.0,
+        )
+        out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        matches = re.findall(r"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?(?!\d)", out)
+        # kicad-cli prints version on the last non-empty line; prefer matches with plausible KiCad major >= 6
+        for m in reversed(matches):
+            maj = int(m[0])
+            if 6 <= maj <= 99:
+                ver = (maj, int(m[1]), int(m[2] or 0))
+                break
+    except (OSError, subprocess.SubprocessError):
+        ver = None
+    _KICAD_VERSION_CACHE[cli] = ver
+    return ver
+
+
+def kicad_format_profile(major: int | None = None) -> dict[str, Any]:
+    """Return native KiCad file format header & setup profile for KiCad 8/9/10.
+
+    Defaults to KiCad 10 when no local `kicad-cli` is detected so freshly scaffolded
+    boards open natively on KiCad 10 without legacy migration dialogs.
+    """
+    if major is None:
+        detected = detect_kicad_version()
+        major = detected[0] if detected is not None else 10
+    if major >= 10:
+        return {
+            "major": major,
+            "pcb_version": 20260206,
+            "sch_version": 20260306,
+            "generator_version": "10.0",
+            "tenting_style": "k10",
+        }
+    if major == 9:
+        return {
+            "major": 9,
+            "pcb_version": 20241229,
+            "sch_version": 20250114,
+            "generator_version": "9.0",
+            "tenting_style": "k9",
+        }
+    return {
+        "major": 8,
+        "pcb_version": 20240108,
+        "sch_version": 20231120,
+        "generator_version": "8.0",
+        "tenting_style": "none",
+    }
 
 
 def detect_drc_refill_flag(kicad_cli: str) -> str | None:

@@ -13,6 +13,8 @@ if __package__ == "scripts._routing":
     from .._sexp import QuotedStr, find_all_sub, find_sub
     from .common import (
         RoutingRules,
+        detect_pad_fanout_clearance,
+        extract_pcb_pours,
         extract_routing_context,
         make_segment_node,
         make_via_node,
@@ -23,6 +25,8 @@ else:
     from _sexp import QuotedStr, find_all_sub, find_sub
     from _routing.common import (
         RoutingRules,
+        detect_pad_fanout_clearance,
+        extract_pcb_pours,
         extract_routing_context,
         make_segment_node,
         make_via_node,
@@ -66,11 +70,13 @@ _QUOTED_FIRST_ARG_TAGS = frozenset(
         "place",
         "image",
         "padstack",
+        "plane",
         "use_via",
         "net",
     }
 )
-_QUOTED_ALL_STR_TAGS = frozenset({"class"})
+_QUOTED_ALL_STR_TAGS = frozenset({"class", "classes", "use_net"})
+_DIFF_CLASS_NAMES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
 
 
 class _RawSpecctraToken(str):
@@ -495,12 +501,39 @@ def export_pcb_to_dsn(
     def_via_size, def_via_drill = rules.via_spec("")
     def_via_ps = _ensure_via_padstack(def_via_size, def_via_drill)
 
+    # Identify single-net inner copper pours for Specctra (type power) + (plane ...) export.
+    # Split planes (>1 distinct net on the same inner layer) remain (type signal) for safety.
+    inner_pours_by_layer: dict[str, list[dict[str, Any]]] = {}
+    for _, pour_meta in extract_pcb_pours(pcb_root, ctx["nets"]["id_to_name"]):
+        p_layer = str(pour_meta.get("layer") or "").strip()
+        p_net = str(pour_meta.get("net") or "").strip()
+        if p_net and p_layer in copper_layers and p_layer not in ("F.Cu", "B.Cu"):
+            inner_pours_by_layer.setdefault(p_layer, []).append(pour_meta)
+
+    power_plane_layers: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    for p_layer, p_list in inner_pours_by_layer.items():
+        distinct_nets = sorted({str(p["net"]) for p in p_list if p.get("net")})
+        if len(distinct_nets) == 1:
+            power_plane_layers[p_layer] = (distinct_nets[0], p_list)
+
     # 1. Structure
     structure_node: list[Any] = ["structure"]
     for idx, lname in enumerate(copper_layers):
-        structure_node.append(
-            ["layer", QuotedStr(lname), ["type", "signal"], ["property", ["index", idx]]]
-        )
+        if lname in power_plane_layers and not single_sided:
+            p_net = power_plane_layers[lname][0]
+            structure_node.append(
+                [
+                    "layer",
+                    QuotedStr(lname),
+                    ["type", "power"],
+                    ["use_net", QuotedStr(p_net)],
+                    ["property", ["index", idx]],
+                ]
+            )
+        else:
+            structure_node.append(
+                ["layer", QuotedStr(lname), ["type", "signal"], ["property", ["index", idx]]]
+            )
     structure_node.append(["boundary", ["path", "pcb", 0, *boundary_coords]])
 
     keepout_count = 0
@@ -521,7 +554,7 @@ def export_pcb_to_dsn(
                 keepout_count += 1
     else:
         for ly in sorted(rules.disallowed_track_layers):
-            if ly in copper_layers:
+            if ly in copper_layers and ly not in power_plane_layers:
                 structure_node.append(
                     ["keepout", QuotedStr(""), ["polygon", QuotedStr(ly), 0, *boundary_coords]]
                 )
@@ -535,7 +568,7 @@ def export_pcb_to_dsn(
         zlayers = _expand_layers(list(zone.get("layers") or ()), copper_layers)
         zname = str(zone.get("name") or "")
         for ly in zlayers:
-            if zone.get("disallow_tracks"):
+            if zone.get("disallow_tracks") and (single_sided or ly not in power_plane_layers):
                 structure_node.append(["keepout", QuotedStr(zname), ["polygon", QuotedStr(ly), 0, *zflat]])
                 keepout_count += 1
             if zone.get("disallow_vias"):
@@ -543,6 +576,8 @@ def export_pcb_to_dsn(
                 keepout_count += 1
 
     npth_count = 0
+    # Inflate NPTH keepout radius so FreeRouting's default copper clearance clears KiCad's 0.25 mm hole_clearance.
+    npth_hole_pad_mm = 0.16
     for idx_npth, pad in enumerate(ctx["pads"]):
         if not pad.get("is_npth"):
             continue
@@ -553,23 +588,50 @@ def export_pcb_to_dsn(
         )
         if r_mm <= 0.0:
             continue
+        r_eff = r_mm + npth_hole_pad_mm
         px, py = float(pad["x_mm"]), float(pad["y_mm"])
         circle_pts = [
             (
-                px + r_mm * math.cos(2.0 * math.pi * k / 16.0),
-                py + r_mm * math.sin(2.0 * math.pi * k / 16.0),
+                px + r_eff * math.cos(2.0 * math.pi * k / 16.0),
+                py + r_eff * math.sin(2.0 * math.pi * k / 16.0),
             )
             for k in range(16)
         ]
         cflat = _poly_mm_to_flat_dsn(circle_pts, close=True)
         ko_name = f"{pad.get('ref') or 'HOLE'}_NPTH_{pad.get('num') or idx_npth + 1}"
         for ly in copper_layers:
+            if not single_sided and ly in power_plane_layers:
+                continue
             structure_node.append(["keepout", QuotedStr(ko_name), ["polygon", QuotedStr(ly), 0, *cflat]])
             keepout_count += 1
         npth_count += 1
 
+    planes_exported = 0
+    if not single_sided:
+        for ly in copper_layers:
+            if ly not in power_plane_layers:
+                continue
+            p_net, p_list = power_plane_layers[ly]
+            for pour in p_list:
+                poly_list = pour.get("filled_polygons") or (
+                    [pour["points_mm"]] if len(pour.get("points_mm") or ()) >= 3 else []
+                )
+                for pts in poly_list:
+                    if len(pts) < 3:
+                        continue
+                    pts_mm = [(float(pt[0]), float(pt[1])) for pt in pts]
+                    pflat = _poly_mm_to_flat_dsn(pts_mm, close=True)
+                    structure_node.append(
+                        ["plane", QuotedStr(p_net), ["polygon", QuotedStr(ly), 0, *pflat]]
+                    )
+                    planes_exported += 1
+
+    pad_fanout_clr = detect_pad_fanout_clearance(rules)
+    def_c_mm = rules.clearance_mm("")
+    if pad_fanout_clr is not None:
+        def_c_mm = min(def_c_mm, pad_fanout_clr)
     def_w_u = max(1, _mm_to_u(rules.track_width_mm("")))
-    def_c_u = max(1, _mm_to_u(rules.clearance_mm("")))
+    def_c_u = max(1, _mm_to_u(def_c_mm))
     structure_node.append(["via", QuotedStr(def_via_ps)])
     structure_node.append(["rule", ["width", def_w_u], ["clearance", def_c_u]])
 
@@ -714,10 +776,11 @@ def export_pcb_to_dsn(
             vias_routed += 1
 
     # 4. Network & Classes
+    plane_nets_set = {p_net for p_net, _ in power_plane_layers.values()} if not single_sided else set()
     exported_nets: list[str] = []
     seen_nets: set[str] = set()
     ordered_candidates = [n for n in ctx["nets"]["name_to_id"].keys() if n]
-    for n in sorted(set(net_pins.keys()) | wiring_nets):
+    for n in sorted(set(net_pins.keys()) | wiring_nets | plane_nets_set):
         if n and n not in seen_nets and n not in ordered_candidates:
             ordered_candidates.append(n)
 
@@ -725,7 +788,12 @@ def export_pcb_to_dsn(
         if not nname or nname in seen_nets:
             continue
         pins = net_pins.get(nname, [])
-        if len(pins) >= 2 or (len(pins) >= 1 and nname in existing_copper_nets) or (nname in wiring_nets):
+        if (
+            len(pins) >= 2
+            or (len(pins) >= 1 and nname in existing_copper_nets)
+            or (nname in wiring_nets)
+            or (nname in plane_nets_set)
+        ):
             exported_nets.append(nname)
             seen_nets.add(nname)
 
@@ -743,24 +811,80 @@ def export_pcb_to_dsn(
         nc_name = explicit[0] if explicit else "Default"
         class_groups.setdefault(nc_name, []).append(nname)
 
+    class_base_clr: dict[str, float] = {}
     for nc_name, nc_nets in class_groups.items():
         w_mm = max(rules.track_width_mm(n) for n in nc_nets)
-        c_mm = max(rules.clearance_mm(n) for n in nc_nets)
+        raw_c_mm = max(rules.clearance_mm(n) for n in nc_nets)
         v_sizes_drills = [rules.via_spec(n) for n in nc_nets]
         v_sz = max(sz for sz, _ in v_sizes_drills)
         v_dr = max(dr for _, dr in v_sizes_drills)
         if v_sz <= v_dr:
             v_sz = _rf(v_dr + 0.3)
         via_ps = _ensure_via_padstack(v_sz, v_dr)
+
+        if pad_fanout_clr is not None:
+            base_c_mm = min(raw_c_mm, pad_fanout_clr)
+            rule_node: list[Any] = [
+                "rule",
+                ["width", max(1, _mm_to_u(w_mm))],
+                ["clearance", max(1, _mm_to_u(base_c_mm))],
+            ]
+            if nc_name.upper() not in _DIFF_CLASS_NAMES and raw_c_mm > base_c_mm + 1e-6:
+                rule_node.append(
+                    ["clearance", max(1, _mm_to_u(raw_c_mm)), ["type", "wire_wire", "wire_via", "via_via"]]
+                )
+            class_base_clr[nc_name] = base_c_mm
+        else:
+            rule_node = [
+                "rule",
+                ["width", max(1, _mm_to_u(w_mm))],
+                ["clearance", max(1, _mm_to_u(raw_c_mm))],
+            ]
+            class_base_clr[nc_name] = raw_c_mm
+
         network_node.append(
             [
                 "class",
                 QuotedStr(nc_name),
                 *[QuotedStr(n) for n in nc_nets],
                 ["circuit", ["use_via", QuotedStr(via_ps)]],
-                ["rule", ["width", max(1, _mm_to_u(w_mm))], ["clearance", max(1, _mm_to_u(c_mm))]],
+                rule_node,
             ]
         )
+
+    class_class_count = 0
+    sorted_classes = sorted(class_groups.keys())
+    for idx_a in range(len(sorted_classes)):
+        cls_a = sorted_classes[idx_a]
+        nets_a = class_groups[cls_a]
+        for idx_b in range(idx_a + 1, len(sorted_classes)):
+            cls_b = sorted_classes[idx_b]
+            nets_b = class_groups[cls_b]
+            pair_c_mm = max(rules.clearance_mm(na, nb) for na in nets_a for nb in nets_b)
+            if pad_fanout_clr is not None:
+                if pair_c_mm > pad_fanout_clr + 1e-6:
+                    network_node.append(
+                        [
+                            "class_class",
+                            ["classes", QuotedStr(cls_a), QuotedStr(cls_b)],
+                            [
+                                "rule",
+                                ["clearance", max(1, _mm_to_u(pair_c_mm)), ["type", "wire_wire", "wire_via", "via_via"]],
+                            ],
+                        ]
+                    )
+                    class_class_count += 1
+            else:
+                base_pair = max(class_base_clr[cls_a], class_base_clr[cls_b])
+                if pair_c_mm > base_pair + 1e-6:
+                    network_node.append(
+                        [
+                            "class_class",
+                            ["classes", QuotedStr(cls_a), QuotedStr(cls_b)],
+                            ["rule", ["clearance", max(1, _mm_to_u(pair_c_mm))]],
+                        ]
+                    )
+                    class_class_count += 1
 
     library_node: list[Any] = ["library", *image_nodes, *padstack_nodes]
     pcb_name = pcb_path.name if pcb_path is not None else "board.kicad_pcb"
@@ -794,6 +918,9 @@ def export_pcb_to_dsn(
         "nets_exported": len(exported_nets),
         "net_names": exported_nets,
         "classes_exported": len(class_groups),
+        "class_class_rules_exported": class_class_count,
+        "planes_exported": planes_exported,
+        "power_plane_layers": sorted(power_plane_layers.keys()) if not single_sided else [],
         "keepouts_exported": keepout_count,
         "npth_keepouts": npth_count,
         "wires_exported": wires_protected + wires_routed,
@@ -926,6 +1053,62 @@ def _matches_locked_via(
     return False
 
 
+def _calibrate_ses_multiplier(
+    ses_ast: list,
+    ctx: dict[str, Any],
+    unit: str,
+    mult: float,
+) -> float:
+    """Detect and correct FreeRouting 2.6.x `SesNumbers.sessionScale` resolution over-scaling.
+
+    FreeRouting 2.6.0 divides `.ses` coordinates by `communication.resolution` while still
+    emitting the unscaled `(resolution <unit> <mult>)` header (e.g. writing 10x values under
+    `(resolution um 10)`). Calibrating `(place ...)` coordinates against PCB footprints detects
+    an exact integer factor (`k >= 2`) cleanly without affecting compliant `.ses` files.
+    """
+    placement_node = find_sub(ses_ast, "placement")
+    if placement_node is None:
+        return mult
+    fp_xy = {
+        str(fp["ref"]): (float(fp["x_mm"]), float(fp["y_mm"]))
+        for fp in (ctx.get("footprints") or ())
+        if fp.get("ref")
+    }
+    if not fp_xy:
+        return mult
+
+    ratios: list[float] = []
+    for comp in find_all_sub(placement_node, "component"):
+        for place in find_all_sub(comp, "place"):
+            if len(place) < 4:
+                continue
+            ref = str(place[1])
+            if ref not in fp_xy:
+                continue
+            ok_x, xv = _is_finite_float(place[2])
+            ok_y, yv = _is_finite_float(place[3])
+            if not (ok_x and ok_y):
+                continue
+            fx, fy = fp_xy[ref]
+            if abs(fx) >= 1.0:
+                sx_mm = specctra_to_mm(xv, unit, mult)
+                if abs(sx_mm) > 0.0:
+                    ratios.append(abs(sx_mm / fx))
+            if abs(fy) >= 1.0:
+                sy_mm = -specctra_to_mm(yv, unit, mult)
+                if abs(sy_mm) > 0.0:
+                    ratios.append(abs(sy_mm / fy))
+    if not ratios:
+        return mult
+    ratios.sort()
+    med = ratios[len(ratios) // 2]
+    if med > 1.5:
+        k = int(round(med))
+        if k >= 2 and all(abs(r - k) <= 0.02 * k for r in ratios):
+            return float(mult) * float(k)
+    return mult
+
+
 def import_ses_into_pcb(
     pcb_root: list,
     ses_text: str,
@@ -953,6 +1136,7 @@ def import_ses_into_pcb(
         unit, mult = "um", 10.0
 
     ctx = extract_routing_context(pcb_root)
+    mult = _calibrate_ses_multiplier(ses_ast, ctx, unit, mult)
     name_to_id: dict[str, int] = ctx["nets"]["name_to_id"]
     copper_layers: list[str] = ctx["copper_layers"] or ["F.Cu", "B.Cu"]
     default_via_layers = (
@@ -1021,7 +1205,7 @@ def import_ses_into_pcb(
                 p1, p2 = pts_mm[k], pts_mm[k + 1]
                 if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 1e-4:
                     continue
-                if keep_locked and is_protected and _matches_locked_segment(
+                if keep_locked and _matches_locked_segment(
                     layer, net_id, p1, p2, locked_segments
                 ):
                     continue
@@ -1052,7 +1236,7 @@ def import_ses_into_pcb(
             vtype = str(type_sub[1]).lower() if type_sub and len(type_sub) >= 2 else ""
             is_protected = vtype in ("protect", "fix")
 
-            if keep_locked and is_protected and _matches_locked_via(
+            if keep_locked and _matches_locked_via(
                 net_id, (vx_mm, vy_mm), locked_vias
             ):
                 continue
@@ -1096,6 +1280,7 @@ def import_ses_into_pcb(
         "nets_imported": len(imported_nets),
         "segments_added": segments_added,
         "vias_added": vias_added,
+        "locked_total_before": len(locked_segments) + len(locked_vias),
         "locked_preserved": locked_preserved,
         "unlocked_replaced": unlocked_replaced,
         "unknown_nets": unknown_nets,

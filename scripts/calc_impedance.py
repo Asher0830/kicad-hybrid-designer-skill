@@ -637,6 +637,16 @@ def _build_dru_snippet(
             ")",
         ]
     )
+    if w_pwr_ext > 0.25:
+        lines.extend(
+            [
+                "",
+                '(rule "Fine-Pitch Power Pad Neckdown"',
+                "  (condition \"A.NetClass == 'POWER' && (A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*')\")",
+                "  (constraint track_width (min 0.25mm))",
+                ")",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -664,10 +674,14 @@ def merge_dru_texts(base_dru: str | None, generated_dru: str) -> str:
             else:
                 merged_rules.append(form)
 
-    # KiCad DRU evaluates rules in file order (later overrides earlier); keep pad fanout exception last.
-    fanout_rules = [r for r in merged_rules if len(r) >= 2 and str(r[1]) == "Fine-Pitch Pad Fanout Clearance"]
-    other_rules = [r for r in merged_rules if not (len(r) >= 2 and str(r[1]) == "Fine-Pitch Pad Fanout Clearance")]
-    all_forms: list[list] = [["version", 1], *other_rules, *fanout_rules]
+    # KiCad DRU evaluates rules in file order (later overrides earlier); keep pad fanout & power neckdown exceptions last.
+    tail_order = ("Fine-Pitch Pad Fanout Clearance", "Fine-Pitch Power Pad Neckdown")
+    tail_set = set(tail_order)
+    other_rules = [r for r in merged_rules if not (len(r) >= 2 and str(r[1]) in tail_set)]
+    tail_rules: list[list] = []
+    for tname in tail_order:
+        tail_rules.extend(r for r in merged_rules if len(r) >= 2 and str(r[1]) == tname)
+    all_forms: list[list] = [["version", 1], *other_rules, *tail_rules]
     return dump_sexp_all(all_forms) + "\n"
 
 

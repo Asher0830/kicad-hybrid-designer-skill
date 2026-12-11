@@ -55,6 +55,20 @@ else:
     from _scaffold.contract import _rf
 
 _DEFAULT_BOARD_THICKNESS_MM = 1.6
+_IN_LAYER_RE = re.compile(r"^In(\d+)\.Cu$", re.IGNORECASE)
+
+
+def _copper_stackup_sort_key(entry: tuple[int, str], file_idx: int) -> tuple[int, int, int, int]:
+    """Order KiCad copper layers in physical top-to-bottom stackup order (KiCad 8/9/10 ID safe)."""
+    ordinal, name = entry
+    if name == "F.Cu":
+        return (0, 0, ordinal, file_idx)
+    m = _IN_LAYER_RE.match(name)
+    if m:
+        return (1, int(m.group(1)), ordinal, file_idx)
+    if name == "B.Cu":
+        return (2, 0, ordinal, file_idx)
+    return (1, 10000 + ordinal, ordinal, file_idx)
 _DRU_LEN_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(mm|mil|in|inch|um)?$", re.IGNORECASE)
 _DRU_UNIT_SCALE_MM: dict[str, float] = {
     "": 1.0,
@@ -315,6 +329,41 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
                 fp_pads.append(pad_dict)
                 all_pads.append(pad_dict)
 
+            crtyd_xs: list[float] = []
+            crtyd_ys: list[float] = []
+            for g_tag in ("fp_rect", "fp_line", "fp_poly"):
+                for g_node in find_all_sub(item, g_tag):
+                    g_layer_sub = find_sub(g_node, "layer")
+                    g_layer = str(g_layer_sub[1]) if g_layer_sub and len(g_layer_sub) >= 2 else ""
+                    if g_layer not in ("F.CrtYd", "B.CrtYd"):
+                        continue
+                    g_pts: list[tuple[float, float]] = []
+                    if g_tag in ("fp_rect", "fp_line"):
+                        s_xy = parse_xy(find_sub(g_node, "start"))
+                        e_xy = parse_xy(find_sub(g_node, "end"))
+                        if s_xy and e_xy:
+                            if g_tag == "fp_rect":
+                                g_pts = [(s_xy[0], s_xy[1]), (e_xy[0], s_xy[1]), (e_xy[0], e_xy[1]), (s_xy[0], e_xy[1])]
+                            else:
+                                g_pts = [s_xy, e_xy]
+                    else:
+                        g_pts = _extract_poly_pts(find_sub(g_node, "pts"), max_sagitta_mm=0.05)
+                    for lx_g, ly_g in g_pts:
+                        wx_g, wy_g = local_to_board_xy(lx_g, ly_g, fx, fy, fp_rot)
+                        crtyd_xs.append(wx_g)
+                        crtyd_ys.append(wy_g)
+            if crtyd_xs and crtyd_ys:
+                courtyard_bbox = [_rf(min(crtyd_xs)), _rf(min(crtyd_ys)), _rf(max(crtyd_xs)), _rf(max(crtyd_ys))]
+            elif fp_pads:
+                courtyard_bbox = [
+                    _rf(min(p["x_mm"] - 0.5 * p["size_w_mm"] for p in fp_pads) - 0.25),
+                    _rf(min(p["y_mm"] - 0.5 * p["size_h_mm"] for p in fp_pads) - 0.25),
+                    _rf(max(p["x_mm"] + 0.5 * p["size_w_mm"] for p in fp_pads) + 0.25),
+                    _rf(max(p["y_mm"] + 0.5 * p["size_h_mm"] for p in fp_pads) + 0.25),
+                ]
+            else:
+                courtyard_bbox = None
+
             footprints.append(
                 {
                     "ref": ref,
@@ -325,6 +374,7 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
                     "rot_deg": _rf(fp_rot),
                     "layer": fp_layer,
                     "locked": is_item_locked(item),
+                    "courtyard_bbox": courtyard_bbox,
                     "pads": fp_pads,
                 }
             )
@@ -452,7 +502,13 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
             if not rec["net"] and rec["net_id"] in id_to_name:
                 rec["net"] = id_to_name[rec["net_id"]]
 
-    copper_layer_entries.sort(key=lambda pair: pair[0])
+    copper_layer_entries = [
+        pair
+        for _, pair in sorted(
+            enumerate(copper_layer_entries),
+            key=lambda idx_pair: _copper_stackup_sort_key(idx_pair[1], idx_pair[0]),
+        )
+    ]
     copper_layers = [name for _, name in copper_layer_entries]
     board_outline = extract_pcb_board_outline(pcb_root)
 
@@ -1345,9 +1401,86 @@ def segment_hits_foreign_pad(
     return None
 
 
+def detect_pad_fanout_clearance(rules: RoutingRules) -> float | None:
+    """Return DRU fine-pitch pad-fanout clearance floor if declared (A.Type == 'Pad' || B.Type == 'Pad')."""
+    vals: list[float] = []
+    for rule in (rules.dru_data or {}).get("rules") or ():
+        cond = str(rule.get("condition") or "")
+        if "pad" not in cond.lower():
+            continue
+        if re.search(r"[AB]\.Type\s*==\s*['\"]Pad['\"]", cond, re.IGNORECASE):
+            clr_bounds = (rule.get("constraints") or {}).get("clearance") or {}
+            v = clr_bounds.get("min") or clr_bounds.get("opt")
+            if v is not None and v > 0.0:
+                vals.append(float(v))
+    return max(vals) if vals else None
+
+
+def extract_pcb_pours(root: list, nets: dict[int, str]) -> list[tuple[int, dict[str, Any]]]:
+    """Return `(root_idx, pour_meta)` for every non-keepout copper pour `(zone ...)`."""
+    pours: list[tuple[int, dict[str, Any]]] = []
+    for idx, item in enumerate(root):
+        if not isinstance(item, list) or not item or item[0] != "zone":
+            continue
+        if find_sub(item, "keepout") is not None:
+            continue
+        net_sub = find_sub(item, "net")
+        net_id = 0
+        if net_sub and len(net_sub) >= 2:
+            try:
+                net_id = int(net_sub[1])
+            except (TypeError, ValueError):
+                net_id = 0
+        net_name_sub = find_sub(item, "net_name")
+        net_name = str(net_name_sub[1]) if (net_name_sub and len(net_name_sub) >= 2) else nets.get(net_id, "")
+        layer_sub = find_sub(item, "layer")
+        layer = str(layer_sub[1]) if (layer_sub and len(layer_sub) >= 2) else ""
+        if not layer:
+            layers_sub = find_sub(item, "layers")
+            if layers_sub and len(layers_sub) >= 2:
+                layer = str(layers_sub[1])
+        poly_sub = find_sub(item, "polygon")
+        pts_sub = find_sub(poly_sub, "pts") if poly_sub is not None else None
+        pts: list[list[float]] = []
+        if pts_sub is not None:
+            for ch in pts_sub[1:]:
+                if isinstance(ch, list) and ch and ch[0] == "xy":
+                    xy = parse_xy(ch)
+                    if xy is not None:
+                        pts.append([_rf(xy[0]), _rf(xy[1])])
+        filled_polygons: list[list[list[float]]] = []
+        for fpoly in find_all_sub(item, "filled_polygon"):
+            fpts_sub = find_sub(fpoly, "pts")
+            if fpts_sub is None:
+                continue
+            fpts: list[list[float]] = []
+            for ch in fpts_sub[1:]:
+                if isinstance(ch, list) and ch and ch[0] == "xy":
+                    xy = parse_xy(ch)
+                    if xy is not None:
+                        fpts.append([_rf(xy[0]), _rf(xy[1])])
+            if len(fpts) >= 3:
+                filled_polygons.append(fpts)
+        pours.append(
+            (
+                idx,
+                {
+                    "net_id": net_id,
+                    "net": net_name,
+                    "layer": layer,
+                    "points_mm": pts,
+                    "filled_polygons": filled_polygons,
+                },
+            )
+        )
+    return pours
+
+
 __all__ = [
     "RoutingRules",
     "backup_file",
+    "detect_pad_fanout_clearance",
+    "extract_pcb_pours",
     "extract_routing_context",
     "is_item_locked",
     "load_pro_rules",

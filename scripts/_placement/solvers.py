@@ -84,6 +84,8 @@ def run_force_directed(
     outline_anchor = problem.get("outline_anchor")
     keepout_zones = problem.get("keepout_zones", [])
     proximity_groups = problem.get("proximity_groups", [])
+    interposer_constraints = problem.get("interposer_constraints", [])
+    net_weights = problem.get("net_weights", {})
     state = list(base_state)
     if not comps:
         return state
@@ -97,7 +99,7 @@ def run_force_directed(
         if is_gnd_name(net_name) or len(pins) < 2 or len(pins) > 12:
             continue
         cids = list({p[0] for p in pins})
-        w = 1.0 / max(1, len(cids) - 1)
+        w = float(net_weights.get(net_name, 1.0)) / max(1, len(cids) - 1)
         for i in range(len(cids)):
             for j in range(i + 1, len(cids)):
                 a, b = min(cids[i], cids[j]), max(cids[i], cids[j])
@@ -144,6 +146,17 @@ def run_force_directed(
                             forces[m_idx][1] += 0.85 * pull * uy
                             forces[a_idx][0] -= 0.15 * pull * ux
                             forces[a_idx][1] -= 0.15 * pull * uy
+
+        for con in interposer_constraints:
+            p_idx = con["comp_idx"]
+            if comps[p_idx]["locked"]:
+                continue
+            ic_bb = bboxes[con["ic_idx"]]
+            conn_bb = bboxes[con["conn_idx"]]
+            mid_x = 0.5 * (0.5 * (ic_bb[0] + ic_bb[2]) + 0.5 * (conn_bb[0] + conn_bb[2]))
+            mid_y = 0.5 * (0.5 * (ic_bb[1] + ic_bb[3]) + 0.5 * (conn_bb[1] + conn_bb[3]))
+            forces[p_idx][0] += (mid_x - state[p_idx][0]) * 0.45
+            forces[p_idx][1] += (mid_y - state[p_idx][1]) * 0.45
 
         for i, j in _spatial_candidate_pairs(bboxes, margin=0.5):
             sbi = side_bboxes[i]
@@ -346,6 +359,60 @@ def run_simulated_annealing(
         else:
             ev.rollback(undo)
     return best
+
+
+def sweep_ic_rotations(
+    problem: dict,
+    start_state: list[tuple[float, float, float]],
+    weights: dict,
+    *,
+    min_pins: int = 16,
+    ignore_overlap_first: bool = False,
+    grid_mm: float | None = None,
+) -> list[tuple[float, float, float]]:
+    """Deterministic 4-way rotation sweep (0/90/180/270 deg) for unlocked >=16-pin ICs."""
+    comps = problem["components"]
+    board = problem["board"]
+    outline_polygons = problem.get("outline_polygons")
+    outline_anchor = problem.get("outline_anchor")
+    ic_indices = sorted(
+        (i for i, c in enumerate(comps) if not c["locked"] and len(c["pads"]) >= min_pins),
+        key=lambda i: -len(comps[i]["pads"]),
+    )
+    if not ic_indices:
+        return list(start_state)
+
+    eff_weights = dict(weights)
+    if ignore_overlap_first:
+        eff_weights["overlap"] = 0.0
+
+    ev = IncrementalEvaluator(problem, start_state, eff_weights)
+    for _ in range(2):
+        improved_any = False
+        for idx in ic_indices:
+            cur_pose = ev.state[idx]
+            best_pose = cur_pose
+            best_score = ev.raw_metrics()["score"]
+            for rot in (0.0, 90.0, 180.0, 270.0):
+                nx, ny = clamp_to_board(comps[idx], cur_pose[0], cur_pose[1], rot, board, outline_polygons, outline_anchor)
+                if grid_mm is not None and grid_mm > 0.0:
+                    nx = snap_to_grid(nx, grid_mm)
+                    ny = snap_to_grid(ny, grid_mm)
+                cand_pose = (nx, ny, rot)
+                if cand_pose == cur_pose:
+                    continue
+                undo = ev.apply_moves({idx: cand_pose})
+                sc = ev.raw_metrics()["score"]
+                ev.rollback(undo)
+                if sc < best_score - 1e-6:
+                    best_score = sc
+                    best_pose = cand_pose
+            if best_pose != cur_pose:
+                ev.apply_moves({idx: best_pose})
+                improved_any = True
+        if not improved_any:
+            break
+    return list(ev.state)
 
 
 def run_genetic_algorithm(

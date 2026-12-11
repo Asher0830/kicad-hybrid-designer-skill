@@ -152,13 +152,15 @@ class TestStdlibOnlyAndDualImport(unittest.TestCase):
         allowed = set(sys.stdlib_module_names) | {
             "_sexp",
             "scripts._sexp",
+            "_kicad_env",
+            "scripts._kicad_env",
             "_scaffold",
             "scripts._scaffold",
             "calc_impedance",
             "scripts",
             "__future__",
         }
-        allowed_rel = {"_sexp", "_scaffold", "contract", "footprints", "generators", "symbols", "deep_validate", "calc_impedance"}
+        allowed_rel = {"_sexp", "_kicad_env", "_scaffold", "contract", "footprints", "generators", "symbols", "deep_validate", "calc_impedance"}
         for fpath in files:
             src = fpath.read_text(encoding="utf-8")
             tree = ast.parse(src)
@@ -315,10 +317,13 @@ class TestSexpStructureUuidsAndOutlines(unittest.TestCase):
             sch_ast = _sexp.parse_sexp(out_sch.read_text(encoding="utf-8"))
             pcb_ast = _sexp.parse_sexp(out_pcb.read_text(encoding="utf-8"))
 
+            import _kicad_env
+
+            fmt = _kicad_env.kicad_format_profile()
             self.assertEqual(sch_ast[0], "kicad_sch")
-            self.assertEqual(_sexp.find_sub(sch_ast, "version"), ["version", "20231120"])
+            self.assertEqual(_sexp.find_sub(sch_ast, "version"), ["version", str(fmt["sch_version"])])
             self.assertEqual(pcb_ast[0], "kicad_pcb")
-            self.assertEqual(_sexp.find_sub(pcb_ast, "version"), ["version", "20240108"])
+            self.assertEqual(_sexp.find_sub(pcb_ast, "version"), ["version", str(fmt["pcb_version"])])
 
             # UUIDv4 format & global uniqueness across sch + pcb
             sch_uuids = _collect_uuids(sch_ast)

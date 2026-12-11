@@ -159,6 +159,7 @@ def export_artifacts(
     export_dir: Path,
     *,
     spec_path: Path | None = None,
+    out_pack_info: dict | None = None,
 ) -> list[str]:
     errors: list[str] = []
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -246,13 +247,15 @@ def export_artifacts(
             contract_data = None
 
     try:
-        build_fab_pack(
+        pack_res = build_fab_pack(
             mode,
             export_dir,
             pcb_path=pcb_path,
             sch_path=sch_path,
             contract=contract_data,
         )
+        if out_pack_info is not None and isinstance(pack_res, dict):
+            out_pack_info.update(pack_res)
     except (OSError, ValueError) as exc:
         errors.append(f"Manufacturing pack generation failed: {exc}")
 

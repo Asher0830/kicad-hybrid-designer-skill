@@ -70,6 +70,12 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             pcb = proj / "diy_sensor_led_controller.kicad_pcb"
             sch = proj / "diy_sensor_led_controller.kicad_sch"
 
+            init_by_ref = _fp_by_ref(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
+            init_jpwr_xy = _fp_at(init_by_ref["J_PWR"])[:2]
+            init_h1_xy = _fp_at(init_by_ref["H1"])[:2]
+            rect0 = [g for g in _sexp.find_all_sub(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")), "gr_rect") if _sexp.find_sub(g, "layer")[1] == "Edge.Cuts"][0]
+            ox0, oy0 = _sexp.parse_xy(_sexp.find_sub(rect0, "start"))
+
             opt_json = tdir / "opt.json"
             res2 = _run_script(
                 "optimize_placement.py",
@@ -82,8 +88,12 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertEqual(win["outline_violations"], 0)
 
             by_ref = _fp_by_ref(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
-            self.assertEqual(_fp_at(by_ref["J_PWR"])[:2], (12.0, 15.0))
-            self.assertEqual(_fp_at(by_ref["H1"])[:2], (5.0, 5.0))
+            self.assertEqual(_fp_at(by_ref["J_PWR"])[:2], init_jpwr_xy)
+            self.assertEqual(_fp_at(by_ref["H1"])[:2], init_h1_xy)
+            self.assertAlmostEqual(init_jpwr_xy[0] - ox0, 12.0, places=4)
+            self.assertAlmostEqual(init_jpwr_xy[1] - oy0, 15.0, places=4)
+            self.assertAlmostEqual(init_h1_xy[0] - ox0, 5.0, places=4)
+            self.assertAlmostEqual(init_h1_xy[1] - oy0, 5.0, places=4)
 
             # Route all nets cleanly on single-sided B.Cu + attach diy_water_wash.kicad_dru
             nids = _net_id_map(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
@@ -113,7 +123,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             # Negative variant: F.Cu trace fails diy-water-wash gate
             bad_pcb = proj / "bad_fcu.kicad_pcb"
             shutil.copy(pcb, bad_pcb)
-            _inject_pcb_sexp(bad_pcb, [f'(arc (start 35 52) (mid 38 54) (end 41 52) (width 0.9) (layer "F.Cu") (net {nids["LED_A"]}))'])
+            _inject_pcb_sexp(bad_pcb, [f'(arc (start {ox0 + 35} {oy0 + 52}) (mid {ox0 + 38} {oy0 + 54}) (end {ox0 + 41} {oy0 + 52}) (width 0.9) (layer "F.Cu") (net {nids["LED_A"]}))'])
             res_bad = _run_script("kicad_gate.py", ["--sch", str(sch), "--pcb", str(bad_pcb), "--mode", "diy-water-wash", "--report-dir", str(tdir / "rep_bad")])
             self.assertEqual(res_bad.returncode, 1)
 
@@ -188,8 +198,11 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             sch = proj / "rf_eth_4layer.kicad_sch"
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", proj / "rf_eth_4layer.kicad_dru")
 
-            nids = _net_id_map(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
-            # Route all nets outside RF_KEEPOUT [75,0,90,20] with matched ETH_DIFF length & GND return vias
+            pcb_ast_rf = _sexp.parse_sexp(pcb.read_text(encoding="utf-8"))
+            nids = _net_id_map(pcb_ast_rf)
+            rf_rect = [g for g in _sexp.find_all_sub(pcb_ast_rf, "gr_rect") if _sexp.find_sub(g, "layer")[1] == "Edge.Cuts"][0]
+            rf_ox, rf_oy = _sexp.parse_xy(_sexp.find_sub(rf_rect, "start"))
+            # Route all nets outside RF_KEEPOUT [ox+75,oy+0,ox+90,oy+20] with matched ETH_DIFF length & GND return vias
             _route_board_nets(
                 pcb,
                 layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
@@ -199,7 +212,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
                 power_w=0.25,
                 hs_w=max(w_rf, 0.20),
                 diff_groups=[["ETH_TX_P", "ETH_TX_N", "ETH_RX_P", "ETH_RX_N"]],
-                keepout_rect=(75.0, 0.0, 90.0, 20.0),
+                keepout_rect=(rf_ox + 75.0, rf_oy + 0.0, rf_ox + 90.0, rf_oy + 20.0),
                 priority_nets=("ETH_TX_P", "ETH_TX_N", "ETH_RX_P", "ETH_RX_N", "RF_ANT"),
                 allow_clr_retry=False,
             )
@@ -211,11 +224,11 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertTrue((exp / "rf_eth_4layer_cpl.csv").is_file())
 
-            # Negative check: intruding RF_KEEPOUT [75,0,90,20] fails both audit_si_emc and kicad-cli DRC
+            # Negative check: intruding RF_KEEPOUT fails both audit_si_emc and kicad-cli DRC
             bad_pcb = proj / "rf_ko_hit.kicad_pcb"
             shutil.copy(pcb, bad_pcb)
-            _inject_pcb_sexp(bad_pcb, [f'(segment (start 78 5) (end 85 15) (width {w_rf}) (layer "F.Cu") (net {nids["RF_ANT"]}))'])
-            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(bad_pcb), "--keepout", "75,0,90,20", "--strict"]).returncode, 1)
+            _inject_pcb_sexp(bad_pcb, [f'(segment (start {rf_ox + 78} {rf_oy + 5}) (end {rf_ox + 85} {rf_oy + 15}) (width {w_rf}) (layer "F.Cu") (net {nids["RF_ANT"]}))'])
+            self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(bad_pcb), "--keepout", f"{rf_ox + 75},{rf_oy},{rf_ox + 90},{rf_oy + 20}", "--strict"]).returncode, 1)
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", proj / "rf_ko_hit.kicad_dru")
             drc_bad = tdir / "drc_ko.json"
             p_drc = subprocess.run([_find_kicad_cli(), "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_bad), str(bad_pcb)], capture_output=True, text=True)
@@ -264,15 +277,18 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertTrue((exp / "bldc_motor_driver_24v_bom.csv").is_file())
 
             # Glob-adapted DRU live kicad-cli DRC verification (LIBEVAL-compatible == 'SW*' / 'MOTOR*')
-            nids = _net_id_map(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
+            motor_ast = _sexp.parse_sexp(pcb.read_text(encoding="utf-8"))
+            nids = _net_id_map(motor_ast)
+            m_rect = [g for g in _sexp.find_all_sub(motor_ast, "gr_rect") if _sexp.find_sub(g, "layer")[1] == "Edge.Cuts"][0]
+            m_ox, m_oy = _sexp.parse_xy(_sexp.find_sub(m_rect, "start"))
             if "SW_BUCK" in nids and "+3V3" in nids:
                 glob_pcb = proj / "glob_neg.kicad_pcb"
                 shutil.copy(pcb, glob_pcb)
                 shutil.copy(proj / "bldc_motor_driver_24v.kicad_pro", proj / "glob_neg.kicad_pro")
                 (proj / "glob_neg.kicad_dru").write_text(dru_text, encoding="utf-8")
                 _inject_pcb_sexp(glob_pcb, [
-                    f'(segment (start 10 52) (end 20 52) (width 0.25) (layer "F.Cu") (net {nids["SW_BUCK"]}))',
-                    f'(segment (start 10 52.4) (end 20 52.4) (width 0.25) (layer "F.Cu") (net {nids["+3V3"]}))',
+                    f'(segment (start {m_ox + 10} {m_oy + 52}) (end {m_ox + 20} {m_oy + 52}) (width 0.25) (layer "F.Cu") (net {nids["SW_BUCK"]}))',
+                    f'(segment (start {m_ox + 10} {m_oy + 52.4}) (end {m_ox + 20} {m_oy + 52.4}) (width 0.25) (layer "F.Cu") (net {nids["+3V3"]}))',
                 ])
                 drc_glob = tdir / "drc_glob.json"
                 p_glob = subprocess.run(
@@ -299,7 +315,27 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             sch = proj / "dual_sided_wearable.kicad_sch"
 
             # Verify initial B.Cu mirroring & DNP attribute on C5
-            init_by_ref = _fp_by_ref(_sexp.parse_sexp(pcb.read_text(encoding="utf-8")))
+            wear_ast = _sexp.parse_sexp(pcb.read_text(encoding="utf-8"))
+            init_by_ref = _fp_by_ref(wear_ast)
+            edge_pts: list[tuple[float, float]] = []
+            for g in wear_ast:
+                if not (isinstance(g, list) and g and g[0] in ("gr_rect", "gr_line", "gr_arc", "gr_poly")):
+                    continue
+                lyr = _sexp.find_sub(g, "layer")
+                if not (lyr and len(lyr) > 1 and str(lyr[1]) == "Edge.Cuts"):
+                    continue
+                for tag in ("start", "mid", "end"):
+                    sub = _sexp.find_sub(g, tag)
+                    if sub is not None:
+                        edge_pts.append(_sexp.parse_xy(sub))
+                pts = _sexp.find_sub(g, "pts")
+                if pts is not None:
+                    for xy in _sexp.find_all_sub(pts, "xy"):
+                        edge_pts.append(_sexp.parse_xy(xy))
+            w_ox = min(p[0] for p in edge_pts)
+            w_oy = min(p[1] for p in edge_pts)
+            init_j1_xy = _fp_at(init_by_ref["J1"])[:2]
+            init_h1_xy = _fp_at(init_by_ref["H1"])[:2]
             self.assertEqual(_sexp.find_sub(init_by_ref["C1"], "layer"), ["layer", "B.Cu"])
             self.assertEqual(_sexp.find_sub(init_by_ref["C5"], "attr"), ["attr", "smd", "dnp"])
 
@@ -316,8 +352,12 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertEqual(win["outline_violations"], 0)
 
             opt_by_ref = _fp_by_ref(_sexp.parse_sexp(opt_pcb.read_text(encoding="utf-8")))
-            self.assertEqual(_fp_at(opt_by_ref["J1"])[:2], (8.0, 15.0))
-            self.assertEqual(_fp_at(opt_by_ref["H1"])[:2], (4.0, 4.0))
+            self.assertEqual(_fp_at(opt_by_ref["J1"])[:2], init_j1_xy)
+            self.assertEqual(_fp_at(opt_by_ref["H1"])[:2], init_h1_xy)
+            self.assertAlmostEqual(init_j1_xy[0] - w_ox, 8.0, places=4)
+            self.assertAlmostEqual(init_j1_xy[1] - w_oy, 15.0, places=4)
+            self.assertAlmostEqual(init_h1_xy[0] - w_ox, 4.0, places=4)
+            self.assertAlmostEqual(init_h1_xy[1] - w_oy, 4.0, places=4)
             self.assertEqual(_sexp.find_sub(opt_by_ref["C5"], "attr"), ["attr", "smd", "dnp"])
 
             # Gate on optimized PCB (overwrite original pcb path so schematic parity matches project name cleanly)

@@ -622,6 +622,13 @@ def _comp_geom(
     return sb, _union_side_bboxes(sb)
 
 
+def _effective_edge_margin(board: tuple[float, float, float, float]) -> float:
+    """Return DFM board-edge inset (mm) keeping movable SMT pads clear of Edge.Cuts (>= 0.50 mm)."""
+    bx1, by1, bx2, by2 = board
+    board_span = min(max(0.0, bx2 - bx1), max(0.0, by2 - by1))
+    return min(0.55, 0.05 * board_span)
+
+
 def _comp_outline(
     c: dict,
     bbox: tuple[float, float, float, float],
@@ -631,28 +638,32 @@ def _comp_outline(
     if c["locked"]:
         return 0, 0.0
     ax1, ay1, ax2, ay2 = bbox
+    bx1, by1, bx2, by2 = board
+    em = _effective_edge_margin(board)
+    if (ax2 - ax1) + 2.0 * em >= (bx2 - bx1) or (ay2 - ay1) + 2.0 * em >= (by2 - by1):
+        em = 0.0
+    chk_box = (ax1 - em, ay1 - em, ax2 + em, ay2 + em)
     if outline_polygons:
-        if bbox_inside_outlines(bbox, outline_polygons):
+        if bbox_inside_outlines(chk_box, outline_polygons):
             return 0, 0.0
         cx, cy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
         pen = 0.0
-        for pt in ((cx, cy), (ax1, ay1), (ax2, ay1), (ax2, ay2), (ax1, ay2)):
+        for pt in ((cx, cy), (chk_box[0], chk_box[1]), (chk_box[2], chk_box[1]), (chk_box[2], chk_box[3]), (chk_box[0], chk_box[3])):
             if not point_in_outlines(pt, outline_polygons):
                 pen += _min_dist_to_outlines(pt, outline_polygons)
         if pen <= 1e-9:
             max_vert_pen = 0.0
             for poly in outline_polygons:
                 for vx, vy in poly:
-                    if ax1 < vx < ax2 and ay1 < vy < ay2:
-                        d_in = min(vx - ax1, ax2 - vx, vy - ay1, ay2 - vy)
+                    if chk_box[0] < vx < chk_box[2] and chk_box[1] < vy < chk_box[3]:
+                        d_in = min(vx - chk_box[0], chk_box[2] - vx, vy - chk_box[1], chk_box[3] - vy)
                         if d_in > max_vert_pen:
                             max_vert_pen = d_in
             pen = max_vert_pen if max_vert_pen > 1e-6 else max(1e-3, 0.5 * min(ax2 - ax1, ay2 - ay1))
         return 1, pen
 
-    bx1, by1, bx2, by2 = board
-    dx_out = max(0.0, bx1 - ax1) + max(0.0, ax2 - bx2)
-    dy_out = max(0.0, by1 - ay1) + max(0.0, ay2 - by2)
+    dx_out = max(0.0, (bx1 + em) - ax1) + max(0.0, ax2 - (bx2 - em))
+    dy_out = max(0.0, (by1 + em) - ay1) + max(0.0, ay2 - (by2 - em))
     if dx_out > 1e-6 or dy_out > 1e-6:
         return 1, dx_out + dy_out
     return 0, 0.0
@@ -672,7 +683,7 @@ def clamp_to_board(
     board_w = max(0.0, bx2 - bx1)
     board_h = max(0.0, by2 - by1)
     board_span = min(board_w, board_h)
-    eff_margin = 0.0 if outline_polygons else min(1.5, 0.25 * board_span)
+    eff_margin = _effective_edge_margin(board) if outline_polygons else min(1.5, 0.25 * board_span)
 
     comp_w = x2 - x1
     comp_h = y2 - y1
@@ -693,33 +704,39 @@ def clamp_to_board(
     elif y2 > by2 - eff_margin:
         y -= y2 - (by2 - eff_margin)
 
-    if outline_polygons and not bbox_inside_outlines(comp_bbox(c, x, y, rot), outline_polygons):
-        ax, ay = outline_anchor if outline_anchor is not None else (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
-        if bbox_inside_outlines(comp_bbox(c, ax, ay, rot), outline_polygons):
-            lo, hi = 0.0, 1.0
-            for _ in range(16):
-                mid = 0.5 * (lo + hi)
-                tx = x + mid * (ax - x)
-                ty = y + mid * (ay - y)
-                if bbox_inside_outlines(comp_bbox(c, tx, ty, rot), outline_polygons):
-                    hi = mid
-                else:
-                    lo = mid
-            return x + hi * (ax - x), y + hi * (ay - y)
+    if outline_polygons:
+        def _inside_with_margin(tx: float, ty: float) -> bool:
+            bx_a, by_a, bx_b, by_b = comp_bbox(c, tx, ty, rot)
+            em = eff_margin if ((bx_b - bx_a) + 2.0 * eff_margin < board_w and (by_b - by_a) + 2.0 * eff_margin < board_h) else 0.0
+            return bbox_inside_outlines((bx_a - em, by_a - em, bx_b + em, by_b + em), outline_polygons)
 
-        best_pen = float("inf")
-        best_xy = (x, y)
-        for step in range(17):
-            t = step / 16.0
-            tx = x + t * (ax - x)
-            ty = y + t * (ay - y)
-            hit, pen = _comp_outline(c, comp_bbox(c, tx, ty, rot), board, outline_polygons)
-            if hit == 0:
-                return tx, ty
-            if pen < best_pen:
-                best_pen = pen
-                best_xy = (tx, ty)
-        return best_xy
+        if not _inside_with_margin(x, y):
+            ax, ay = outline_anchor if outline_anchor is not None else (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
+            if _inside_with_margin(ax, ay):
+                lo, hi = 0.0, 1.0
+                for _ in range(16):
+                    mid = 0.5 * (lo + hi)
+                    tx = x + mid * (ax - x)
+                    ty = y + mid * (ay - y)
+                    if _inside_with_margin(tx, ty):
+                        hi = mid
+                    else:
+                        lo = mid
+                return x + hi * (ax - x), y + hi * (ay - y)
+
+            best_pen = float("inf")
+            best_xy = (x, y)
+            for step in range(17):
+                t = step / 16.0
+                tx = x + t * (ax - x)
+                ty = y + t * (ay - y)
+                hit, pen = _comp_outline(c, comp_bbox(c, tx, ty, rot), board, outline_polygons)
+                if hit == 0:
+                    return tx, ty
+                if pen < best_pen:
+                    best_pen = pen
+                    best_xy = (tx, ty)
+            return best_xy
 
     return x, y
 

@@ -905,8 +905,13 @@ class TestTier1F9ScaffoldKicad(unittest.TestCase):
             self.assertEqual(nets[0], (0, ""))
             self.assertEqual([n[0] for n in nets], list(range(len(nets))))
             rect = [g for g in _sexp.find_all_sub(pcb_ast, "gr_rect") if _sexp.find_sub(g, "layer")[1] == "Edge.Cuts"][0]
-            self.assertEqual(_sexp.parse_xy(_sexp.find_sub(rect, "start")), (0.0, 0.0))
-            self.assertEqual(_sexp.parse_xy(_sexp.find_sub(rect, "end")), (80.0, 60.0))
+            sx, sy = _sexp.parse_xy(_sexp.find_sub(rect, "start"))
+            ex, ey = _sexp.parse_xy(_sexp.find_sub(rect, "end"))
+            # Default center_on_sheet=True centers the 80x60 board onto A4 while preserving exact dimensions.
+            self.assertGreater(sx, 0.0)
+            self.assertGreaterEqual(sy, 35.0)
+            self.assertAlmostEqual(ex - sx, 80.0, places=4)
+            self.assertAlmostEqual(ey - sy, 60.0, places=4)
 
 if __name__ == "__main__":
     unittest.main()

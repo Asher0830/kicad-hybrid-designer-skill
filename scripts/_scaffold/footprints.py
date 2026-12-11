@@ -199,6 +199,61 @@ def _ensure_uuid_child(node: list) -> None:
         node.append(["uuid", new_uuid()])
 
 
+def _ensure_property_hidden(node: list) -> None:
+    """Ensure a KiCad footprint property or fp_text node is hidden (works on KiCad 8/9/10)."""
+    tag = str(node[0]) if node else ""
+    if tag == "property":
+        for sub in node[1:]:
+            if isinstance(sub, list) and sub and sub[0] == "hide":
+                if len(sub) >= 2:
+                    sub[1] = "yes"
+                else:
+                    sub.append("yes")
+                return
+        # Insert before effects/uuid when present so S-exp layout stays idiomatic
+        insert_at = len(node)
+        for idx, sub in enumerate(node[1:], start=1):
+            if isinstance(sub, list) and sub and sub[0] in ("uuid", "effects"):
+                insert_at = idx
+                break
+        node.insert(insert_at, ["hide", "yes"])
+    elif tag == "fp_text":
+        for sub in node[1:]:
+            if sub == "hide" or (isinstance(sub, list) and sub and sub[0] == "hide"):
+                return
+        eff = find_sub(node, "effects")
+        if eff is not None:
+            for sub in eff[1:]:
+                if sub == "hide" or (isinstance(sub, list) and sub and sub[0] == "hide"):
+                    return
+            eff.append(["hide", "yes"])
+        else:
+            node.append(["effects", ["font", ["size", 0.8, 0.8], ["thickness", 0.15]], ["hide", "yes"]])
+
+
+def _normalize_reference_font(node: list, *, size: float = 0.8, thickness: float = 0.15) -> None:
+    """Scale Reference silkscreen font down to compact SMT size (0.8x0.8mm, 0.15mm stroke)."""
+    eff = find_sub(node, "effects")
+    if eff is None:
+        node.append(["effects", ["font", ["size", size, size], ["thickness", thickness]]])
+        return
+    font = find_sub(eff, "font")
+    if font is None:
+        eff.insert(1, ["font", ["size", size, size], ["thickness", thickness]])
+        return
+    sz = find_sub(font, "size")
+    if sz is not None and len(sz) >= 3:
+        sz[1] = size
+        sz[2] = size
+    else:
+        font.append(["size", size, size])
+    th = find_sub(font, "thickness")
+    if th is not None and len(th) >= 2:
+        th[1] = thickness
+    else:
+        font.append(["thickness", thickness])
+
+
 def _make_property_node(
     name: str,
     value: str,
@@ -207,7 +262,7 @@ def _make_property_node(
     layer: str,
     *,
     hide: bool = False,
-    size: float = 1.0,
+    size: float = 0.8,
 ) -> list:
     node: list[Any] = [
         "property",
@@ -254,8 +309,8 @@ def build_parametric_footprint_ast(
             "footprint",
             QuotedStr(display_name),
             ["layer", QuotedStr("F.Cu")],
-            _make_property_node("Reference", "REF**", 0, -(crtyd_r + 0.7), "F.SilkS"),
-            _make_property_node("Value", display_name, 0, crtyd_r + 0.7, "F.Fab"),
+            _make_property_node("Reference", "REF**", 0, -(crtyd_r + 0.7), "F.SilkS", size=0.8),
+            _make_property_node("Value", display_name, 0, crtyd_r + 0.7, "F.Fab", hide=True, size=0.8),
             ["attr", "exclude_from_pos_files", "exclude_from_bom"],
             [
                 "fp_circle",
@@ -283,8 +338,8 @@ def build_parametric_footprint_ast(
             "footprint",
             QuotedStr(display_name),
             ["layer", QuotedStr("F.Cu")],
-            _make_property_node("Reference", "REF**", 0, -2.0, "F.SilkS"),
-            _make_property_node("Value", display_name, 0, 2.0, "F.Fab"),
+            _make_property_node("Reference", "REF**", 0, -2.0, "F.SilkS", size=0.8),
+            _make_property_node("Value", display_name, 0, 2.0, "F.Fab", hide=True, size=0.8),
             ["attr", "smd", "exclude_from_pos_files", "exclude_from_bom"],
             [
                 "fp_circle",
@@ -325,8 +380,8 @@ def build_parametric_footprint_ast(
             "footprint",
             QuotedStr(display_name),
             ["layer", QuotedStr("F.Cu")],
-            _make_property_node("Reference", "REF**", 0, -(cy_pad + 0.7), "F.SilkS"),
-            _make_property_node("Value", display_name, 0, cy_pad + 0.7, "F.Fab"),
+            _make_property_node("Reference", "REF**", 0, -(cy_pad + 0.7), "F.SilkS", size=0.8),
+            _make_property_node("Value", display_name, 0, cy_pad + 0.7, "F.Fab", hide=True, size=0.8),
             ["attr", "smd"],
             [
                 "fp_rect",
@@ -479,8 +534,8 @@ def build_parametric_footprint_ast(
         "footprint",
         QuotedStr(display_name),
         ["layer", QuotedStr("F.Cu")],
-        _make_property_node("Reference", "REF**", 0, cy_min_y - 0.7, "F.SilkS"),
-        _make_property_node("Value", display_name, 0, cy_max_y + 0.7, "F.Fab"),
+        _make_property_node("Reference", "REF**", 0, cy_min_y - 0.7, "F.SilkS", size=0.8),
+        _make_property_node("Value", display_name, 0, cy_max_y + 0.7, "F.Fab", hide=True, size=0.8),
         ["attr", *attr_tokens],
         [
             "fp_rect",
@@ -572,9 +627,11 @@ def adapt_footprint_ast(
             if len(child) >= 3:
                 if pname == "Reference":
                     child[2] = QuotedStr(ref)
+                    _normalize_reference_font(child, size=0.8, thickness=0.15)
                     seen_props.add("Reference")
                 elif pname == "Value":
                     child[2] = QuotedStr(value)
+                    _ensure_property_hidden(child)
                     seen_props.add("Value")
                 elif pname == "Footprint":
                     child[2] = QuotedStr(fp_display)
@@ -601,9 +658,11 @@ def adapt_footprint_ast(
             if len(child) >= 3:
                 if ftype == "reference":
                     child[2] = QuotedStr(ref)
+                    _normalize_reference_font(child, size=0.8, thickness=0.15)
                     seen_props.add("Reference")
                 elif ftype == "value":
                     child[2] = QuotedStr(value)
+                    _ensure_property_hidden(child)
                     seen_props.add("Value")
             _transform_child_at(find_sub(child, "at"), rot_deg, is_back)
             if is_back:
@@ -654,12 +713,12 @@ def adapt_footprint_ast(
     fab_layer = "B.Fab" if is_back else "F.Fab"
 
     if "Reference" not in seen_props:
-        p = _make_property_node("Reference", ref, 0.0, 2.0 if is_back else -2.0, prop_layer)
+        p = _make_property_node("Reference", ref, 0.0, 2.0 if is_back else -2.0, prop_layer, size=0.8)
         if is_back:
             _ensure_justify_mirror(p)
         extra_props.append(p)
     if "Value" not in seen_props:
-        p = _make_property_node("Value", value, 0.0, -2.0 if is_back else 2.0, fab_layer)
+        p = _make_property_node("Value", value, 0.0, -2.0 if is_back else 2.0, fab_layer, hide=True, size=0.8)
         if is_back:
             _ensure_justify_mirror(p)
         extra_props.append(p)

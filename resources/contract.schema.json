@@ -73,6 +73,25 @@
             "$ref": "#/$defs/xy_point"
           },
           "description": "Polygon vertices in mm; requires >= 3 points when outline is 'poly' or 'polygon'."
+        },
+        "center_on_sheet": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically center board and all relative coordinates onto the KiCad drawing sheet when origin_mm is [0, 0]."
+        },
+        "paper": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "A4",
+            "A3",
+            "A2",
+            "A1",
+            null
+          ],
+          "description": "Optional KiCad drawing sheet size override (auto-selected from board dimensions when omitted)."
         }
       }
     },
@@ -169,6 +188,13 @@
           "locked": {
             "type": "boolean",
             "default": false
+          },
+          "jlcpcb_rot_offset": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Optional manual JLCPCB CPL rotation offset in degrees (overrides built-in package offset rules)."
           },
           "lcsc": {
             "type": [
@@ -797,12 +823,62 @@
             }
           }
         },
+        "hybrid": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Hybrid routing Stage 1-2 A* locking options before FreeRouting handoff.",
+          "properties": {
+            "lock_classes": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string",
+                "enum": [
+                  "DEFAULT",
+                  "POWER",
+                  "RF_50",
+                  "DIFF_PAIR",
+                  "USB_DIFF",
+                  "ETH_DIFF",
+                  "HS_CLK",
+                  "SPI",
+                  "LOGIC"
+                ]
+              },
+              "default": [
+                "RF_50",
+                "HS_CLK",
+                "DIFF_PAIR",
+                "USB_DIFF",
+                "ETH_DIFF"
+              ]
+            }
+          }
+        },
         "freerouting": {
           "type": [
             "object",
             "null"
           ],
           "properties": {
+            "jar": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Optional path to freerouting-*.jar (relative to contract directory or absolute)."
+            },
+            "java": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Optional explicit path to java executable for FreeRouting."
+            },
             "max_passes": {
               "type": [
                 "integer",
@@ -817,7 +893,7 @@
                 "null"
               ],
               "exclusiveMinimum": 0,
-              "default": 120
+              "default": 300
             },
             "cli_profile": {
               "type": [
@@ -828,6 +904,7 @@
                 "auto",
                 "v1.9",
                 "v2.0",
+                "v2.6",
                 null
               ],
               "default": "auto"

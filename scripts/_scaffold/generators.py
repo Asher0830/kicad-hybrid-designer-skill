@@ -12,9 +12,22 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from _sexp import QuotedStr, dump_sexp, parse_sexp
+try:
+    from .._kicad_env import kicad_format_profile
+    from .._sexp import QuotedStr, dump_sexp, parse_sexp
+except ImportError:
+    from _kicad_env import kicad_format_profile
+    from _sexp import QuotedStr, dump_sexp, parse_sexp
 
-from .contract import CANONICAL_NETCLASSES, _KEEPOUT_KEYS, _rf, _sort_pin_key, new_uuid, validate_and_normalize_contract
+from .contract import (
+    CANONICAL_NETCLASSES,
+    SHEET_SIZES_MM,
+    _KEEPOUT_KEYS,
+    _rf,
+    _sort_pin_key,
+    new_uuid,
+    validate_and_normalize_contract,
+)
 from .footprints import adapt_footprint_ast, build_parametric_footprint_ast, find_footprint_dirs, resolve_footprint_file
 from .symbols import (
     build_pwr_flag_symbol_ast,
@@ -23,6 +36,19 @@ from .symbols import (
     make_pwr_flag_instance,
     resolve_component_pins_with_symbol,
 )
+
+
+def _build_pcb_setup_node(tenting_style: str) -> list[Any]:
+    setup: list[Any] = [
+        "setup",
+        ["pad_to_mask_clearance", 0],
+        ["allow_soldermask_bridges_in_footprints", "no"],
+    ]
+    if tenting_style == "k10":
+        setup.append(["tenting", ["front", "yes"], ["back", "yes"]])
+    elif tenting_style == "k9":
+        setup.append(["tenting", "front", "back"])
+    return setup
 
 
 def _build_layers_node(layer_count: int) -> list:
@@ -84,15 +110,17 @@ def build_kicad_pcb(
         lib_cache[fp_spec] = parsed
         return parsed
 
+    fmt = kicad_format_profile()
+    pcb_paper = str(board.get("paper") or "A4")
     pcb: list[Any] = [
         "kicad_pcb",
-        ["version", 20240108],
+        ["version", fmt["pcb_version"]],
         ["generator", QuotedStr("scaffold_kicad")],
-        ["generator_version", QuotedStr("8.0")],
+        ["generator_version", QuotedStr(fmt["generator_version"])],
         ["general", ["thickness", board["thickness_mm"]], ["legacy_teardrops", "no"]],
-        ["paper", QuotedStr("A4")],
+        ["paper", QuotedStr(pcb_paper)],
         _build_layers_node(board["layers"]),
-        ["setup", ["pad_to_mask_clearance", 0]],
+        _build_pcb_setup_node(fmt["tenting_style"]),
     ]
 
     for net_name, net_id in sorted(net_to_id.items(), key=lambda kv: kv[1]):
@@ -275,16 +303,21 @@ def _wire_and_label_for_pin(
     tip_y: float,
     pin_rot: int,
     net_name: str,
+    *,
+    force_horizontal_left: bool = False,
 ) -> list[list]:
-    rot_norm = pin_rot % 360
-    if rot_norm == 0:
+    if force_horizontal_left:
         lbl_x, lbl_y, lbl_rot, justify = _rf(tip_x - 2.54), tip_y, 180, "right"
-    elif rot_norm == 180:
-        lbl_x, lbl_y, lbl_rot, justify = _rf(tip_x + 2.54), tip_y, 0, "left"
-    elif rot_norm == 90:
-        lbl_x, lbl_y, lbl_rot, justify = tip_x, _rf(tip_y + 2.54), 270, "right"
-    else:  # 270 deg: pin points down from top tip -> extend wire upward
-        lbl_x, lbl_y, lbl_rot, justify = tip_x, _rf(tip_y - 2.54), 90, "left"
+    else:
+        rot_norm = pin_rot % 360
+        if rot_norm == 0:
+            lbl_x, lbl_y, lbl_rot, justify = _rf(tip_x - 2.54), tip_y, 180, "right"
+        elif rot_norm == 180:
+            lbl_x, lbl_y, lbl_rot, justify = _rf(tip_x + 2.54), tip_y, 0, "left"
+        elif rot_norm == 90:
+            lbl_x, lbl_y, lbl_rot, justify = tip_x, _rf(tip_y + 2.54), 270, "right"
+        else:  # 270 deg: pin points down from top tip -> extend wire upward
+            lbl_x, lbl_y, lbl_rot, justify = tip_x, _rf(tip_y - 2.54), 90, "left"
 
     return [
         [
@@ -309,6 +342,25 @@ def _wire_and_label_for_pin(
             ],
         ],
     ]
+
+
+def _is_vertical_2pin_symbol(pin_records: list[dict[str, Any]]) -> bool:
+    """Return True when a symbol has exactly 2 pins oriented vertically (90 and 270 deg)."""
+    if len(pin_records) != 2:
+        return False
+    rots = {int(p.get("rot", 0)) % 360 for p in pin_records}
+    return rots == {90, 270}
+
+
+def _select_schematic_paper(max_x: float, max_y: float, *, has_right_bottom_content: bool = True) -> str:
+    """Pick the smallest KiCad landscape sheet (A4->A3->A2->A1) fitting content + border + title block."""
+    # KiCad drawing frame margin is ~10mm on each edge; bottom-right title block is ~115mm x 35mm.
+    margin_r = 18.0
+    margin_b = 42.0 if has_right_bottom_content else 18.0
+    for name, pw, ph in SHEET_SIZES_MM:
+        if max_x <= pw - margin_r and max_y <= ph - margin_b:
+            return name
+    return "A1"
 
 
 def _build_kicad_sch_with_meta(
@@ -430,179 +482,233 @@ def _build_kicad_sch_with_meta(
         sym_def.append(unit_graphics)
         lib_symbols_node.append(sym_def)
 
+    fmt = kicad_format_profile()
+    paper_node: list[Any] = ["paper", QuotedStr("A4")]
     sch: list[Any] = [
         "kicad_sch",
-        ["version", 20231120],
+        ["version", fmt["sch_version"]],
         ["generator", QuotedStr("eeschema")],
-        ["generator_version", QuotedStr("8.0")],
+        ["generator_version", QuotedStr(fmt["generator_version"])],
         ["uuid", QuotedStr(root_uuid)],
-        ["paper", QuotedStr("A4")],
+        paper_node,
         ["title_block", ["title", QuotedStr(project)]],
         lib_symbols_node,
     ]
 
-    cols = 4
-    col_step_mm = 63.5
-    x_origin_mm = 50.8
-    cur_y_mm = 50.8
+    x_origin_mm = 38.1
+    cur_y_mm = 30.48
     wires_and_labels: list[list] = []
     resolved_pins_by_ref: dict[str, dict[str, str]] = {}
     power_in_nets: set[str] = set()
     power_out_nets: set[str] = set()
 
-    for row_start in range(0, len(components), cols):
-        row_comps = components[row_start : row_start + cols]
-        max_span = 0.0
-        for comp in row_comps:
-            lid = comp["lib_id"]
-            if lid in official_syms:
-                sinfo = official_syms[lid]
-                r_top, r_bot = sinfo["rect_top"], sinfo["rect_bottom"]
-            else:
-                _, _, r_top, r_bot = lib_layouts[lid]
-            max_span = max(max_span, r_top - r_bot)
-        row_center_y = _rf(cur_y_mm + math.ceil((max_span * 0.5) / 2.54) * 2.54)
+    def _comp_pin_count(comp: dict[str, Any]) -> int:
+        lid = comp["lib_id"]
+        if lid in official_syms:
+            return len(official_syms[lid]["pins"])
+        return len(lib_layouts[lid][0])
 
-        for col_idx, comp in enumerate(row_comps):
-            sx = _rf(x_origin_mm + col_idx * col_step_mm)
-            sy = row_center_y
-            sym_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4()))
-            lid = comp["lib_id"]
-            sym_info = official_syms.get(lid)
+    # Partition into major ICs/connectors (>= 3 pins) on top wide columns and 2-pin passives below in a compact grid.
+    major_comps: list[dict[str, Any]] = []
+    passive_comps: list[dict[str, Any]] = []
+    for comp in components:
+        if _comp_pin_count(comp) <= 2:
+            passive_comps.append(comp)
+        else:
+            major_comps.append(comp)
 
-            if sym_info is not None:
-                rect_top = sym_info["rect_top"]
-                rect_bottom = sym_info["rect_bottom"]
-                prop_poses = sym_info["prop_poses"]
-                if "Reference" in prop_poses:
-                    rx, ry, rrot, _ = prop_poses["Reference"]
-                    ref_pose = [_rf(sx + rx), _rf(sy - ry), rrot]
+    zones: list[tuple[list[dict[str, Any]], int, float]] = []
+    if major_comps:
+        major_cols = 4 if len(major_comps) <= 8 else 5
+        zones.append((major_comps, major_cols, 76.2))
+    if passive_comps:
+        passive_cols = 6 if len(passive_comps) <= 18 else (8 if len(passive_comps) <= 40 else 10)
+        zones.append((passive_comps, passive_cols, 38.1))
+
+    max_content_x = x_origin_mm + 40.0
+    max_content_y = cur_y_mm + 20.0
+
+    for zone_comps, cols, col_step_mm in zones:
+        for row_start in range(0, len(zone_comps), cols):
+            row_comps = zone_comps[row_start : row_start + cols]
+            max_span = 0.0
+            for comp in row_comps:
+                lid = comp["lib_id"]
+                if lid in official_syms:
+                    sinfo = official_syms[lid]
+                    r_top, r_bot = sinfo["rect_top"], sinfo["rect_bottom"]
                 else:
+                    _, _, r_top, r_bot = lib_layouts[lid]
+                max_span = max(max_span, r_top - r_bot)
+            row_center_y = _rf(cur_y_mm + math.ceil((max_span * 0.5) / 2.54) * 2.54)
+
+            for col_idx, comp in enumerate(row_comps):
+                sx = _rf(x_origin_mm + col_idx * col_step_mm)
+                sy = row_center_y
+                sym_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4()))
+                lid = comp["lib_id"]
+                sym_info = official_syms.get(lid)
+
+                if sym_info is not None:
+                    rect_top = sym_info["rect_top"]
+                    rect_bottom = sym_info["rect_bottom"]
+                    prop_poses = sym_info["prop_poses"]
+                    if "Reference" in prop_poses:
+                        rx, ry, rrot, _ = prop_poses["Reference"]
+                        ref_pose = [_rf(sx + rx), _rf(sy - ry), rrot]
+                    else:
+                        ref_pose = [sx, _rf(sy - (rect_top + 2.54)), 0]
+                    if "Value" in prop_poses:
+                        vx, vy, vrot, _ = prop_poses["Value"]
+                        val_pose = [_rf(sx + vx), _rf(sy - vy), vrot]
+                    else:
+                        val_pose = [sx, _rf(sy - (rect_bottom - 2.54)), 0]
+                    mapped_pins, mapped_nc, _ = resolve_component_pins_with_symbol(
+                        comp["pins"], comp.get("nc", []), sym_info
+                    )
+                    resolved_pins_by_ref[comp["ref"]] = mapped_pins
+                    pin_records = sym_info["pins"]
+                else:
+                    pin_placements, _, rect_top, rect_bottom = lib_layouts[lid]
                     ref_pose = [sx, _rf(sy - (rect_top + 2.54)), 0]
-                if "Value" in prop_poses:
-                    vx, vy, vrot, _ = prop_poses["Value"]
-                    val_pose = [_rf(sx + vx), _rf(sy - vy), vrot]
-                else:
                     val_pose = [sx, _rf(sy - (rect_bottom - 2.54)), 0]
-                mapped_pins, mapped_nc, _ = resolve_component_pins_with_symbol(
-                    comp["pins"], comp.get("nc", []), sym_info
-                )
-                resolved_pins_by_ref[comp["ref"]] = mapped_pins
-                pin_records = sym_info["pins"]
-            else:
-                pin_placements, _, rect_top, rect_bottom = lib_layouts[lid]
-                ref_pose = [sx, _rf(sy - (rect_top + 2.54)), 0]
-                val_pose = [sx, _rf(sy - (rect_bottom - 2.54)), 0]
-                mapped_pins = dict(comp["pins"])
-                mapped_nc = list(comp.get("nc", []))
-                resolved_pins_by_ref[comp["ref"]] = mapped_pins
-                pin_records = [
-                    {
-                        "number": pnum,
-                        "elec_type": "passive",
-                        "x": px,
-                        "y": py,
-                        "rot": prot,
-                    }
-                    for pnum, px, py, prot in pin_placements
-                ]
+                    mapped_pins = dict(comp["pins"])
+                    mapped_nc = list(comp.get("nc", []))
+                    resolved_pins_by_ref[comp["ref"]] = mapped_pins
+                    pin_records = [
+                        {
+                            "number": pnum,
+                            "elec_type": "passive",
+                            "x": px,
+                            "y": py,
+                            "rot": prot,
+                        }
+                        for pnum, px, py, prot in pin_placements
+                    ]
 
-            sym_inst: list[Any] = [
-                "symbol",
-                ["lib_id", QuotedStr(lid)],
-                ["at", sx, sy, 0],
-                ["unit", 1],
-                ["exclude_from_sim", "no"],
-                ["in_bom", "yes"],
-                ["on_board", "yes"],
-                ["dnp", "yes" if comp["dnp"] else "no"],
-                ["uuid", QuotedStr(sym_uuid)],
-                [
-                    "property",
-                    QuotedStr("Reference"),
-                    QuotedStr(comp["ref"]),
-                    ["at", *ref_pose],
-                    ["effects", ["font", ["size", 1.27, 1.27]]],
-                ],
-                [
-                    "property",
-                    QuotedStr("Value"),
-                    QuotedStr(comp["value"]),
-                    ["at", *val_pose],
-                    ["effects", ["font", ["size", 1.27, 1.27]]],
-                ],
-                [
-                    "property",
-                    QuotedStr("Footprint"),
-                    QuotedStr(comp["footprint"]),
+                is_vert_2pin = _is_vertical_2pin_symbol(pin_records)
+                if is_vert_2pin:
+                    # Place Reference/Value cleanly on the right side (left-aligned) so left-side horizontal labels never overlap.
+                    ref_pose = [_rf(sx + 3.81), _rf(sy - 1.27), 0]
+                    val_pose = [_rf(sx + 3.81), _rf(sy + 1.27), 0]
+
+                ref_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
+                val_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
+                if is_vert_2pin:
+                    ref_effects.append(["justify", "left"])
+                    val_effects.append(["justify", "left"])
+
+                sym_inst: list[Any] = [
+                    "symbol",
+                    ["lib_id", QuotedStr(lid)],
                     ["at", sx, sy, 0],
-                    ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                ],
-                [
-                    "property",
-                    QuotedStr("Datasheet"),
-                    QuotedStr(comp.get("datasheet", "")),
-                    ["at", sx, sy, 0],
-                    ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                ],
-            ]
-            if comp.get("lcsc"):
-                sym_inst.append(
+                    ["unit", 1],
+                    ["exclude_from_sim", "no"],
+                    ["in_bom", "yes"],
+                    ["on_board", "yes"],
+                    ["dnp", "yes" if comp["dnp"] else "no"],
+                    ["uuid", QuotedStr(sym_uuid)],
                     [
                         "property",
-                        QuotedStr("LCSC"),
-                        QuotedStr(comp["lcsc"]),
-                        ["at", sx, sy, 0],
-                        ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                    ]
-                )
-            if comp.get("mpn"):
-                sym_inst.append(
+                        QuotedStr("Reference"),
+                        QuotedStr(comp["ref"]),
+                        ["at", *ref_pose],
+                        ref_effects,
+                    ],
                     [
                         "property",
-                        QuotedStr("MPN"),
-                        QuotedStr(comp["mpn"]),
+                        QuotedStr("Value"),
+                        QuotedStr(comp["value"]),
+                        ["at", *val_pose],
+                        val_effects,
+                    ],
+                    [
+                        "property",
+                        QuotedStr("Footprint"),
+                        QuotedStr(comp["footprint"]),
                         ["at", sx, sy, 0],
                         ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                    ]
-                )
-
-            nc_set = set(mapped_nc)
-            for prec in pin_records:
-                pnum = str(prec["number"])
-                sym_inst.append(["pin", QuotedStr(pnum), ["uuid", new_uuid()]])
-                tip_x = _rf(sx + prec["x"])
-                tip_y = _rf(sy - prec["y"])
-                net_name = "" if pnum in nc_set else mapped_pins.get(pnum, "")
-                if net_name:
-                    elec = str(prec.get("elec_type", "passive"))
-                    if elec == "power_in":
-                        power_in_nets.add(net_name)
-                    elif elec == "power_out":
-                        power_out_nets.add(net_name)
-                    wires_and_labels.extend(_wire_and_label_for_pin(tip_x, tip_y, int(prec["rot"]), net_name))
-                else:
-                    wires_and_labels.append(["no_connect", ["at", tip_x, tip_y], ["uuid", new_uuid()]])
-
-            sym_inst.append(
-                [
-                    "instances",
+                    ],
                     [
-                        "project",
-                        QuotedStr(project),
-                        [
-                            "path",
-                            QuotedStr(f"/{root_uuid}"),
-                            ["reference", QuotedStr(comp["ref"])],
-                            ["unit", 1],
-                        ],
+                        "property",
+                        QuotedStr("Datasheet"),
+                        QuotedStr(comp.get("datasheet", "")),
+                        ["at", sx, sy, 0],
+                        ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
                     ],
                 ]
-            )
-            sch.append(sym_inst)
+                if comp.get("lcsc"):
+                    sym_inst.append(
+                        [
+                            "property",
+                            QuotedStr("LCSC"),
+                            QuotedStr(comp["lcsc"]),
+                            ["at", sx, sy, 0],
+                            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+                        ]
+                    )
+                if comp.get("mpn"):
+                    sym_inst.append(
+                        [
+                            "property",
+                            QuotedStr("MPN"),
+                            QuotedStr(comp["mpn"]),
+                            ["at", sx, sy, 0],
+                            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+                        ]
+                    )
 
-        row_step = math.ceil((max_span + 20.32) / 2.54) * 2.54
-        cur_y_mm = _rf(cur_y_mm + max(row_step, 30.48))
+                nc_set = set(mapped_nc)
+                for prec in pin_records:
+                    pnum = str(prec["number"])
+                    sym_inst.append(["pin", QuotedStr(pnum), ["uuid", new_uuid()]])
+                    tip_x = _rf(sx + prec["x"])
+                    tip_y = _rf(sy - prec["y"])
+                    max_content_x = max(max_content_x, tip_x + 22.0)
+                    max_content_y = max(max_content_y, tip_y + 10.0)
+                    net_name = "" if pnum in nc_set else mapped_pins.get(pnum, "")
+                    if net_name:
+                        elec = str(prec.get("elec_type", "passive"))
+                        if elec == "power_in":
+                            power_in_nets.add(net_name)
+                        elif elec == "power_out":
+                            power_out_nets.add(net_name)
+                        wires_and_labels.extend(
+                            _wire_and_label_for_pin(
+                                tip_x,
+                                tip_y,
+                                int(prec["rot"]),
+                                net_name,
+                                force_horizontal_left=is_vert_2pin,
+                            )
+                        )
+                    else:
+                        wires_and_labels.append(["no_connect", ["at", tip_x, tip_y], ["uuid", new_uuid()]])
+
+                max_content_x = max(max_content_x, sx + col_step_mm * 0.45)
+                max_content_y = max(max_content_y, sy + max(abs(rect_top), abs(rect_bottom)) + 10.0)
+
+                sym_inst.append(
+                    [
+                        "instances",
+                        [
+                            "project",
+                            QuotedStr(project),
+                            [
+                                "path",
+                                QuotedStr(f"/{root_uuid}"),
+                                ["reference", QuotedStr(comp["ref"])],
+                                ["unit", 1],
+                            ],
+                        ],
+                    ]
+                )
+                sch.append(sym_inst)
+
+            row_pad = 12.7 if col_step_mm <= 40.0 else 20.32
+            min_row = 20.32 if col_step_mm <= 40.0 else 30.48
+            row_step = math.ceil((max_span + row_pad) / 2.54) * 2.54
+            cur_y_mm = _rf(cur_y_mm + max(row_step, min_row))
 
     # Automatically insert power:PWR_FLAG for power_in nets that lack a power_out driver.
     undriven_pwr_nets = sorted(power_in_nets - power_out_nets)
@@ -615,7 +721,10 @@ def _build_kicad_sch_with_meta(
             flg_ref = f"#FLG{flg_idx:02d}"
             sch.append(make_pwr_flag_instance(flg_ref, fx, fy, project, root_uuid))
             wires_and_labels.extend(_wire_and_label_for_pin(fx, fy, 90, pnet))
+            max_content_x = max(max_content_x, fx + 20.0)
+            max_content_y = max(max_content_y, fy + 12.0)
 
+    paper_node[1] = QuotedStr(_select_schematic_paper(max_content_x, max_content_y))
     sch.extend(wires_and_labels)
     sch.append(["sheet_instances", ["path", QuotedStr("/"), ["page", QuotedStr("1")]]])
     return sch, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks

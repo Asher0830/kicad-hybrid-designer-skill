@@ -2,12 +2,197 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import math
 import re
 from collections import defaultdict
 from pathlib import Path
 
-from _sexp import find_all_sub, find_sub, parse_sexp, parse_xy, resolve_net_name
+from _sexp import find_all_sub, find_sub, is_gnd_name, parse_sexp, parse_xy, resolve_net_name
+
+_POWER_NAME_RE = re.compile(
+    r"^(?:[+-]?\d+(?:V\d+|\.\d+V|V)|V(?:CC|DD|BUS|BAT|IN|OUT|SYS|REG|REF|ANA|IO|CORE).*|GND.*|AGND|DGND|PGND|VSS)$",
+    re.IGNORECASE,
+)
+_CONNECTOR_REF_RE = re.compile(r"^(?:J|CN|CON|USB|RJ|ETH|HDMI|SD)\d*", re.IGNORECASE)
+_DIFF_RF_NET_RE = re.compile(
+    r"(?:USB_D|D_?[PN]$|ETH_|TX[PN]$|RX[PN]$|TD[PN]$|RD[PN]$|DIFF|LVDS|MIPI|RF_|ANT)",
+    re.IGNORECASE,
+)
+_SPI_CLK_NET_RE = re.compile(r"(?:SPI|SCK|SCLK|MOSI|MISO|QSPI|CLK|MCLK|BCLK|XTAL)", re.IGNORECASE)
+
+
+def _is_power_or_gnd_net(net_name: str) -> bool:
+    if not net_name:
+        return True
+    if is_gnd_name(net_name):
+        return True
+    return bool(_POWER_NAME_RE.match(net_name.strip()))
+
+
+def _infer_net_weights(pcb_path: Path, net_pins: dict[str, list[tuple[int, float, float]]]) -> dict[str, float]:
+    """Deterministically infer signal-flow net weights from sibling .kicad_pro + net name patterns."""
+    pro_classes: dict[str, set[str]] = defaultdict(set)
+    pro_patterns: list[tuple[str, str]] = []
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if pro_path.is_file():
+        try:
+            pro_data = json.loads(pro_path.read_text(encoding="utf-8-sig"))
+            net_settings = pro_data.get("net_settings") or {}
+            assigns = net_settings.get("netclass_assignments") or {}
+            if isinstance(assigns, dict):
+                for nname, clist in assigns.items():
+                    if isinstance(clist, list):
+                        for c in clist:
+                            pro_classes[str(nname)].add(str(c).upper())
+                    elif isinstance(clist, str):
+                        pro_classes[str(nname)].add(clist.upper())
+            patterns = net_settings.get("netclass_patterns") or []
+            if isinstance(patterns, list):
+                for pat_entry in patterns:
+                    if isinstance(pat_entry, dict) and pat_entry.get("pattern") and pat_entry.get("netclass"):
+                        pro_patterns.append((str(pat_entry["pattern"]), str(pat_entry["netclass"]).upper()))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    weights: dict[str, float] = {}
+    for net_name in net_pins:
+        if not net_name or is_gnd_name(net_name):
+            continue
+        classes = set(pro_classes.get(net_name, ()))
+        for pat, nc in pro_patterns:
+            if fnmatch.fnmatch(net_name, pat):
+                classes.add(nc)
+        if classes & {"RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF"}:
+            weights[net_name] = 3.0
+        elif classes & {"HS_CLK", "SPI"}:
+            weights[net_name] = 2.5
+        elif _DIFF_RF_NET_RE.search(net_name):
+            weights[net_name] = 3.0
+        elif _SPI_CLK_NET_RE.search(net_name):
+            weights[net_name] = 2.5
+        else:
+            weights[net_name] = 1.0
+    return weights
+
+
+def _detect_interposer_constraints(
+    components: list[dict],
+    net_pins: dict[str, list[tuple[int, float, float]]],
+) -> list[dict]:
+    """Auto-detect 2-6 pin interface parts sitting electrically between a >=16-pin IC and a connector."""
+    main_ics = {idx for idx, c in enumerate(components) if len(c["pads"]) >= 16}
+    connectors = {
+        idx
+        for idx, c in enumerate(components)
+        if _CONNECTOR_REF_RE.match(c["ref"]) and idx not in main_ics
+    }
+    if not main_ics or not connectors:
+        return []
+
+    constraints: list[dict] = []
+    for p_idx, comp in enumerate(components):
+        if comp["locked"] or p_idx in main_ics or p_idx in connectors:
+            continue
+        n_pads = len(comp["pads"])
+        if not (2 <= n_pads <= 6):
+            continue
+        sig_nets = {p["net"] for p in comp["pads"] if p["net"] and not _is_power_or_gnd_net(p["net"])}
+        if not sig_nets:
+            continue
+
+        ic_hits: dict[int, list[tuple[float, float]]] = defaultdict(list)
+        conn_hits: dict[int, int] = defaultdict(int)
+        for net_name in sig_nets:
+            for c_idx, lx, ly in net_pins.get(net_name, ()):
+                if c_idx in main_ics:
+                    ic_hits[c_idx].append((lx, ly))
+                elif c_idx in connectors:
+                    conn_hits[c_idx] += 1
+
+        if not ic_hits or not conn_hits:
+            continue
+        best_ic = max(ic_hits.items(), key=lambda kv: len(kv[1]))[0]
+        best_conn = max(conn_hits.items(), key=lambda kv: kv[1])[0]
+        constraints.append(
+            {
+                "comp_idx": p_idx,
+                "ic_idx": best_ic,
+                "conn_idx": best_conn,
+                "ic_pin_locals": tuple(ic_hits[best_ic]),
+                "weight": 1.0,
+            }
+        )
+    return constraints
+
+
+def _detect_bus_corridors(
+    components: list[dict],
+    net_pins: dict[str, list[tuple[int, float, float]]],
+    net_weights: dict[str, float],
+) -> list[dict]:
+    """Auto-detect high-speed inter-IC bus corridors (>=3 shared HS nets) to keep 2-pin decaps out of the lane."""
+    main_ics = sorted(idx for idx, c in enumerate(components) if len(c["pads"]) >= 16)
+    if len(main_ics) < 2:
+        return []
+
+    pair_nets: dict[tuple[int, int], list[str]] = defaultdict(list)
+    for net_name, pins in net_pins.items():
+        if net_weights.get(net_name, 1.0) < 2.5:
+            continue
+        touched_ics = sorted({c_idx for c_idx, _, _ in pins if c_idx in main_ics})
+        if len(touched_ics) < 2:
+            continue
+        for i in range(len(touched_ics)):
+            for j in range(i + 1, len(touched_ics)):
+                pair_nets[(touched_ics[i], touched_ics[j])].append(net_name)
+
+    corridors: list[dict] = []
+    for (ic_a, ic_b), shared_nets in sorted(pair_nets.items()):
+        if len(shared_nets) < 3:
+            continue
+        bus_net_set = set(shared_nets)
+        pins_a: list[tuple[float, float]] = []
+        pins_b: list[tuple[float, float]] = []
+        for net_name in shared_nets:
+            for c_idx, lx, ly in net_pins.get(net_name, ()):
+                if c_idx == ic_a:
+                    pins_a.append((lx, ly))
+                elif c_idx == ic_b:
+                    pins_b.append((lx, ly))
+        if not pins_a or not pins_b:
+            continue
+        obstructors: list[int] = []
+        for idx, c in enumerate(components):
+            if c["locked"] or idx in (ic_a, ic_b) or len(c["pads"]) != 2:
+                continue
+            c_nets = {p["net"] for p in c["pads"] if p["net"]}
+            if c_nets & bus_net_set:
+                continue
+            obstructors.append(idx)
+        if not obstructors:
+            continue
+        span_a = max(
+            max(p[0] for p in pins_a) - min(p[0] for p in pins_a),
+            max(p[1] for p in pins_a) - min(p[1] for p in pins_a),
+        )
+        span_b = max(
+            max(p[0] for p in pins_b) - min(p[0] for p in pins_b),
+            max(p[1] for p in pins_b) - min(p[1] for p in pins_b),
+        )
+        corridor_hw = max(3.0, min(6.0, 0.5 * max(span_a, span_b) + 1.0))
+        corridors.append(
+            {
+                "ic_a": ic_a,
+                "ic_b": ic_b,
+                "pins_a": tuple(pins_a),
+                "pins_b": tuple(pins_b),
+                "corridor_half_w": corridor_hw,
+                "obstructor_indices": tuple(obstructors),
+            }
+        )
+    return corridors
 
 from .geometry import (
     _DEFAULT_EMPTY_HALF_EXTENT_MM,
@@ -241,6 +426,38 @@ def extract_placement_problem(
             native_locked = _is_footprint_locked_native(item)
             locked = native_locked or is_hole or (ref in lock_refs)
 
+            # Reserve a 2.0 mm fanout breathing halo around unlocked multi-pin fine-pitch ICs
+            # (e.g., LQFP-48 / QFN-32+ with <= 0.65 mm pitch) so passives do not wall off pin escapes.
+            if not locked and len(pads) >= 24:
+                min_pitch = 99.0
+                for pi in range(len(pads)):
+                    pxi, pyi = pads[pi]["lx"], pads[pi]["ly"]
+                    for pj in range(pi + 1, len(pads)):
+                        d_ij = math.hypot(pxi - pads[pj]["lx"], pyi - pads[pj]["ly"])
+                        if 0.05 < d_ij < min_pitch:
+                            min_pitch = d_ij
+                if min_pitch <= 0.65 and fp_layer in side_geoms:
+                    halo = 2.0
+                    g_fp = side_geoms[fp_layer]
+                    ax0, ay0, ax1, ay1 = _rotate_geom_aabb(g_fp["pts"], g_fp["circles"], 0.0)
+                    g_fp["pts"] = [
+                        (ax0 - halo, ay0 - halo),
+                        (ax1 + halo, ay0 - halo),
+                        (ax1 + halo, ay1 + halo),
+                        (ax0 - halo, ay1 + halo),
+                    ]
+                    g_fp["circles"] = []
+                    for r_key in pre_rots:
+                        rel_side_bboxes_by_rot[r_key] = {
+                            s: _rotate_geom_aabb(g["pts"], g["circles"], r_key)
+                            for s, g in side_geoms.items()
+                        }
+                    base_union_boxes = rel_side_bboxes_by_rot[0.0].values()
+                    u_min_x = min(b[0] for b in base_union_boxes)
+                    u_min_y = min(b[1] for b in base_union_boxes)
+                    u_max_x = max(b[2] for b in base_union_boxes)
+                    u_max_y = max(b[3] for b in base_union_boxes)
+
             components.append(
                 {
                     "ref": ref,
@@ -384,6 +601,10 @@ def extract_placement_problem(
                 }
             )
 
+    net_weights = _infer_net_weights(pcb_path, net_pins)
+    interposer_constraints = _detect_interposer_constraints(components, net_pins)
+    bus_corridors = _detect_bus_corridors(components, net_pins, net_weights)
+
     return {
         "root": root,
         "board": board,
@@ -391,6 +612,9 @@ def extract_placement_problem(
         "outline_anchor": outline_anchor,
         "components": components,
         "net_pins": net_pins,
+        "net_weights": net_weights,
+        "interposer_constraints": interposer_constraints,
+        "bus_corridors": bus_corridors,
         "keepout_zones": keepout_zones,
         "proximity_groups": resolved_groups,
         "unresolved_group_refs": unresolved_group_refs,
