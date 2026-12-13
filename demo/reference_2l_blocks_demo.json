@@ -1,0 +1,173 @@
+{
+  "schema_version": 2,
+  "project": "jlcpcb_2l_i2c_power_hub",
+  "source_of_truth": "contract",
+  "board": {
+    "width_mm": 60.0,
+    "height_mm": 40.0,
+    "layers": 2,
+    "thickness_mm": 1.6
+  },
+  "fab": {
+    "mode": "jlcpcb-2l",
+    "power_current_a": 1.0,
+    "temp_rise_c": 20.0,
+    "copper_oz": 1.0
+  },
+  "includes": [
+    "../resources/blocks/ldo_3v3_ams1117.json",
+    "../resources/blocks/i2c_pullups.json"
+  ],
+  "netclasses": {
+    "POWER": ["VBUS", "+3V3", "GND"],
+    "LOGIC": ["I2C_SDA", "I2C_SCL"],
+    "DEFAULT": ["PWR_LED_A"]
+  },
+  "mounting_holes": [
+    {
+      "ref": "H1",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 4.5,
+      "y_mm": 4.5,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H2",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 55.5,
+      "y_mm": 4.5,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H3",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 4.5,
+      "y_mm": 35.5,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H4",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 55.5,
+      "y_mm": 35.5,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    }
+  ],
+  "components": [
+    {
+      "ref": "J_PWR",
+      "value": "PWR_5V_IN",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "lcsc": "C124375",
+      "x_mm": 6.5,
+      "y_mm": 19.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": {
+        "1": "VBUS",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "J_HOST",
+      "value": "I2C_HOST_4P",
+      "lib_id": "Connector_Generic:Conn_01x04",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "lcsc": "C124377",
+      "x_mm": 49.5,
+      "y_mm": 9.5,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": {
+        "1": "+3V3",
+        "2": "GND",
+        "3": "I2C_SDA",
+        "4": "I2C_SCL"
+      }
+    },
+    {
+      "ref": "J_SENSOR",
+      "value": "I2C_SENSOR_4P",
+      "lib_id": "Connector_Generic:Conn_01x04",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "lcsc": "C124377",
+      "x_mm": 49.5,
+      "y_mm": 21.5,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": {
+        "1": "+3V3",
+        "2": "GND",
+        "3": "I2C_SDA",
+        "4": "I2C_SCL"
+      }
+    },
+    {
+      "ref": "R_PWR_LED",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C21190",
+      "x_mm": 24.0,
+      "y_mm": 30.0,
+      "pins": {
+        "1": "+3V3",
+        "2": "PWR_LED_A"
+      }
+    },
+    {
+      "ref": "D_PWR_LED",
+      "value": "Green",
+      "lib_id": "Device:LED",
+      "footprint": "LED_SMD:LED_0603_1608Metric",
+      "lcsc": "C72043",
+      "x_mm": 28.0,
+      "y_mm": 30.0,
+      "pins": {
+        "1": "GND",
+        "2": "PWR_LED_A"
+      }
+    }
+  ],
+  "pours": [
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "clearance_mm": 0.3,
+      "priority": 0,
+      "min_thickness_mm": 0.25,
+      "thermal_gap_mm": 0.4,
+      "thermal_bridge_width_mm": 0.4,
+      "points_mm": [[0.5, 0.5], [59.5, 0.5], [59.5, 39.5], [0.5, 39.5]]
+    }
+  ],
+  "placement": {
+    "mode": "balanced",
+    "seed": 42
+  },
+  "routing": {
+    "strategy": "astar",
+    "polish_45deg": true,
+    "chamfer_mm": 0.3
+  }
+}

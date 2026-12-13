@@ -14,13 +14,24 @@
 
 ## 專案核心特色
 
-1. **單一規格來源與雙向增量 ECO**：支援從宣告式 `design.json`（Contract v2）搭配模組化子電路積木開板（**Scenario A**），或匯入既有 `.kicad_sch` 並開啟 SHA-256 唯讀保護（`--preserve-sch`，**Scenario B**）。後續修改皆可透過純 AST 雙向 ECO 與 KiCad GUI 增量同步，不洗掉未鎖定擺件與既有合法銅線。
+1. **單一規格來源與雙向增量 ECO**：支援從宣告式 `design.json`（Contract v2）搭配模組化子電路積木開板（**Scenario A**），或匯入既有 `.kicad_sch` 並執行唯讀保護驗證（`run_pipeline.py --preserve-sch` SHA-256 鎖定，**Scenario B**）。後續修改皆可透過純 AST 雙向 ECO 與 KiCad GUI 增量同步，不洗掉未鎖定擺件與既有合法銅線。
 2. **物理疊構阻抗計算與約束感知擺件**：內建微帶線 / CBCPWG 阻抗與 IPC-2152 載流線寬計算器以自動生成 `.kicad_dru` / `.kicad_pro` 規則；搭配決定性擺件最佳化引擎，支援連接器／螺絲孔鎖定、RF 禁區迴避、退耦電容就近吸附、呼吸間距控制與零重疊合法化。
 3. **多策略原生佈線與銅線幾何拋光**：針對 2–6 層板提供純 Python A\* 佈線器（支援細間距 QFN/LQFP 扇出與阻抗耦合差動對等長及回流縫合過孔），針對單面 DIY 板提供有序匯流排走廊佈線器與 THT 腹底穿線，並自動完成 45° 倒角修整；超高網路數舊版複雜板亦可視需要銜接 FreeRouting。
 4. **4 大自動化鐵律與靜態 SI/EMC 防呆**：強制透過即時 `kicad-cli` 與無頭 `pcbnew` 鋪銅重填（zone refill），同時滿足 `ERC = 0`、`100% 物理銅連通`（`DRC 未連線 = 0` 且 AST `incomplete_nets = 0`）、`DRC = 0` 與 `SI-001`..`SI-006` 靜態審計才放行輸出，失敗時並回傳精確座標層級的 `repair_suggestions`。
 5. **橫跨單面水洗 DIY 到 6 層 JLCPCB SMT（含視覺預覽）**：同一套管線即可涵蓋單面 DIY 水洗蝕刻包（1:1 鏡像 `etch_mirror_B_Cu.pdf`、鑽孔圖、跳線清單）至 2 / 4 / 6 層 JLCPCB SMT 與電源馬達 EMC 製造包（`gerbers_and_drill.zip`、LCSC BOM、Y 軸補償 CPL、3D STEP），並自動繪製正反面 PNG 與電路圖 SVG 預覽。
 
 > 通過腳本檢查不代表板子完全無誤或能直接量產—詳細驗收基準、實測邊界與失敗介入案例請參閱 [docs/acceptance.md](./docs/acceptance.md)。
+
+---
+
+## 實測成品視覺預覽
+
+以下皆為 [`demo/`](./demo/) 內可一鍵重現規格通過 **4 大自動化鐵律** 後自動渲染的真實電路板預覽（`reports/preview_pcb_*.png`）：
+
+| 4 層高速板正面（`F.Cu`） | 4 層高速板背面（`B.Cu`） | 單面水洗 DIY 背面（`B.Cu`） |
+| :---: | :---: | :---: |
+| ![4 層高速板正面](./docs/images/4l_highspeed_top.png) | ![4 層高速板背面](./docs/images/4l_highspeed_bottom.png) | ![單面 DIY 背面](./docs/images/diy_esp32_bottom.png) |
+| ESP32-S3 + W5500 `0.50 mm` LQFP-48 + USB-C + 100M Ethernet（[規格](./demo/reference_4l_highspeed_eth.json)） | 異層耦合 `USB_D` 差動對 + GND 鋪銅與回流縫合過孔 | 零過孔、`0` `F.Cu` 銅線、45° 倒角匯流排（[規格](./demo/reference_esp32_closed_loop.json)） |
 
 ---
 
@@ -66,9 +77,32 @@ git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git
 cd kicad-hybrid-designer-skill
 ```
 
+#### 範例清單（[`demo/`](./demo/)）
+
+| 範例檔案 | 流程 / 疊構 | 展示重點 |
+| :--- | :--- | :--- |
+| [`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json) | 4 層 `jlcpcb-4l-highspeed`（`85 × 55 mm`） | 旗艦 ESP32-S3 + W5500 + USB-C + Ethernet（`43` 元件、`3` 組差動對、內建 A\*） |
+| [`demo/reference_2l_blocks_demo.json`](./demo/reference_2l_blocks_demo.json) | 2 層 `jlcpcb-2l`（`60 × 40 mm`） | 模組化 `includes` 組合示範（引用 `ldo_3v3_ams1117` + `i2c_pullups` 積木） |
+| [`demo/reference_esp32_closed_loop.json`](./demo/reference_esp32_closed_loop.json) | 單面 `diy-water-wash`（`100 × 65 mm`） | 單面 `B.Cu` 走廊佈線 + 45° 倒角拋光 + 1:1 鏡像蝕刻 PDF |
+| [`demo/scenario_b_sample/sample_ldo_board.kicad_sch`](./demo/scenario_b_sample/sample_ldo_board.kicad_sch) | 2 層既有 `.kicad_sch`（`50 × 35 mm`） | 端到端 Scenario B 網表匯入與 `--preserve-sch` 唯讀建板範本 |
+| [`demo/reference_esp32_diy.json`](./demo/reference_esp32_diy.json) + [`run_comparison.py`](./demo/run_comparison.py) | 單面擺件基準對照（`120 × 85 mm`） | 可重現三方擺件比較（隨機 vs 人工 vs 最佳化引擎） |
+
 #### Scenario A：從規格出發一鍵閉環建板（`design.json` → 製造包）
 
 ```bash
+# 旗艦 4 層高速 ESP32-S3 + W5500 乙太網路板（純 Python 內建 A*）
+python ./scripts/run_pipeline.py \
+  --spec ./demo/reference_4l_highspeed_eth.json \
+  --out-dir ./_4l_build \
+  --export-dir ./_4l_build/fab
+
+# 模組化 2 層 JLCPCB I2C + LDO 板（使用 resources/blocks/* 積木 includes）
+python ./scripts/run_pipeline.py \
+  --spec ./demo/reference_2l_blocks_demo.json \
+  --out-dir ./_2l_build \
+  --export-dir ./_2l_build/fab
+
+# 單面水洗 DIY 參考板
 python ./scripts/run_pipeline.py \
   --spec ./demo/reference_esp32_closed_loop.json \
   --out-dir ./_esp32_build \
@@ -77,25 +111,26 @@ python ./scripts/run_pipeline.py \
 
 - 首次執行會依序完成：`--validate --deep` 前置驗證 → 計算阻抗並產生 DRU/PRO → 生成原生 `.kicad_sch` / `.kicad_pcb` → 零重疊擺件最佳化 → 原生佈線與 45° 倒角 → 無頭鋪銅重填 → 4 大鐵律驗證 → 輸出製造包與 `reports/preview_*.png|.svg`（加上 `--skip-preview` 可略過預覽圖繪製）。
 - 後續修改 `design.json` 並對同一 `--out-dir` 重跑時，會自動執行 Forward ECO 增量更新，保留未鎖定零件座標與既有合法銅線。
-- 若驗證未過，請檢視 `./_esp32_build/reports/pipeline_report.json` 中的 `repair_suggestions`（含板面座標與局部相對座標）。
+- 若驗證未過，請檢視 `<out-dir>/reports/pipeline_report.json` 中的 `repair_suggestions`（含板面座標與局部相對座標）。
 
 #### Scenario B：既有電路圖匯入並啟用唯讀保護（`--preserve-sch`）
 
-若已在 KiCad 繪製好 `.kicad_sch`，可匯入轉為 Contract v2 並開啟 SHA-256 唯讀鎖定，確保 `run_pipeline.py` 與 `sync_eco.py` 絕不改寫原始電路圖：
+若已在 KiCad 繪製好 `.kicad_sch`，可直接用內建範本體驗：`import_schematic.py` 會匯出網表並轉為 Contract v2，接著由 `run_pipeline.py --preserve-sch` 以 SHA-256 保護原始 `.kicad_sch` 絕不被改寫：
 
 ```bash
 python ./scripts/import_schematic.py \
-  --sch ./path/to/my_board.kicad_sch \
-  --out ./my_board.json \
-  --preserve-sch
+  --sch ./demo/scenario_b_sample/sample_ldo_board.kicad_sch \
+  --out ./_scenario_b_build/design.json \
+  --mode jlcpcb-2l --width-mm 50 --height-mm 35 --layers 2
 
 python ./scripts/run_pipeline.py \
-  --spec ./my_board.json \
-  --out-dir ./build \
-  --export-dir ./fab_pack
+  --spec ./_scenario_b_build/design.json \
+  --out-dir ./_scenario_b_build/out \
+  --export-dir ./_scenario_b_build/fab \
+  --preserve-sch
 ```
 
-*（支援透過 `kicad-cli sch export netlist --format kicadsexpr` 線上解析，或於無頭 CI 環境使用 `--net ./path/to/my_board.net` 離線匯入。）*
+*（支援透過 `kicad-cli sch export netlist --format kicadsexpr` 線上解析，或於無頭 CI 環境使用 `--net ./path/to/board.net` 離線匯入。）*
 
 ---
 
@@ -124,8 +159,8 @@ python ./scripts/run_pipeline.py \
 
 | 腳本 | 角色定位 | 核心能力 |
 | :--- | :--- | :--- |
-| `run_pipeline.py` | 端到端閉環總控管線 | 深度前置檢核、首次建板／ECO、擺件、佈線、鋪銅重填、4 大鐵律與製造包／預覽圖 |
-| `import_schematic.py` | Scenario B 電路圖匯入器 | 解析 `.kicad_sch`（經 `kicad-cli` 或 `--net`）轉為 Contract v2，並附 SHA-256 `--preserve-sch` 鎖定 |
+| `run_pipeline.py` | 端到端閉環總控管線 | 深度前置檢核、首次建板／ECO、擺件、佈線、鋪銅重填、4 大鐵律、`--preserve-sch` 與製造包／預覽圖 |
+| `import_schematic.py` | Scenario B 電路圖匯入器 | 解析 `.kicad_sch`（經 `kicad-cli` 或 `--net`）轉為 Contract v2（`source_of_truth: "schematic"`） |
 | `scaffold_kicad.py` | 規格驗證與 KiCad 建構器 | `--validate --deep` 腳位與新手子電路防呆、`--search-lib` 模糊搜尋庫元件、產生 `.kicad_sch`/`.kicad_pcb` |
 | `calc_impedance.py` | 閉式阻抗與設計規則產生器 | 微帶線 / CBCPWG 計算（`jlc-2l`、`jlc-4l-3313`、`jlc-6l-3313`）、IPC-2152 載流線寬、輸出 `.kicad_dru`/`.kicad_pro` |
 | `optimize_placement.py` | 約束感知擺件引擎 | 力導引 + 模擬退火／基因演算法，含禁區迴避、呼吸間距與 0 重疊合法化 |
@@ -182,7 +217,7 @@ python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb -
 
 ## 實測效能與基準數據
 
-### 1. 4 層高速嵌入式參考板（`jlcpcb-4l-highspeed`，純內建 A\*）
+### 1. 4 層高速嵌入式參考板（[`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json)，純內建 A\*）
 
 於 **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`** 環境實測 **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4 層板（`43` 顆元件、`0.50 mm` 細間距 QFN/LQFP、`3` 組阻抗差動對），全程使用 **內建純 Python A\***（`--routing-strategy astar`，零 Java、零外部 MCP）：
 
@@ -218,7 +253,7 @@ python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb -
 
 ## 適用邊界、防呆限制與選配元件
 
-- **明確超出範圍**：SPICE 電路模擬、`> 6 GHz` 全波 3D 電磁場求解、自動化大型 BGA / FPGA（`> 256` 球腳）/ HDI 微盲埋孔 / DDR4 / PCIe 扇出（僅支援對既有 `.kicad_pcb` 靜態稽核）、拼板或軟硬結合板 3D 彎折包絡（拼板請使用 KiKit / KiBot），以及從零自動生成多單元 `.kicad_sym`（既有電路圖請走 Scenario B `import_schematic.py --preserve-sch`）。
+- **明確超出範圍**：SPICE 電路模擬、`> 6 GHz` 全波 3D 電磁場求解、自動化大型 BGA / FPGA（`> 256` 球腳）/ HDI 微盲埋孔 / DDR4 / PCIe 扇出（僅支援對既有 `.kicad_pcb` 靜態稽核）、拼板或軟硬結合板 3D 彎折包絡（拼板請使用 KiKit / KiBot），以及從零自動生成多單元 `.kicad_sym`（既有電路圖請走 Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`）。
 - **通用方框備援符號 ERC 邊界**：若執行環境缺乏本機 KiCad `.kicad_sym` 符號庫（`--no-kicad-lib` 或無 KiCad 的 CI 環境），備援方框腳位會以 `passive` 定義，因此 `kicad-cli sch erc` 無法抓出該元件的未驅動電源或輸出衝突。
 - **JLCPCB SMT 貼片方向覆核**：送單前請務必於 JLCPCB 3D 貼片預覽頁面確認元件零度旋轉方向（可於 `design.json` 以 `jlcpcb_rot_offset` 微調角度）。
 - **選配外部 FreeRouting 附加元件**：2–6 層板預設由零 Java 的內建 A\* 引擎直接完成。僅當低速網路數多且流程報告主動發出 `freerouting_advisory`（低速網路 `>= 80` 條，或內建 A\* 後仍剩 `>= 5` 條低速未連線）時，方可視需求安裝 **Java 25+** 與獨立 `freerouting-executable.jar`（`>= 2.1`，因 FreeRouting 採 GPLv3 而本專案採 MIT 授權故不隨附打包）以啟用 `--routing-strategy hybrid`。
@@ -231,11 +266,11 @@ python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb -
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-- **`325` 項單元與整合測試**：涵蓋 **Ubuntu、macOS、Windows** 跨平台與 **Python `3.10`、`3.11`、`3.13`**，並結合 **Bandit** 與 **CodeQL** 靜態安全掃描。
+- **自動化單元與整合測試套件**：涵蓋 **Ubuntu、macOS、Windows** 跨平台與 **Python `3.10`、`3.11`、`3.13`**，並結合 **Bandit** 與 **CodeQL** 靜態安全掃描。
 - **官方 KiCad Docker 即時矩陣**：CI 針對官方 `kicad/kicad:8.0`、`9.0`、`10.0` 容器映象執行真實 ERC、DRC、鋪銅重填與製造包輸出測試。
 
 ## 授權與致謝
 
 - **程式碼（`scripts/`、`tests/`、`demo/`）**：[MIT License](./LICENSE)
-- **設計規則與參考文件（`resources/*.kicad_dru`、`references/`）**：[CC-BY-SA-4.0](./LICENSE-DOCS)
+- **設計規則與參考文件（`resources/*.kicad_dru`, `references/`）**：[CC-BY-SA-4.0](./LICENSE-DOCS)
 - 由 **Antigravity / Gemini** 協助建構開發，並參考致敬 **KiCad**、**FreeRouting** 與 **JLCPCB** 開源硬體生態流程。

@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Fast contract, schematic, and visual-asset tests for files in `demo/` and `docs/images/`."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+DEMO_DIR = REPO_ROOT / "demo"
+DOCS_IMAGES_DIR = REPO_ROOT / "docs" / "images"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from scripts import _kicad_env, import_schematic  # noqa: E402
+from scripts._scaffold import validate_and_normalize_contract  # noqa: E402
+from scripts._sexp import find_all_sub, find_sub, parse_sexp  # noqa: E402
+
+
+class TestDemoSpecs(unittest.TestCase):
+    def test_4l_highspeed_demo_contract_valid(self) -> None:
+        spec_path = DEMO_DIR / "reference_4l_highspeed_eth.json"
+        self.assertTrue(spec_path.is_file(), f"Missing demo spec: {spec_path}")
+        raw_text = spec_path.read_text(encoding="utf-8")
+        lower_text = raw_text.lower()
+        self.assertNotIn("c:\\users", lower_text)
+        self.assertNotIn("hsieh", lower_text)
+        self.assertNotIn("test_my_skill", lower_text)
+
+        raw = json.loads(raw_text)
+        norm = validate_and_normalize_contract(raw, base_dir=spec_path.parent)
+        self.assertEqual(norm["board"]["layers"], 4)
+        self.assertEqual(norm["fab"]["mode"], "jlcpcb-4l-highspeed")
+        self.assertEqual(len(norm["components"]), 43)
+
+    def test_2l_blocks_demo_resolves_includes(self) -> None:
+        spec_path = DEMO_DIR / "reference_2l_blocks_demo.json"
+        self.assertTrue(spec_path.is_file(), f"Missing demo spec: {spec_path}")
+        raw = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(raw.get("includes") or []), 2)
+
+        norm = validate_and_normalize_contract(raw, base_dir=spec_path.parent)
+        self.assertEqual(norm["board"]["layers"], 2)
+        self.assertEqual(norm["board"]["width_mm"], 60.0)
+        self.assertEqual(norm["board"]["height_mm"], 40.0)
+        self.assertEqual(norm["fab"]["mode"], "jlcpcb-2l")
+
+        refs = {c["ref"] for c in norm["components"]}
+        self.assertTrue({"U_LDO", "R_I2C_SDA", "R_I2C_SCL", "J_PWR", "J_HOST", "J_SENSOR"}.issubset(refs))
+        self.assertEqual(len(norm["placement"]["groups"]), 1)
+        self.assertEqual(norm["placement"]["groups"][0]["anchor"], "U_LDO")
+
+    def test_scenario_b_sample_schematic_valid(self) -> None:
+        sch_path = DEMO_DIR / "scenario_b_sample" / "sample_ldo_board.kicad_sch"
+        self.assertTrue(sch_path.is_file(), f"Missing Scenario B schematic: {sch_path}")
+        sch_text = sch_path.read_text(encoding="utf-8")
+        ast = parse_sexp(sch_text)
+        self.assertIsInstance(ast, list)
+        self.assertEqual(ast[0], "kicad_sch")
+        self.assertIsNotNone(find_sub(ast, "lib_symbols"))
+
+        sym_instances = [
+            node
+            for node in ast
+            if isinstance(node, list) and node and node[0] == "symbol" and find_sub(node, "lib_id") is not None
+        ]
+        self.assertGreaterEqual(len(sym_instances), 8)
+        self.assertGreater(len(find_all_sub(ast, "wire")), 0)
+
+        kicad_cli = _kicad_env.find_kicad_cli()
+        if kicad_cli:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_spec = Path(tmp) / "design.json"
+                summary = import_schematic.import_schematic_to_contract(
+                    sch_path,
+                    out_spec,
+                    mode="jlcpcb-2l",
+                    width_mm=50.0,
+                    height_mm=35.0,
+                    layers=2,
+                    kicad_cli=kicad_cli,
+                )
+                self.assertEqual(summary["components_count"], 8)
+                imported = json.loads(out_spec.read_text(encoding="utf-8"))
+                self.assertEqual(imported["source_of_truth"], "schematic")
+
+    def test_docs_preview_images_exist(self) -> None:
+        expected = (
+            "4l_highspeed_top.png",
+            "4l_highspeed_bottom.png",
+            "diy_esp32_bottom.png",
+        )
+        for name in expected:
+            img_path = DOCS_IMAGES_DIR / name
+            self.assertTrue(img_path.is_file(), f"Missing preview PNG: {img_path}")
+            header = img_path.read_bytes()[:8]
+            self.assertEqual(header, b"\x89PNG\r\n\x1a\n", f"Invalid PNG signature in {img_path}")
+
+
+if __name__ == "__main__":
+    unittest.main()

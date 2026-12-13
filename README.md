@@ -14,13 +14,24 @@ A **zero-dependency Pure Python (3.10+ stdlib only) closed-loop PCB engineering 
 
 ## Project Features
 
-1. **Single-Source Contract & Dual-Entry ECO**: Start from a declarative `design.json` (Contract v2) composed with reusable subcircuit blocks (**Scenario A**) or import an existing `.kicad_sch` with SHA-256 read-only protection (`--preserve-sch`, **Scenario B**). Re-runs sync edits bidirectionally with KiCad GUI via pure-AST ECO without wiping unlocked layout or surviving copper.
+1. **Single-Source Contract & Dual-Entry ECO**: Start from a declarative `design.json` (Contract v2) composed with reusable subcircuit blocks (**Scenario A**) or import an existing `.kicad_sch` and enforce SHA-256 read-only schematic protection (`run_pipeline.py --preserve-sch`, **Scenario B**). Re-runs sync edits bidirectionally with KiCad GUI via pure-AST ECO without wiping unlocked layout or surviving copper.
 2. **Physics-Based Stackup, Impedance & Constraint-Aware Placement**: Computes microstrip/CBCPWG impedance and IPC-2152 trace widths to emit tailored `.kicad_dru` and `.kicad_pro` rules, paired with a deterministic placement optimizer featuring locked connectors/mounting holes, RF keepout avoidance, IC decoupling proximity, breathing gap control, and 0-overlap legalization.
 3. **Multi-Strategy Native Routing & Geometry Polish**: Combines a built-in Pure-Python A\* router for 2–6 layer boards (fine-pitch QFN/LQFP fanout and impedance-matched coupled differential pairs with return stitching vias and length matching), an ordered bus-corridor router with THT belly-bridging for single-sided DIY boards, automatic 45° chamfer polishing, and an optional FreeRouting handoff for very high-net-count legacy designs.
 4. **4 Automated Iron Laws & Static SI/EMC Guardrails**: Enforces live `kicad-cli` `ERC = 0`, `100%` physical copper connectivity (`DRC unconnected = 0` + AST `incomplete_nets = 0`), `DRC = 0`, and `SI-001`..`SI-006` static SI/EMC checks (with headless `pcbnew` copper zone refill) before releasing outputs, generating coordinate-bearing `repair_suggestions` whenever a gate fails.
 5. **From Single-Sided DIY Etching to 6-Layer JLCPCB SMT (+ Visual Previews)**: One unified pipeline covering 1-layer DIY water-wash packs (`etch_mirror_B_Cu.pdf`, drill map, jumper list) through 2/4/6-layer JLCPCB SMT & power/motor EMC packs (`gerbers_and_drill.zip`, LCSC BOM, Y-compensated CPL, 3D STEP), plus automatic top/bottom PNG and schematic SVG previews.
 
 > Passing these scripts does not mean a board is bug-free or ready for mass production—see [docs/acceptance.md](./docs/acceptance.md) for verified criteria, benchmark boundaries, and failure cases.
+
+---
+
+## Visual Output Previews
+
+Real boards rendered automatically (`reports/preview_pcb_*.png`) from the runnable specs in [`demo/`](./demo/) after passing all **4 Automated Iron Laws**:
+
+| 4-Layer High-Speed Top (`F.Cu`) | 4-Layer High-Speed Bottom (`B.Cu`) | Single-Sided DIY Etch (`B.Cu`) |
+| :---: | :---: | :---: |
+| ![4-Layer High-Speed Top](./docs/images/4l_highspeed_top.png) | ![4-Layer High-Speed Bottom](./docs/images/4l_highspeed_bottom.png) | ![Single-Sided DIY Bottom](./docs/images/diy_esp32_bottom.png) |
+| ESP32-S3 + W5500 `0.50 mm` LQFP-48 + USB-C + 100M Ethernet ([spec](./demo/reference_4l_highspeed_eth.json)) | Alt-layer coupled `USB_D` diff pair + GND pour & return stitching vias | Zero vias, `0` `F.Cu` copper, 45° chamfered bus ([spec](./demo/reference_esp32_closed_loop.json)) |
 
 ---
 
@@ -66,9 +77,32 @@ git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git
 cd kicad-hybrid-designer-skill
 ```
 
-#### Scenario A: Spec-First Closed-Loop Reference Build (`design.json` → Fab Pack)
+#### Demo Catalog ([`demo/`](./demo/))
+
+| Demo File | Workflow / Stackup | Highlights |
+| :--- | :--- | :--- |
+| [`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json) | 4-Layer `jlcpcb-4l-highspeed` (`85 × 55 mm`) | Flagship ESP32-S3 + W5500 + USB-C + Ethernet (`43` parts, `3` diff pairs, built-in A\*) |
+| [`demo/reference_2l_blocks_demo.json`](./demo/reference_2l_blocks_demo.json) | 2-Layer `jlcpcb-2l` (`60 × 40 mm`) | Modular `includes` composition (`ldo_3v3_ams1117` + `i2c_pullups` blocks) |
+| [`demo/reference_esp32_closed_loop.json`](./demo/reference_esp32_closed_loop.json) | 1-Layer `diy-water-wash` (`100 × 65 mm`) | Single-sided `B.Cu` corridor routing + 45° chamfer polish + mirrored etch PDF |
+| [`demo/scenario_b_sample/sample_ldo_board.kicad_sch`](./demo/scenario_b_sample/sample_ldo_board.kicad_sch) | 2-Layer Existing `.kicad_sch` (`50 × 35 mm`) | End-to-end Scenario B netlist import & `--preserve-sch` read-only build |
+| [`demo/reference_esp32_diy.json`](./demo/reference_esp32_diy.json) + [`run_comparison.py`](./demo/run_comparison.py) | 1-Layer Placement Benchmark (`120 × 85 mm`) | Reproducible 3-way comparison (Random vs Manual vs Optimizer) |
+
+#### Scenario A: Spec-First Closed-Loop Builds (`design.json` → Fab Pack)
 
 ```bash
+# Flagship 4-layer high-speed ESP32-S3 + W5500 Ethernet board (Pure-Python A*)
+python ./scripts/run_pipeline.py \
+  --spec ./demo/reference_4l_highspeed_eth.json \
+  --out-dir ./_4l_build \
+  --export-dir ./_4l_build/fab
+
+# Modular 2-layer JLCPCB I2C + LDO hub using reusable resources/blocks/* includes
+python ./scripts/run_pipeline.py \
+  --spec ./demo/reference_2l_blocks_demo.json \
+  --out-dir ./_2l_build \
+  --export-dir ./_2l_build/fab
+
+# Single-sided DIY water-wash board
 python ./scripts/run_pipeline.py \
   --spec ./demo/reference_esp32_closed_loop.json \
   --out-dir ./_esp32_build \
@@ -77,25 +111,26 @@ python ./scripts/run_pipeline.py \
 
 - First run validates (`--validate --deep`), computes DRU/PRO rules, scaffolds native `.kicad_sch` / `.kicad_pcb`, places without overlaps, routes & chamfers, refills zones, enforces all 4 Iron Laws, and exports fab packs + `reports/preview_*.png|.svg` (pass `--skip-preview` to skip image rendering).
 - Subsequent edits to `design.json` run Forward ECO automatically on the same `--out-dir`, preserving unlocked placement and valid copper.
-- If a check fails, inspect `./_esp32_build/reports/pipeline_report.json` (`repair_suggestions` with exact board & local coordinates) before patching.
+- If a check fails, inspect `<out-dir>/reports/pipeline_report.json` (`repair_suggestions` with exact board & local coordinates) before patching.
 
 #### Scenario B: Existing Schematic Import (`--preserve-sch`, Read-Only Schematic Mode)
 
-Already designed your `.kicad_sch` in KiCad? Import it into Contract v2 with SHA-256 read-only schematic protection so `run_pipeline.py` and `sync_eco.py` never overwrite your schematic:
+Already designed your `.kicad_sch` in KiCad? Try the bundled sample schematic directly—`import_schematic.py` extracts the netlist into Contract v2, and `run_pipeline.py --preserve-sch` enforces SHA-256 read-only schematic protection so your `.kicad_sch` is never modified:
 
 ```bash
 python ./scripts/import_schematic.py \
-  --sch ./path/to/my_board.kicad_sch \
-  --out ./my_board.json \
-  --preserve-sch
+  --sch ./demo/scenario_b_sample/sample_ldo_board.kicad_sch \
+  --out ./_scenario_b_build/design.json \
+  --mode jlcpcb-2l --width-mm 50 --height-mm 35 --layers 2
 
 python ./scripts/run_pipeline.py \
-  --spec ./my_board.json \
-  --out-dir ./build \
-  --export-dir ./fab_pack
+  --spec ./_scenario_b_build/design.json \
+  --out-dir ./_scenario_b_build/out \
+  --export-dir ./_scenario_b_build/fab \
+  --preserve-sch
 ```
 
-*(Supports live `kicad-cli sch export netlist --format kicadsexpr` or headless CI via `--net ./path/to/my_board.net`.)*
+*(Supports live `kicad-cli sch export netlist --format kicadsexpr` or headless CI via `--net ./path/to/board.net`.)*
 
 ---
 
@@ -124,8 +159,8 @@ Every script in `scripts/` runs standalone in Pure Python stdlib (`python ./scri
 
 | Script | Role | Key Capabilities |
 | :--- | :--- | :--- |
-| `run_pipeline.py` | End-to-End Closed-Loop Orchestrator | Pre-flight deep check, scaffold/ECO, placement, routing, zone refill, 4 Iron Laws, fab pack & previews |
-| `import_schematic.py` | Scenario B Schematic Importer | Parses `.kicad_sch` (via `kicad-cli` or `--net`) into Contract v2 with SHA-256 `--preserve-sch` lock |
+| `run_pipeline.py` | End-to-End Closed-Loop Orchestrator | Pre-flight deep check, scaffold/ECO, placement, routing, zone refill, 4 Iron Laws, `--preserve-sch`, fab pack & previews |
+| `import_schematic.py` | Scenario B Schematic Importer | Parses `.kicad_sch` (via `kicad-cli` or `--net`) into Contract v2 (`source_of_truth: "schematic"`) |
 | `scaffold_kicad.py` | Contract Validator & KiCad Generator | `--validate --deep` pin-to-pad & beginner checks, `--search-lib` fuzzy KiCad lib lookup, `.kicad_sch`/`.kicad_pcb` synthesis |
 | `calc_impedance.py` | Closed-Form Impedance & Rule Emitter | Microstrip / CBCPWG Z0/Zdiff (`jlc-2l`, `jlc-4l-3313`, `jlc-6l-3313`), IPC-2152 trace width, emits `.kicad_dru` & `.kicad_pro` |
 | `optimize_placement.py` | Constraint-Aware Placement Engine | Force-directed + simulated annealing / GA with keepout guardrails, breathing gap & 0-overlap legalization |
@@ -182,7 +217,7 @@ python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb -
 
 ## Reference Benchmarks
 
-### 1. 4-Layer High-Speed Embedded Board (`jlcpcb-4l-highspeed`, Pure A\*)
+### 1. 4-Layer High-Speed Embedded Board ([`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json), Pure A\*)
 
 Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer design (`43` components, `0.50 mm` fine-pitch QFN/LQFP, `3` impedance-controlled diff pairs) using **built-in Pure-Python A\*** (`--routing-strategy astar`, zero Java, zero MCP) on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`**:
 
@@ -218,7 +253,7 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 
 ## Boundaries, Guardrails & Optional Add-Ons
 
-- **Out of Scope**: SPICE circuit simulation, full-wave 3D EM solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (existing `.kicad_pcb` audit only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and from-scratch multi-unit `.kicad_sym` generation (use Scenario B `import_schematic.py --preserve-sch` for existing multi-unit schematics).
+- **Out of Scope**: SPICE circuit simulation, full-wave 3D EM solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (existing `.kicad_pcb` audit only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and from-scratch multi-unit `.kicad_sym` generation (use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch` for existing multi-unit schematics).
 - **Generic Fallback Symbol ERC Boundary**: When local KiCad `.kicad_sym` libraries are unavailable (`--no-kicad-lib` or headless CI), fallback box pins default to `passive`, so ERC cannot detect undriven power pins or output-to-output conflicts on fallback parts.
 - **JLCPCB SMT Orientation Preview**: Always inspect component rotation in JLCPCB's 3D assembly preview before ordering (`jlcpcb_rot_offset` overrides are supported in `design.json`).
 - **Optional External FreeRouting Add-On**: Built-in A\* handles 2–6 layer boards natively with zero Java dependencies. Only for legacy dense low-speed boards where `run_pipeline.py` emits `freerouting_advisory` (`>= 80` low-speed nets or `>= 5` residual unrouted low-speed nets), you may opt into `--routing-strategy hybrid` by providing **Java 25+** and a standalone `freerouting-executable.jar` (`>= 2.1`; not bundled due to FreeRouting GPLv3 vs this repo's MIT license).
@@ -231,7 +266,7 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-- **`325` automated unit & integration tests** running across **Ubuntu, macOS, and Windows** (`Python 3.10`, `3.11`, `3.13`), plus **Bandit** & **CodeQL** static security scans.
+- **Automated unit & integration test suites** running across **Ubuntu, macOS, and Windows** (`Python 3.10`, `3.11`, `3.13`), plus **Bandit** & **CodeQL** static security scans.
 - **Live KiCad Docker Matrix**: End-to-end ERC, DRC, zone-refill, and fab-pack verification runs in CI against official `kicad/kicad:8.0`, `9.0`, and `10.0` images.
 
 ## License & Acknowledgements

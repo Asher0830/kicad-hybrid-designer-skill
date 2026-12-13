@@ -27,7 +27,8 @@ All core design, routing, zone refill, and verification stages run **zero-depend
 | Task Category | Primary Engine | Implementation Notes |
 | :--- | :--- | :--- |
 | **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | Pure Python stdlib microstrip / CBCPWG closed-form + netclass rules |
-| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | Official `.kicad_sym`/`.kicad_mod` or parametric fallback |
+| **AMD/Xilinx FPGA Multi-Unit Pinouts** | `scripts/import_pkg_pinout.py` | Converts `*pkg.txt` into multi-unit `.kicad_sym` with real electrical types |
+| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | Official single/multi-unit `.kicad_sym`/`.kicad_mod` or parametric fallback |
 | **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Deterministic FD/SA/GA + breathing gap + 0-overlap legalization |
 | **Built-In A\* / Corridor / Polish Routing** | `scripts/route_astar.py` (`auto` default), `route_corridor.py`, `polish_routes.py` | Zero-Java A\* router (EP-safe fine-pitch fanout, alt-layer diff pairs, monotonic retry, 2-via escape) |
 | **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Fill `lcsc` in `design.json` or search catalog / ask user |
@@ -61,8 +62,8 @@ All `.kicad_dru` templates, `calc_impedance.py --emit-dru`, `scaffold_kicad.py`,
 | `POWER` | Power rails and ground | `GND`, `+3V3`, `+5V`, `+12V`, `+24V`, `VM`, `VCC`, motor/SMPS trunks |
 | `RF_50` | 50 Ω single-ended RF/antenna traces | `RF_ANT`, `ANT_FEED`; microstrip or `--mode cpwg` + `3W` clearance |
 | `DIFF_PAIR` | Generic impedance-controlled differential pairs | LVDS / CAN-FD / MIPI; `skew <= 0.5 mm` |
-| `USB_DIFF` | 90 Ω USB differential pairs | `USB_D_P`/`USB_D_N`, `D+`/`D-`; `skew <= 0.5 mm`, `3W` clearance |
-| `ETH_DIFF` | 100 Ω Ethernet differential pairs | `ETH_TX_P`/`N`, `ETH_RX_P`/`N`; `skew <= 0.5 mm` |
+| `USB_DIFF` | 90 Ω USB differential pairs | `USB_D_P`/`USB_D_N`, `D+`/`D-`; `<= 0.5 mm` target (`1.0 mm` max ceiling), `3W` clearance |
+| `ETH_DIFF` | 100 Ω Ethernet differential pairs | `ETH_TX_P`/`N`, `ETH_RX_P`/`N`; `<= 0.5 mm` target (`1.5 mm` ceiling), `>= 1.5–2.0 mm` MagJack isolation |
 | `HS_CLK` | High-speed clocks | `CLK`, `MCLK`, `XTAL`, `SDIO_CLK`; `3W` crosstalk clearance |
 | `SPI` | Synchronous high-speed serial buses | `SPI_CLK`/`SCK`, `MOSI`, `MISO`, `QSPI_*`; `3W` clearance |
 | `LOGIC` | Sensitive low-voltage digital logic | `3V3` MCU/sensor signals isolated from `POWER`/switching/motor nodes |
@@ -96,7 +97,7 @@ python ./scripts/run_pipeline.py \
   --export-dir path/to/fab_pack
 ```
 
-- **First run**: Runs `--validate --deep` (Pin-to-Pad + beginner subcircuit checks) → computes impedance/DRU/PRO (including outer-layer `Fine-Pitch Power Pad Neckdown` for fine-pitch power pads) → scaffolds KiCad 8/9/10 native `.kicad_sch`/`.kicad_pcb` (official single-unit `.kicad_sym` + `PWR_FLAG`, via tenting, hidden PCB `Value` silkscreen) → runs signal-flow `optimize_placement.py` (keepout + proximity groups + bus corridors + 4-way IC rotation + 0-overlap legalization) → executes Stage 3 routing (`auto`/`astar` default built-in 3-tuple A\* with octilinear tightening, coupled diff-pairs, and 3-round rip-up & reroute; `corridor`; or opt-in lean `hybrid` locking only `routing.hybrid.lock_classes` before FreeRouting + Stage 4 A\* residual fallback) + 45° chamfer polish + headless zone refill → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB (with CPL rotation compensation & 3D preview audit) or DIY fab pack only when all 4 pass → automatically renders visual previews (`reports/preview_pcb_top.png`, `reports/preview_pcb_bottom.png`, `reports/preview_sch.svg`; pass `--skip-preview` to disable).
+- **First run**: Runs `--validate --deep` (Pin-to-Pad + beginner subcircuit checks) → computes impedance/DRU/PRO (including outer-layer `Fine-Pitch Power Pad Neckdown` for fine-pitch power pads) → scaffolds KiCad 8/9/10 native `.kicad_sch`/`.kicad_pcb` (official single-unit & multi-unit `.kicad_sym` + `PWR_FLAG`, via tenting, hidden PCB `Value` silkscreen) → runs signal-flow `optimize_placement.py` (keepout + proximity groups + bus corridors + 4-way IC rotation + 0-overlap legalization) → executes Stage 3 routing (`auto`/`astar` default built-in 3-tuple A\* with octilinear tightening, coupled diff-pairs, and 3-round rip-up & reroute; `corridor`; or opt-in lean `hybrid` locking only `routing.hybrid.lock_classes` before FreeRouting + Stage 4 A\* residual fallback) + 45° chamfer polish + headless zone refill → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB (with CPL rotation compensation & 3D preview audit) or DIY fab pack only when all 4 pass → automatically renders visual previews (`reports/preview_pcb_top.png`, `reports/preview_pcb_bottom.png`, `reports/preview_sch.svg`; pass `--skip-preview` to disable).
 - **Subsequent runs on the same `--out-dir`**: Automatically runs **Forward ECO** (`sync_eco.py`), preserving unlocked component coordinates and surviving copper tracks/vias/pours, while automatically syncing `locked: true` pose updates and pruning stale copper touching moved pads.
 
 ### 2. AI Automated Repair Loop (`pipeline_report.json`)
