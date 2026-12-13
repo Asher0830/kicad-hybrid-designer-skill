@@ -27,7 +27,11 @@ from _scaffold import (  # noqa: E402
     scaffold_from_contract,
     validate_and_normalize_contract,
 )
-from _scaffold.symbols import find_symbol_dirs  # noqa: E402
+from _scaffold.symbols import (  # noqa: E402
+    build_pwr_flag_symbol_ast,
+    find_symbol_dirs,
+    make_pwr_flag_instance,
+)
 from _scaffold._validate_circuits import validate_circuits  # noqa: E402
 from _scaffold._validate_geometry import validate_geometry  # noqa: E402
 from _scaffold._validate_schema import check_ref_identifiers  # noqa: E402
@@ -213,8 +217,9 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                     },
                 ],
             }
+            all_sym_dirs = [sym_dir, *find_symbol_dirs()]
             norm = validate_and_normalize_contract(spec)
-            dv = run_deep_validation(norm, footprints_dirs=[fp_dir], symbols_dirs=[sym_dir])
+            dv = run_deep_validation(norm, footprints_dirs=[fp_dir], symbols_dirs=all_sym_dirs)
             self.assertEqual(dv["error_count"], 0, msg=dv)
             self.assertEqual(dv["symbol_resolution"]["U1"], "official_multi_unit")
 
@@ -222,10 +227,16 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             out_dir = tdir / "out"
             scaffold_res = scaffold_from_contract(
-                spec_path, out_dir=out_dir, footprints_dirs=[fp_dir], symbols_dirs=[sym_dir]
+                spec_path, out_dir=out_dir, footprints_dirs=[fp_dir], symbols_dirs=all_sym_dirs
             )
             sch_path = Path(scaffold_res["sch"])
             sch_ast = _sexp.parse_sexp(sch_path.read_text(encoding="utf-8"))
+            sym_ast = _sexp.parse_sexp(sym_path.read_text(encoding="utf-8"))
+            own_asts = [
+                sym_ast,
+                build_pwr_flag_symbol_ast([]),
+                make_pwr_flag_instance("#FLG01", 0.0, 0.0, "test", "00000000-0000-0000-0000-000000000000"),
+            ]
 
             def _count_prop_level_hide(node: object) -> int:
                 if not isinstance(node, list) or not node:
@@ -237,11 +248,12 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                     count += _count_prop_level_hide(child)
                 return count
 
-            self.assertEqual(
-                _count_prop_level_hide(sch_ast),
-                0,
-                "KiCad 8.0 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
-            )
+            for own_ast in own_asts:
+                self.assertEqual(
+                    _count_prop_level_hide(own_ast),
+                    0,
+                    "KiCad 8.0 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
+                )
 
             def _find_pin_list_hide(node: object) -> list[list]:
                 if not isinstance(node, list) or not node:
@@ -256,11 +268,12 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                     bad.extend(_find_pin_list_hide(child))
                 return bad
 
-            self.assertEqual(
-                _find_pin_list_hide(sch_ast),
-                [],
-                "KiCad 8.0 compatibility requires bare `hide` rather than `(hide yes)` inside `pin_numbers`/`pin_names`",
-            )
+            for own_ast in own_asts:
+                self.assertEqual(
+                    _find_pin_list_hide(own_ast),
+                    [],
+                    "KiCad 8.0 compatibility requires bare `hide` rather than `(hide yes)` inside `pin_numbers`/`pin_names`",
+                )
             u1_units: list[int] = []
             u1_uuids: set[str] = set()
             for sym in _sexp.find_all_sub(sch_ast, "symbol"):
