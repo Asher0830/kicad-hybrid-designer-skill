@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Extract release notes and package skill archive
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog_path = Path("CHANGELOG.md")
+          notes = f"Release {tag}\n"
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              m = re.search(pattern, text)
+              if m and m.group(1).strip():
+                  notes = f"## {tag}\n\n{m.group(1).strip()}\n"
+          Path("/tmp/release_notes.md").write_text(notes, encoding="utf-8")
+
+          excluded_dirs = {".git", ".github", "__pycache__", "audit-context"}
+          zip_path = Path(f"/tmp/kicad-hybrid-designer-{tag}.zip")
+          root = Path(".")
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(root.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  parts = path.relative_to(root).parts
+                  if any(p in excluded_dirs for p in parts):
+                      continue
+                  if path.suffix == ".pyc":
+                      continue
+                  arcname = Path("kicad-hybrid-designer") / path.relative_to(root)
+                  zf.write(path, arcname.as_posix())
+          print(f"Created {zip_path} ({zip_path.stat().st_size} bytes)")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          ASSET="/tmp/kicad-hybrid-designer-${TAG_NAME}.zip"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "kicad-hybrid-designer $TAG_NAME" \
+              --notes-file /tmp/release_notes.md
+            gh release upload "$TAG_NAME" "$ASSET" --clobber
+          else
+            gh release create "$TAG_NAME" "$ASSET" \
+              --title "kicad-hybrid-designer $TAG_NAME" \
+              --notes-file /tmp/release_notes.md
+          fi

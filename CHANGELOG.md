@@ -4,6 +4,20 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-13
+
+### Added
+- **Placement Re-Optimization Repair Diagnostics & Automated GitHub Releases (`scripts/_pipeline/diagnostics.py`, `scripts/run_pipeline.py`, `SKILL.md`, `.github/workflows/release.yml`)**:
+  - Emits structured `REOPTIMIZE_PLACEMENT` / `PLACEMENT_LOCKED_CONGESTION` repair suggestions naming congested components when `>= 5` non-pour nets stall or any differential pair fails.
+  - Added `.github/workflows/release.yml` to extract `CHANGELOG.md` notes and attach `kicad-hybrid-designer-v*.zip` to GitHub Releases on every `v*` tag push.
+  - Added 5 regression tests in `tests/test_v041_release.py` (`341 passed, 1 skipped, 0 failed`).
+
+### Fixed
+- **KiCad 8.0 / 9.0 Live CLI CI Compatibility (`demo/scenario_b_sample/`, `scripts/calc_impedance.py`, `scripts/_scaffold/generators.py`, `tests/`)**:
+  - Downgraded `demo/scenario_b_sample/sample_ldo_board.kicad_sch` header to KiCad 8-compatible `version 20231120` (`generator_version "8.0"`).
+  - Propagated `DEFAULT` netclass `track_width` and `clearance` into `"Default"` in `build_kicad_pro()` and `update_kicad_pro_netclasses()`, resolving KiCad 9.0 fallback `0.20 mm` clearance DRC errors.
+  - Updated `test_v030_step3_hybrid_eco_fab.py` (KiCad 8 `version 20240108` PCB header and `pcb render`-less preview check on KiCad `< 9`) and `test_v041_release.py` (`--severity-error --severity-warning` for `kicad-cli sch erc` on KiCad 8.0).
+
 ## [0.4.1] - 2026-12-13
 
 ### Added
