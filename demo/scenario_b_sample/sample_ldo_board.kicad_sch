@@ -34,47 +34,47 @@
       )
       (property "Footprint" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "Generic connector, single row, 01x02, script generated (kicad-library-utils/schlib/autogen/connector/)"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "connector"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_fp_filters" "Connector*:*_1x??_*"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "Conn_01x02_1_1"
@@ -172,47 +172,47 @@
       )
       (property "Footprint" "Package_TO_SOT_SMD:SOT-223-3_TabPin2"
         (at 0 5.08 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" "http://www.advanced-monolithic.com/pdf/ds1117.pdf"
         (at 2.54 -6.35 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "1A Low Dropout regulator, positive, 3.3V fixed output, SOT-223"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "linear regulator ldo fixed positive"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_fp_filters" "SOT?223*TabPin2*"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "AMS1117-3.3_0_1"
@@ -315,47 +315,47 @@
       )
       (property "Footprint" ""
         (at 0.9652 -3.81 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "Unpolarized capacitor"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "cap capacitor"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_fp_filters" "C_*"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "C_0_1"
@@ -453,47 +453,47 @@
       )
       (property "Footprint" ""
         (at -1.778 0 90)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "Resistor"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "R res resistor"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_fp_filters" "R_*"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "R_0_1"
@@ -577,56 +577,56 @@
       )
       (property "Footprint" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "Light emitting diode"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Sim.Pins" "1=K 2=A"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "LED diode"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_fp_filters" "LED* LED_SMD:* LED_THT:*"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "LED_0_1"
@@ -757,11 +757,11 @@
       (on_board yes)
       (property "Reference" "#FLG"
         (at 0 1.905 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Value" "PWR_FLAG"
@@ -774,38 +774,38 @@
       )
       (property "Footprint" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Datasheet" ""
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "Description" "Special symbol for telling ERC where power comes from"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (property "ki_keywords" "flag power"
         (at 0 0 0)
-        (hide yes)
         (effects
           (font
             (size 1.27 1.27)
           )
+          (hide yes)
         )
       )
       (symbol "PWR_FLAG_0_0"
@@ -1407,11 +1407,11 @@
     (uuid "2149e651-a766-4a22-84ce-7dfeea754e6c")
     (property "Reference" "#FLG01"
       (at 38.1 104.775 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (property "Value" "PWR_FLAG"
@@ -1424,20 +1424,20 @@
     )
     (property "Footprint" ""
       (at 38.1 106.68 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (property "Datasheet" ""
       (at 38.1 106.68 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (pin "1"
@@ -1463,11 +1463,11 @@
     (uuid "694a64c4-1f5d-4f55-87e3-1922292c8cc1")
     (property "Reference" "#FLG02"
       (at 63.5 104.775 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (property "Value" "PWR_FLAG"
@@ -1480,20 +1480,20 @@
     )
     (property "Footprint" ""
       (at 63.5 106.68 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (property "Datasheet" ""
       (at 63.5 106.68 0)
-      (hide yes)
       (effects
         (font
           (size 1.27 1.27)
         )
+        (hide yes)
       )
     )
     (pin "1"

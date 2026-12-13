@@ -74,6 +74,22 @@ class TestDemoSpecs(unittest.TestCase):
         self.assertGreaterEqual(len(sym_instances), 8)
         self.assertGreater(len(find_all_sub(ast, "wire")), 0)
 
+        def _count_prop_level_hide(node: object) -> int:
+            if not isinstance(node, list) or not node:
+                return 0
+            count = 0
+            if node[0] == "property":
+                count += sum(1 for c in node[1:] if isinstance(c, list) and c and c[0] == "hide")
+            for child in node:
+                count += _count_prop_level_hide(child)
+            return count
+
+        self.assertEqual(
+            _count_prop_level_hide(ast),
+            0,
+            "KiCad 8/9 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
+        )
+
         kicad_cli = _kicad_env.find_kicad_cli()
         if kicad_cli:
             with tempfile.TemporaryDirectory() as tmp:

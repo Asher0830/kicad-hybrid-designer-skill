@@ -73,6 +73,7 @@ class TestV030Step3HybridEcoFab(unittest.TestCase):
                                 {"name": "POWER", "track_width": 0.6, "clearance": 0.2},
                             ],
                             "netclass_assignments": {"+3V3": ["POWER"]},
+                            "netclass_patterns": [{"netclass": "POWER", "pattern": "+3V3"}],
                         },
                     },
                     indent=2,

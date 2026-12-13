@@ -692,6 +692,7 @@ def update_kicad_pro_netclasses(
     """Non-destructively update .kicad_pro net_settings.classes with computed widths & clearances."""
     out = copy.deepcopy(pro_data)
     net_settings = out.setdefault("net_settings", {})
+    net_settings.setdefault("meta", {"version": 3})
     raw_classes = net_settings.get("classes")
     if not isinstance(raw_classes, list):
         raw_classes = [{"name": "Default"}]
@@ -878,6 +879,13 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         tpl_path = RESOURCES_DIR / tpl_name
         if tpl_path.is_file():
             base_dru_text = tpl_path.read_text(encoding="utf-8")
+    elif not is_diy:
+        base_dru_text = (
+            f'(version 1)\n\n'
+            f'(rule "2-Layer Standard Clearance"\n'
+            f'  (constraint clearance (min {base_clearance:g}mm))\n'
+            f')\n'
+        )
 
     merged_dru = merge_dru_texts(base_dru_text, dru_snippet) if base_dru_text else dru_snippet
 

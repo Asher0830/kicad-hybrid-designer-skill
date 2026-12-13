@@ -421,7 +421,7 @@ def _build_unit_subsymbols(
             "text",
             QuotedStr(str(unit_spec["title"])),
             ["at", 0, _rf(rect_top - 1.27), 0],
-            ["effects", ["font", ["size", 1.27, 1.27], ["bold", "yes"]]],
+            ["effects", ["font", ["size", 1.27, 1.27]]],
         ],
     ]
 

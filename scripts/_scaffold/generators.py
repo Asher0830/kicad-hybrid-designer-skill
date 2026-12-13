@@ -849,6 +849,7 @@ def build_kicad_pro(
     return {
         "board": {
             "design_settings": {
+                "meta": {"version": 2},
                 "defaults": {
                     "board_outline_line_width": 0.1,
                 },
@@ -860,6 +861,7 @@ def build_kicad_pro(
             "version": 1,
         },
         "net_settings": {
+            "meta": {"version": 3},
             "classes": classes,
             "netclass_assignments": assignments,
             "netclass_patterns": patterns,
