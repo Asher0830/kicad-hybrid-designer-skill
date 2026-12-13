@@ -49,6 +49,55 @@ def _rf(val: float) -> float:
     return round(float(val), 4)
 
 
+_MIN_MEANDER_AMP_MM = 0.40
+
+
+def _is_octilinear_seg(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    tol_deg: float = 0.75,
+) -> bool:
+    """Return True if segment `a->b` is degenerate or aligned within `tol_deg` of 0/45/90 deg."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if math.hypot(dx, dy) <= 1e-4:
+        return True
+    ang = math.degrees(math.atan2(dy, dx)) % 45.0
+    return min(ang, 45.0 - ang) <= tol_deg
+
+
+def _octilinear_shortcuts(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    *,
+    prefer_ortho_first: bool = True,
+    exit_dir: tuple[float, float] | None = None,
+) -> list[list[tuple[float, float]]]:
+    """Return candidate 0- or 1-elbow octilinear (0/45/90 deg) point chains from `a` to `b`."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if math.hypot(dx, dy) <= 1e-4 or _is_octilinear_seg(a, b, tol_deg=0.25):
+        return [[]]
+    adx, ady = abs(dx), abs(dy)
+    d_diag = min(adx, ady)
+    sx = 1.0 if dx > 0 else -1.0
+    sy = 1.0 if dy > 0 else -1.0
+    mid_diag = (_rf(a[0] + sx * d_diag), _rf(a[1] + sy * d_diag))
+    mid_ortho = (_rf(b[0] - sx * d_diag), _rf(b[1] - sy * d_diag))
+    if exit_dir is not None and math.hypot(exit_dir[0], exit_dir[1]) > 1e-6:
+        ex, ey = exit_dir
+        ne = math.hypot(ex, ey)
+        ex, ey = ex / ne, ey / ne
+        v_o = (mid_ortho[0] - a[0], mid_ortho[1] - a[1])
+        lo = math.hypot(v_o[0], v_o[1])
+        v_d = (mid_diag[0] - a[0], mid_diag[1] - a[1])
+        ld = math.hypot(v_d[0], v_d[1])
+        dot_o = (v_o[0] * ex + v_o[1] * ey) / lo if lo > 1e-6 else -2.0
+        dot_d = (v_d[0] * ex + v_d[1] * ey) / ld if ld > 1e-6 else -2.0
+        if dot_o >= dot_d - 1e-6:
+            return [[mid_ortho], [mid_diag]]
+        return [[mid_diag], [mid_ortho]]
+    return [[mid_ortho], [mid_diag]] if prefer_ortho_first else [[mid_diag], [mid_ortho]]
+
+
 @dataclass(frozen=True)
 class RoutingHyperParams:
     """Tunable hyperparameters for the built-in 3-tuple A* PCB router (stdlib only)."""
@@ -550,9 +599,10 @@ def deduplicate_close_pads(
                 ordered = sorted(members, key=lambda m: (float(m["x_mm"]), float(m["y_mm"])))
                 for a, b in zip(ordered, ordered[1:]):
                     if _pad_edge_dist(a, b) > 0.005:
-                        bridge_polylines.append(
-                            [(float(a["x_mm"]), float(a["y_mm"])), (float(b["x_mm"]), float(b["y_mm"]))]
-                        )
+                        pa = (_rf(float(a["x_mm"])), _rf(float(a["y_mm"])))
+                        pb = (_rf(float(b["x_mm"])), _rf(float(b["y_mm"])))
+                        mids = _octilinear_shortcuts(pa, pb)[0]
+                        bridge_polylines.append([pa, *mids, pb])
 
             clusters.append(
                 {
@@ -1361,7 +1411,7 @@ class BoardRouter:
         if base_b and self.pair_partner.get(net_a) == base_b:
             pair_base = self.diff_net_to_pair.get(net_a, "")
             gap = self.diff_pair_gaps.get(pair_base, 0.15)
-            val = max(gap - 0.002, 0.12)
+            val = max(gap, 0.12) + 0.002
         else:
             val = float(self.rules.clearance_mm(net_a, base_b, default=self.base_clearance))
         self._clr_cache[key] = val
@@ -1780,18 +1830,6 @@ class BoardRouter:
             cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
             return math.degrees(math.acos(cos_a)) >= min_deg
 
-        def _octilinear_shortcuts(a: tuple[float, float], b: tuple[float, float]) -> list[list[tuple[float, float]]]:
-            dx, dy = b[0] - a[0], b[1] - a[1]
-            adx, ady = abs(dx), abs(dy)
-            if adx <= 1e-4 or ady <= 1e-4 or abs(adx - ady) <= 1e-3:
-                return [[]]
-            d_diag = min(adx, ady)
-            sx = 1.0 if dx > 0 else -1.0
-            sy = 1.0 if dy > 0 else -1.0
-            mid1 = (_rf(a[0] + sx * d_diag), _rf(a[1] + sy * d_diag))
-            mid2 = (_rf(b[0] - sx * d_diag), _rf(b[1] - sy * d_diag))
-            return [[mid1], [mid2]]
-
         def _tighten_sub(sub: list[tuple[float, float]]) -> list[tuple[float, float]]:
             if len(sub) < 3:
                 return list(sub)
@@ -1859,6 +1897,62 @@ class BoardRouter:
             else:
                 merged.extend(tight[1:])
         return merged
+
+    def _octilinear_path(
+        self,
+        net: str,
+        layer: str,
+        a: tuple[float, float],
+        b: tuple[float, float],
+        hw: float,
+        *,
+        stub_mode: bool = True,
+        ignore_pad_ids: set[int] | None = None,
+        prefer_ortho_first: bool = True,
+        exit_dir: tuple[float, float] | None = None,
+        check_start_angle: bool = False,
+        check_end_angle: bool = True,
+        min_angle_deg: float = 94.0,
+        strict_fanout_wires: bool = False,
+        extra_ok: Any = None,
+    ) -> list[tuple[float, float]] | None:
+        """Build and validate a 1- or 2-segment octilinear (0/45/90 deg) path from `a` to `b`."""
+        ra = (_rf(a[0]), _rf(a[1]))
+        rb = (_rf(b[0]), _rf(b[1]))
+        if math.hypot(rb[0] - ra[0], rb[1] - ra[1]) <= 1e-4:
+            return [ra]
+        for mids in _octilinear_shortcuts(ra, rb, prefer_ortho_first=prefer_ortho_first, exit_dir=exit_dir):
+            cand = [ra]
+            for pt in mids:
+                if math.hypot(pt[0] - cand[-1][0], pt[1] - cand[-1][1]) > 1e-4:
+                    cand.append(pt)
+            if math.hypot(rb[0] - cand[-1][0], rb[1] - cand[-1][1]) > 1e-4:
+                cand.append(rb)
+            if len(cand) < 2:
+                continue
+            if not all(_is_octilinear_seg(u, v) for u, v in zip(cand, cand[1:])):
+                continue
+            if check_start_angle and not self.angle_ok(
+                net, layer, cand[0][0], cand[0][1], cand[1][0] - cand[0][0], cand[1][1] - cand[0][1], min_angle_deg
+            ):
+                continue
+            if check_end_angle and not self.angle_ok(
+                net, layer, cand[-1][0], cand[-1][1], cand[-2][0] - cand[-1][0], cand[-2][1] - cand[-1][1], min_angle_deg
+            ):
+                continue
+            ok = True
+            for u, v in zip(cand, cand[1:]):
+                if not self.seg_ok(net, layer, u[0], u[1], v[0], v[1], hw, stub_mode=stub_mode, ignore_pad_ids=ignore_pad_ids):
+                    ok = False
+                    break
+                if strict_fanout_wires and not self._fanout_stub_clears_wires(net, layer, u[0], u[1], v[0], v[1], hw):
+                    ok = False
+                    break
+            if ok:
+                if extra_ok is not None and not extra_ok(cand):
+                    continue
+                return cand
+        return None
 
     def commit_polyline(
         self,
@@ -2284,6 +2378,7 @@ class BoardRouter:
 
         pad_layer = p["layers"][0]
         entry_in = self._pad_wide_entry_point(p, net, hw_stub, inward=True)
+        _, ux, uy, _ = self._pad_exit_dir(p, inward=True)
 
         # Share an existing nearby belly via inside belly_bbox on the same net if clean
         if existing_belly_vias:
@@ -2291,14 +2386,17 @@ class BoardRouter:
                 if not (ix0 <= vn["x"] <= ix1 and iy0 <= vn["y"] <= iy1):
                     continue
                 if math.hypot(vn["x"] - entry_in[0], vn["y"] - entry_in[1]) <= 1.85:
-                    if self.seg_ok(net, pad_layer, entry_in[0], entry_in[1], vn["x"], vn["y"], hw_stub, stub_mode=True):
-                        self.commit_polyline(net, pad_layer, [entry_in, (vn["x"], vn["y"])], w_stub, role=role)
+                    oct_pts = self._octilinear_path(
+                        net, pad_layer, entry_in, (vn["x"], vn["y"]), hw_stub,
+                        stub_mode=True, exit_dir=(ux, uy), check_end_angle=True,
+                    )
+                    if oct_pts is not None:
+                        self.commit_polyline(net, pad_layer, oct_pts, w_stub, role=role)
                         self.belly_pad_ids.add(id(p))
                         return vn
 
         esc1 = self.pad_escape(p, dist_out=0.65, inward=True)
         esc2 = self.pad_escape(p, dist_out=1.35, inward=True)
-        _, ux, uy, _ = self._pad_exit_dir(p, inward=True)
         if math.hypot(entry_in[0] - p["x"], entry_in[1] - p["y"]) > 1e-4:
             esc1 = (_rf(entry_in[0] + ux * 0.55), _rf(entry_in[1] + uy * 0.55))
             esc2 = (_rf(entry_in[0] + ux * 1.15), _rf(entry_in[1] + uy * 1.15))
@@ -2318,7 +2416,7 @@ class BoardRouter:
                 q_prio = (qnet in self.hs_nets) or ("POWER" in {c.upper() for c in self.rules.net_classes(qnet)})
                 adj_in_rays.append(((q["x"], q["y"]), q_esc_in, req_c, q_hw, q_prio))
 
-        best_v: tuple[float, float] | None = None
+        best_v: tuple[float, float, list[tuple[float, float]]] | None = None
         best_score = float("inf")
         for ax, ay in (esc1, esc2, esc3, entry_in):
             for r in (0.0, 0.3, 0.6, 0.95, 1.35, 1.85):
@@ -2333,14 +2431,24 @@ class BoardRouter:
                         if not self.point_ok(net, target_layer, vx, vy, hw_stub, is_via=True, stub_mode=True):
                             continue
                         if math.hypot(vx - entry_in[0], vy - entry_in[1]) > 1e-4:
-                            if not self.seg_ok(net, pad_layer, entry_in[0], entry_in[1], vx, vy, hw_stub, stub_mode=True):
+                            oct_pts = self._octilinear_path(
+                                net, pad_layer, entry_in, (vx, vy), hw_stub,
+                                stub_mode=True, exit_dir=(ux, uy), check_end_angle=True,
+                            )
+                            if oct_pts is None:
                                 continue
-                            if not self.angle_ok(net, pad_layer, vx, vy, entry_in[0] - vx, entry_in[1] - vy, 94.0):
-                                continue
-                        score = math.hypot(vx - entry_in[0], vy - entry_in[1])
+                        else:
+                            oct_pts = [(vx, vy)]
+                        score = sum(
+                            math.hypot(sb[0] - sa[0], sb[1] - sa[1])
+                            for sa, sb in zip(oct_pts, oct_pts[1:])
+                        )
                         for qa, qb, req_c, q_hw, is_prio in adj_in_rays:
                             dv = point_to_segment_dist((vx, vy), qa, qb)
-                            ds = segment_to_segment_dist(entry_in, (vx, vy), qa, qb)
+                            ds = min(
+                                (segment_to_segment_dist(sa, sb, qa, qb) for sa, sb in zip(oct_pts, oct_pts[1:])),
+                                default=math.hypot(vx - qa[0], vy - qa[1]),
+                            )
                             need_v = self.via_radius + req_c + q_hw + 0.14
                             need_s = hw_stub + req_c + q_hw + 0.06
                             wt = 55.0 if is_prio else 25.0
@@ -2350,7 +2458,7 @@ class BoardRouter:
                                 score += 0.65 * wt + 15.0 * (need_s - ds)
                         if score < best_score:
                             best_score = score
-                            best_v = (vx, vy)
+                            best_v = (vx, vy, oct_pts)
                 if best_v is not None and not adj_in_rays:
                     break
             if best_v is not None and not adj_in_rays:
@@ -2358,11 +2466,8 @@ class BoardRouter:
 
         if best_v is None:
             return None
-        vx, vy = best_v
-        if math.hypot(vx - entry_in[0], vy - entry_in[1]) <= 1e-4:
-            self.commit_polyline(net, pad_layer, [(vx, vy)], w_stub, vias=[(vx, vy)], role=role)
-        else:
-            self.commit_polyline(net, pad_layer, [entry_in, (vx, vy)], w_stub, vias=[(vx, vy)], role=role)
+        vx, vy, best_pts = best_v
+        self.commit_polyline(net, pad_layer, best_pts, w_stub, vias=[(vx, vy)], role=role)
         vnode = {
             "ref": f"{p['ref']}_{p['pnum']}_BV",
             "pnum": "1",
@@ -2423,15 +2528,17 @@ class BoardRouter:
                     ep_info = self.fp_ep_info.get(p["ref"])
                     if ep_info and ep_info.get("has_ep"):
                         entry_in = self._pad_wide_entry_point(p, net, hw_stub, inward=True)
+                        _, ux_in, uy_in, _ = self._pad_exit_dir(p, inward=True)
                         for ep in ep_info.get("ep_pads") or ():
-                            if (
-                                ep.get("net") == net
-                                and pad_layer in (ep.get("layers") or ())
-                                and self.seg_ok(net, pad_layer, entry_in[0], entry_in[1], ep["x"], ep["y"], hw_stub, stub_mode=True)
-                            ):
-                                self.commit_polyline(net, pad_layer, [entry_in, (ep["x"], ep["y"])], w_stub, role="plane_via")
-                                linked = True
-                                break
+                            if ep.get("net") == net and pad_layer in (ep.get("layers") or ()):
+                                oct_ep = self._octilinear_path(
+                                    net, pad_layer, entry_in, (ep["x"], ep["y"]), hw_stub,
+                                    stub_mode=True, exit_dir=(ux_in, uy_in), check_end_angle=False,
+                                )
+                                if oct_ep is not None:
+                                    self.commit_polyline(net, pad_layer, oct_ep, w_stub, role="plane_via")
+                                    linked = True
+                                    break
                 if linked:
                     continue
 
@@ -2453,16 +2560,19 @@ class BoardRouter:
 
                 # 1. Try sharing a nearby PTH pad or already-dropped plane via on same layer
                 entry_out = (p["x"], p["y"]) if is_ep else self._pad_wide_entry_point(p, net, hw_p_stub, inward=False)
+                _, ux_out, uy_out, _ = self._pad_exit_dir(p, inward=False)
+                exit_out = (ux_out, uy_out) if (abs(ux_out) > 1e-3 or abs(uy_out) > 1e-3) else None
                 if not is_ep:
                     for pn in sorted(plane_nodes, key=lambda q: math.hypot(q["x"] - entry_out[0], q["y"] - entry_out[1])):
                         d = math.hypot(pn["x"] - entry_out[0], pn["y"] - entry_out[1])
                         if d <= 1.25 and p["layers"]:
                             link_layer = p["layers"][0]
-                            if (
-                                self.seg_ok(net, link_layer, entry_out[0], entry_out[1], pn["x"], pn["y"], hw_p_stub, stub_mode=True)
-                                and self.angle_ok(net, link_layer, pn["x"], pn["y"], entry_out[0] - pn["x"], entry_out[1] - pn["y"], 94.0)
-                            ):
-                                self.commit_polyline(net, link_layer, [entry_out, (pn["x"], pn["y"])], w_p_stub, role="plane_via")
+                            oct_link = self._octilinear_path(
+                                net, link_layer, entry_out, (pn["x"], pn["y"]), hw_p_stub,
+                                stub_mode=True, exit_dir=exit_out, check_end_angle=True,
+                            )
+                            if oct_link is not None:
+                                self.commit_polyline(net, link_layer, oct_link, w_p_stub, role="plane_via")
                                 linked = True
                                 break
                 if linked:
@@ -2471,6 +2581,7 @@ class BoardRouter:
                 # 2. Drop a via cleanly (EP allows center thermal via; normal SMD escapes outward & avoids adjacent pin corridors)
                 esc_out = (p["x"], p["y"]) if is_ep else self.pad_escape(p, dist_out=0.65, inward=False)
                 adj_rays: list[tuple[tuple[float, float], tuple[float, float], float, bool]] = []
+                opp_pwr_rays: list[tuple[tuple[float, float], tuple[float, float]]] = []
                 if not is_ep:
                     for q in self._near_pads(p["x"] - 2.6, p["y"] - 2.6, p["x"] + 2.6, p["y"] + 2.6):
                         qnet = str(q.get("net") or "")
@@ -2480,9 +2591,13 @@ class BoardRouter:
                             q_esc = self.pad_escape(q, dist_out=1.8, inward=False)
                             req_c = self.req_clearance(net, qnet)
                             adj_rays.append(((q["x"], q["y"]), q_esc, req_c, qnet in self.hs_nets))
+                            if "POWER" in {c.upper() for c in self.rules.net_classes(qnet)}:
+                                q_in = self.pad_escape(q, dist_out=0.65, inward=True)
+                                if math.hypot(q_in[0] - q["x"], q_in[1] - q["y"]) > 1e-4:
+                                    opp_pwr_rays.append(((q["x"], q["y"]), q_in))
 
                 cands = [(p["x"], p["y"])] if is_ep else [(esc_out[0], esc_out[1]), entry_out]
-                best_v: tuple[float, float] | None = None
+                best_v: tuple[float, float, list[tuple[float, float]]] | None = None
                 best_score = float("inf")
                 radii = (0.0, 0.3, 0.6) if is_ep else (0.0, 0.4, 0.75, 1.15, 1.55, 1.95)
                 for bx, by in cands:
@@ -2498,14 +2613,24 @@ class BoardRouter:
                                 ):
                                     continue
                                 if math.hypot(vx - entry_out[0], vy - entry_out[1]) > 1e-4:
-                                    if not self.seg_ok(net, pad_layer, entry_out[0], entry_out[1], vx, vy, hw_p_stub, stub_mode=True):
+                                    oct_pts = self._octilinear_path(
+                                        net, pad_layer, entry_out, (vx, vy), hw_p_stub,
+                                        stub_mode=True, exit_dir=exit_out, check_end_angle=True,
+                                    )
+                                    if oct_pts is None:
                                         continue
-                                    if not self.angle_ok(net, pad_layer, vx, vy, entry_out[0] - vx, entry_out[1] - vy, 94.0):
-                                        continue
-                                score = math.hypot(vx - entry_out[0], vy - entry_out[1])
+                                else:
+                                    oct_pts = [(vx, vy)]
+                                score = sum(
+                                    math.hypot(sb[0] - sa[0], sb[1] - sa[1])
+                                    for sa, sb in zip(oct_pts, oct_pts[1:])
+                                )
                                 for qa, qb, req_c, is_hs in adj_rays:
                                     dv = point_to_segment_dist((vx, vy), qa, qb)
-                                    ds = segment_to_segment_dist(entry_out, (vx, vy), qa, qb)
+                                    ds = min(
+                                        (segment_to_segment_dist(sa, sb, qa, qb) for sa, sb in zip(oct_pts, oct_pts[1:])),
+                                        default=math.hypot(vx - qa[0], vy - qa[1]),
+                                    )
                                     need_v = self.via_radius + req_c + (0.14 if is_hs else 0.10)
                                     need_s = hw_p_stub + req_c + (0.10 if is_hs else 0.08)
                                     w_v = (50.0, 20.0) if is_hs else (18.0, 10.0)
@@ -2514,9 +2639,12 @@ class BoardRouter:
                                         score += w_v[0] + w_v[1] * (need_v - dv)
                                     if ds < need_s:
                                         score += w_s[0] + w_s[1] * (need_s - ds)
+                                for pqa, pqb in opp_pwr_rays:
+                                    if point_to_segment_dist((vx, vy), pqa, pqb) < 0.35:
+                                        score += 0.5
                                 if score < best_score:
                                     best_score = score
-                                    best_v = (vx, vy)
+                                    best_v = (vx, vy, oct_pts)
                             if best_v is not None and not adj_rays:
                                 break
                         if best_v is not None and not adj_rays:
@@ -2525,11 +2653,8 @@ class BoardRouter:
                         break
 
                 if best_v is not None:
-                    vx, vy = best_v
-                    if math.hypot(vx - entry_out[0], vy - entry_out[1]) <= 1e-4:
-                        self.commit_polyline(net, pad_layer, [(vx, vy)], w_p_stub, vias=[(vx, vy)], role="plane_via")
-                    else:
-                        self.commit_polyline(net, pad_layer, [entry_out, (vx, vy)], w_p_stub, vias=[(vx, vy)], role="plane_via")
+                    vx, vy, best_pts = best_v
+                    self.commit_polyline(net, pad_layer, best_pts, w_p_stub, vias=[(vx, vy)], role="plane_via")
                     vnode = {
                         "ref": f"{p['ref']}_{p['pnum']}_PV",
                         "pnum": "1",
@@ -2650,7 +2775,7 @@ class BoardRouter:
         dirs = [(ux, uy, ext, (0.0, -0.20, 0.20, -0.45, 0.45)),
                 (tx, ty, p["hh"] if abs(tx) < 0.5 else p["hw"], (0.0, -0.25, 0.25)),
                 (-tx, -ty, p["hh"] if abs(tx) < 0.5 else p["hw"], (0.0, -0.25, 0.25))]
-        best_v: tuple[float, float] | None = None
+        best_v: tuple[float, float, list[tuple[float, float]]] | None = None
         best_score = float("inf")
         for dx, dy, d_ext, lats in dirs:
             rx_t, ry_t = -dy, dx
@@ -2660,12 +2785,16 @@ class BoardRouter:
                     vy = _rf(round((py + dy * (d_ext + dist_edge) + ry_t * lat) * 20.0) / 20.0)
                     if not self.point_ok(net, tgt_layer, vx, vy, hw_neck, is_via=True, stub_mode=True):
                         continue
-                    if not self.seg_ok(net, pad_layer, px, py, vx, vy, hw_neck, stub_mode=True):
+                    oct_pts = self._octilinear_path(
+                        net, pad_layer, (px, py), (vx, vy), hw_neck,
+                        stub_mode=True, exit_dir=(dx, dy), check_start_angle=True, check_end_angle=True,
+                    )
+                    if oct_pts is None:
                         continue
-                    if not (self.angle_ok(net, pad_layer, px, py, vx - px, vy - py, 94.0)
-                            and self.angle_ok(net, pad_layer, vx, vy, px - vx, py - vy, 94.0)):
-                        continue
-                    score = math.hypot(vx - px, vy - py) + 0.4 * abs(lat) + self._fp_any_via_corridor_penalty(net, vx, vy)
+                    score = sum(
+                        math.hypot(sb[0] - sa[0], sb[1] - sa[1])
+                        for sa, sb in zip(oct_pts, oct_pts[1:])
+                    ) + 0.4 * abs(lat) + self._fp_any_via_corridor_penalty(net, vx, vy)
                     if self._seg_in_any_courtyard(pad_layer, vx, vy, vx, vy, fine_pitch_only=False):
                         score -= 0.25
                     for qa, qb, req_c, is_hs in adj_rays:
@@ -2675,13 +2804,13 @@ class BoardRouter:
                             score += (40.0 if is_hs else 15.0) + 12.0 * (need - dv)
                     if score < best_score:
                         best_score = score
-                        best_v = (vx, vy)
+                        best_v = (vx, vy, oct_pts)
             if best_v is not None:
                 break
         if best_v is None:
             return None
-        vx, vy = best_v
-        self.commit_polyline(net, pad_layer, [(px, py), (vx, vy)], w_neck, vias=[(vx, vy)], role="fanout")
+        vx, vy, best_pts = best_v
+        self.commit_polyline(net, pad_layer, best_pts, w_neck, vias=[(vx, vy)], role="fanout")
         return {
             "ref": f"{ref}_{p['pnum']}_FV", "pnum": "1", "ptype": "thru_hole",
             "layers": list(self.layers), "net": net,
@@ -2928,7 +3057,7 @@ class BoardRouter:
                         if 0 <= j < len(side_pads) and str(side_pads[j].get("net") or "") not in ("", net)
                     ]
                     tier_order = [d_tier] + [t for t in tiers if abs(t - d_tier) > 1e-6]
-                    chosen_via: tuple[float, float] | None = None
+                    chosen_via: tuple[float, float, list[tuple[float, float]]] | None = None
                     for dt_cand in tier_order:
                         vx_raw = p["x"] + ux * (ext_base + dt_cand)
                         vy_raw = p["y"] + uy * (ext_base + dt_cand)
@@ -2960,20 +3089,19 @@ class BoardRouter:
                             continue
                         if not self.point_ok(net, tgt_layer, vx_c, vy_c, stub_hw, is_via=True):
                             continue
-                        if not self.seg_ok(net, pad_layer, p["x"], p["y"], vx_c, vy_c, stub_hw, stub_mode=True):
+                        oct_pts = self._octilinear_path(
+                            net, pad_layer, (p["x"], p["y"]), (vx_c, vy_c), stub_hw,
+                            stub_mode=True, exit_dir=(ux, uy), check_start_angle=True, check_end_angle=True,
+                        )
+                        if oct_pts is None:
                             continue
-                        if not (
-                            self.angle_ok(net, pad_layer, p["x"], p["y"], vx_c - p["x"], vy_c - p["y"], 94.0)
-                            and self.angle_ok(net, pad_layer, vx_c, vy_c, p["x"] - vx_c, p["y"] - vy_c, 94.0)
-                        ):
-                            continue
-                        chosen_via = (vx_c, vy_c)
+                        chosen_via = (vx_c, vy_c, oct_pts)
                         break
                     if chosen_via is None:
                         continue
-                    vx, vy = chosen_via
+                    vx, vy, chosen_pts = chosen_via
 
-                    self.commit_polyline(net, pad_layer, [(p["x"], p["y"]), (vx, vy)], stub_w, vias=[(vx, vy)], role="fanout")
+                    self.commit_polyline(net, pad_layer, chosen_pts, stub_w, vias=[(vx, vy)], role="fanout")
                     vnode = {
                         "ref": f"{p['ref']}_{p['pnum']}_FV",
                         "pnum": "1",
@@ -3087,11 +3215,11 @@ class BoardRouter:
                         vy = _rf(round((py + dy * (ext + dist) + ty * lat) * 20.0) / 20.0)
                         if not self.point_ok(net, tgt_layer, vx, vy, hw_stub, is_via=True, stub_mode=False):
                             continue
-                        if not self.seg_ok(net, pad_layer, ex, ey, vx, vy, hw_stub, stub_mode=True):
-                            continue
-                        if not self._fanout_stub_clears_wires(net, pad_layer, ex, ey, vx, vy, hw_stub):
-                            continue
-                        if not self.angle_ok(net, pad_layer, vx, vy, ex - vx, ey - vy, 94.0):
+                        oct_pts = self._octilinear_path(
+                            net, pad_layer, (ex, ey), (vx, vy), hw_stub,
+                            stub_mode=True, exit_dir=(dx, dy), check_end_angle=True, strict_fanout_wires=True,
+                        )
+                        if oct_pts is None:
                             continue
                         pinches = False
                         for q in adj_outward_pads:
@@ -3105,7 +3233,7 @@ class BoardRouter:
                                 break
                         if pinches:
                             continue
-                        self.commit_polyline(net, pad_layer, [(ex, ey), (vx, vy)], w_stub, vias=[(vx, vy)], role=role)
+                        self.commit_polyline(net, pad_layer, oct_pts, w_stub, vias=[(vx, vy)], role=role)
                         return {
                             "ref": f"{p['ref']}_{p['pnum']}_FV",
                             "pnum": "1",
@@ -3366,7 +3494,7 @@ class BoardRouter:
             eff_ext = ext if side else max(float(p["hw"]), float(p["hh"]))
 
             escaped_this_pad = False
-            dists = stagger_dists if ((stagger_index + idx_p) % 2 == 1) else base_dists
+            dists = stagger_dists if (stagger_index % 2 == 1) else base_dists
             for dux, duy in dirs[:4]:
                 nx_u, ny_u = -duy, dux
                 for d_out in dists:
@@ -3377,16 +3505,11 @@ class BoardRouter:
                             continue
                         if self._via_hits_fp_corridor(net, vx, vy):
                             continue
-                        if abs(lat) <= 1e-4:
-                            pts = [(sx, sy), (vx, vy)]
-                        else:
-                            mx = _rf(sx + dux * (eff_ext + d_out * 0.55))
-                            my = _rf(sy + duy * (eff_ext + d_out * 0.55))
-                            pts = [(sx, sy), (mx, my), (vx, vy)]
-                        if all(
-                            self.seg_ok(net, pad_ly, a[0], a[1], b[0], b[1], hw_stub, stub_mode=True, ignore_pad_ids={id(p)})
-                            for a, b in zip(pts, pts[1:])
-                        ):
+                        pts = self._octilinear_path(
+                            net, pad_ly, (sx, sy), (vx, vy), hw_stub,
+                            stub_mode=True, ignore_pad_ids={id(p)}, exit_dir=(dux, duy), check_end_angle=False,
+                        )
+                        if pts is not None:
                             self.commit_polyline(net, pad_ly, pts, w_stub, vias=[(vx, vy)], role=role)
                             if gnd_stitch:
                                 self.pending_stitch.append((vx, vy))
@@ -3517,7 +3640,7 @@ class BoardRouter:
             try:
                 # Phase A: Symmetric SMD pad escape onto alternate layer + coupled single-layer routing on alt_layer
                 alt_good = False
-                for first_n, second_n, s_idx_a, s_idx_b in ((p_net, n_net, 0, 1), (n_net, p_net, 1, 0)):
+                for first_n, second_n, s_idx_a, s_idx_b in ((p_net, n_net, 1, 0), (n_net, p_net, 1, 0)):
                     self._restore_router_state(snap_before)
                     self._escape_smd_pads_to_layer(first_n, width, alt_layer, gnd_stitch=True, role="diff", stagger_index=s_idx_a)
                     self._escape_smd_pads_to_layer(second_n, width, alt_layer, gnd_stitch=True, role="diff", stagger_index=s_idx_b)
@@ -3568,6 +3691,44 @@ class BoardRouter:
 
         self._restore_router_state(best_snap)
         return best_res
+
+    def _commit_stub_polyline(
+        self,
+        net: str,
+        layer: str,
+        pts: list[tuple[float, float]],
+        stub_w: float,
+        trunk_w: float,
+        dru_min_w: float,
+        *,
+        via_at: tuple[float, float] | None = None,
+        role: str = "signal",
+    ) -> None:
+        """Commit an off-grid pad stub polyline, widening segments outside courtyards if necked down."""
+        if len(pts) < 2:
+            if via_at is not None:
+                self.commit_polyline(net, layer, [via_at], stub_w, vias=[via_at], role=role)
+            return
+        if stub_w >= dru_min_w - 1e-6:
+            vlist = [via_at] if via_at is not None else None
+            self.commit_polyline(net, layer, pts, stub_w, vias=vlist, role=role)
+            return
+        runs: list[tuple[float, list[tuple[float, float]]]] = []
+        for u, v in zip(pts, pts[1:]):
+            if math.hypot(v[0] - u[0], v[1] - u[1]) <= 1e-4:
+                continue
+            w_leg = stub_w if self._seg_in_any_courtyard(layer, u[0], u[1], v[0], v[1]) else trunk_w
+            if runs and abs(runs[-1][0] - w_leg) <= 1e-6:
+                runs[-1][1].append(v)
+            else:
+                runs.append((w_leg, [u, v]))
+        if not runs:
+            if via_at is not None:
+                self.commit_polyline(net, layer, [via_at], stub_w, vias=[via_at], role=role)
+            return
+        for idx, (w_run, rpts) in enumerate(runs):
+            vlist = [via_at] if (via_at is not None and idx == len(runs) - 1) else None
+            self.commit_polyline(net, layer, rpts, w_run, vias=vlist, role=role)
 
     def astar_route(
         self,
@@ -3680,18 +3841,50 @@ class BoardRouter:
                 return 0.0
             return 0.35 if (v1x * v2x + v1y * v2y) / (n1 * n2) < 0.069756 else 0.0
 
-        # Direct short-hop fast path (must verify using full trunk hw if committed at trunk width)
+        def _oct_anchor_pts(
+            layer_chk: str,
+            a_pt: tuple[float, float],
+            b_pt: tuple[float, float],
+            stub_hw_chk: float,
+            exit_vec: tuple[float, float] | None,
+        ) -> tuple[list[tuple[float, float]] | None, float, bool]:
+            """Build octilinear stub between pad entry and escape anchor with merge-width check."""
+            pts_o = self._octilinear_path(
+                net, layer_chk, a_pt, b_pt, stub_hw_chk,
+                stub_mode=True, exit_dir=exit_vec, check_start_angle=False, check_end_angle=False,
+                extra_ok=lambda c: len(c) >= 2 and all(_seg_angle_soft(layer_chk, u_p[0], u_p[1], v_p[0], v_p[1])[0] for u_p, v_p in zip(c, c[1:])),
+            )
+            if pts_o is None or len(pts_o) < 2:
+                return None, 0.0, False
+            a_pen_tot = 0.0
+            for u_p, v_p in zip(pts_o, pts_o[1:]):
+                _, pen_s = _seg_angle_soft(layer_chk, u_p[0], u_p[1], v_p[0], v_p[1])
+                a_pen_tot = max(a_pen_tot, pen_s)
+            merge_ok = (abs(width - 2.0 * stub_hw_chk) <= 1e-6) or all(
+                self.seg_ok(net, layer_chk, u_p[0], u_p[1], v_p[0], v_p[1], hw, stub_mode=True)
+                for u_p, v_p in zip(pts_o, pts_o[1:])
+            )
+            return pts_o, a_pen_tot, merge_ok
+
+        # Direct short-hop fast path (octilinear, verified at full trunk hw if no fanout relaxation)
         if math.hypot(gx - sx, gy - sy) <= 2.5:
             order_l = ([prefer_layer] + [ly for ly in allowed_layers if ly != prefer_layer]) if prefer_layer else list(allowed_layers)
             for ly in order_l:
                 if ly in s_pad_layers and ly in g_pad_layers:
                     direct_w = min(s_stub_w, g_stub_w) if self.pad_fanout_clr is not None else width
                     direct_hw = 0.5 * direct_w
-                    if (
-                        self.seg_ok(net, ly, sx, sy, gx, gy, direct_hw, stub_mode=True)
-                        and _seg_angle_soft(ly, sx, sy, gx, gy)[0]
-                    ):
-                        self.commit_polyline(net, ly, [(sx, sy), (gx, gy)], direct_w, role=role)
+                    s_exit = None
+                    if start_pad is not None and start_pad.get("ptype") == "smd":
+                        _, ux_d, uy_d, _ = self._pad_exit_dir(start_pad, inward=False)
+                        if abs(ux_d) > 1e-3 or abs(uy_d) > 1e-3:
+                            s_exit = (ux_d, uy_d)
+                    hop_pts = self._octilinear_path(
+                        net, ly, (sx, sy), (gx, gy), direct_hw,
+                        stub_mode=True, exit_dir=s_exit, check_start_angle=False, check_end_angle=False,
+                        extra_ok=lambda c, ly_h=ly: all(_seg_angle_soft(ly_h, u_p[0], u_p[1], v_p[0], v_p[1])[0] for u_p, v_p in zip(c, c[1:])),
+                    )
+                    if hop_pts is not None:
+                        self.commit_polyline(net, ly, hop_pts, direct_w, role=role)
                         return True
 
         def _fp_via_corridor_penalty(pad_obj: dict[str, Any] | None, vx: float, vy: float) -> float:
@@ -3737,7 +3930,7 @@ class BoardRouter:
                 stub_ls, s_via = None, False
 
             if stub_ls is not None:
-                s_anchors: list[tuple[tuple[float, float], float, bool]] = []
+                s_anchors: list[tuple[tuple[float, float], float, bool, list[tuple[float, float]]]] = []
                 fp_s_meta = self.fine_pitch_pad_escape_meta.get(id(start_pad)) if start_pad is not None else None
                 if fp_s_meta is not None:
                     fux, fuy, fext, fstag, fparity = fp_s_meta
@@ -3756,34 +3949,30 @@ class BoardRouter:
                         cand_esc = (_rf(start_pad["x"] + fux * (fext + d_cand)), _rf(start_pad["y"] + fuy * (fext + d_cand)))
                         if math.hypot(cand_esc[0] - sx, cand_esc[1] - sy) <= 0.01:
                             continue
-                        a_ok, a_pen = _seg_angle_soft(stub_ls, sx, sy, cand_esc[0], cand_esc[1])
-                        if a_ok and self.seg_ok(net, stub_ls, sx, sy, cand_esc[0], cand_esc[1], s_stub_hw, stub_mode=True):
-                            sa_merge_ok = (abs(width - s_stub_w) <= 1e-6) or self.seg_ok(
-                                net, stub_ls, sx, sy, cand_esc[0], cand_esc[1], hw, stub_mode=True
-                            )
-                            s_anchors.append((cand_esc, out_base_pen + a_pen + d_idx * 0.12, sa_merge_ok))
+                        pre_pts, a_pen, sa_merge_ok = _oct_anchor_pts(stub_ls, (sx, sy), cand_esc, s_stub_hw, (fux, fuy))
+                        if pre_pts is not None:
+                            s_anchors.append((cand_esc, out_base_pen + a_pen + d_idx * 0.12, sa_merge_ok, pre_pts))
                     # Allow inward belly escape for no-EP fine-pitch packages (alternating parity for 3W crowded buses)
                     if s_has_belly:
                         for in_idx, in_d in enumerate((0.70, 1.40)):
                             in_esc = (_rf(start_pad["x"] - fux * (fext + in_d)), _rf(start_pad["y"] - fuy * (fext + in_d)))
-                            a_in_ok, a_in_pen = _seg_angle_soft(stub_ls, sx, sy, in_esc[0], in_esc[1])
-                            if a_in_ok and self.seg_ok(net, stub_ls, sx, sy, in_esc[0], in_esc[1], s_stub_hw, stub_mode=True):
-                                in_merge_ok = (abs(width - s_stub_w) <= 1e-6) or self.seg_ok(
-                                    net, stub_ls, sx, sy, in_esc[0], in_esc[1], hw, stub_mode=True
-                                )
-                                s_anchors.append((in_esc, in_base_pen + a_in_pen + in_idx * 0.12, in_merge_ok))
+                            pre_in, a_in_pen, in_merge_ok = _oct_anchor_pts(stub_ls, (sx, sy), in_esc, s_stub_hw, (-fux, -fuy))
+                            if pre_in is not None:
+                                s_anchors.append((in_esc, in_base_pen + a_in_pen + in_idx * 0.12, in_merge_ok, pre_in))
                 elif start_esc and math.hypot(start_esc[0] - sx, start_esc[1] - sy) > 0.01:
-                    a_ok, a_pen = _seg_angle_soft(stub_ls, sx, sy, start_esc[0], start_esc[1])
-                    if a_ok and self.seg_ok(net, stub_ls, sx, sy, start_esc[0], start_esc[1], s_stub_hw, stub_mode=True):
-                        sa_merge_ok = (abs(width - s_stub_w) <= 1e-6) or self.seg_ok(
-                            net, stub_ls, sx, sy, start_esc[0], start_esc[1], hw, stub_mode=True
-                        )
-                        s_anchors.append((start_esc, a_pen, sa_merge_ok))
+                    pre_esc, a_pen, sa_merge_ok = _oct_anchor_pts(stub_ls, (sx, sy), start_esc, s_stub_hw, None)
+                    if pre_esc is not None:
+                        s_anchors.append((start_esc, a_pen, sa_merge_ok, pre_esc))
                 if s_anchors:
-                    s_anchors.append((start_xy, 0.55 if fp_s_meta is not None else 0.45, True))
+                    s_anchors.append(((sx, sy), 0.55 if fp_s_meta is not None else 0.45, True, [(_rf(sx), _rf(sy))]))
                 else:
-                    s_anchors.append((start_xy, 0.0, True))
-                for sa, sa_pen, sa_merge_ok in s_anchors:
+                    s_anchors.append(((sx, sy), 0.0, True, [(_rf(sx), _rf(sy))]))
+                for sa, sa_pen, sa_merge_ok, s_pre_pts in s_anchors:
+                    sa_dir = (
+                        (s_pre_pts[-1][0] - s_pre_pts[-2][0], s_pre_pts[-1][1] - s_pre_pts[-2][1])
+                        if len(s_pre_pts) >= 2
+                        else None
+                    )
                     for dx in range(-5, 6):
                         for dy in range(-5, 6):
                             ix, iy = self.snap_x(sa[0]) + dx, self.snap_y(sa[1]) + dy
@@ -3803,32 +3992,65 @@ class BoardRouter:
                                 continue
                             ang_pen = sa_pen + via_c_pen
                             can_merge_s = (not s_via) and (stub_ls == ly) and sa_merge_ok
-                            if dst >= 0.015:
-                                if not _bend_ok(sx, sy, sa[0], sa[1], px, py):
-                                    continue
-                                seg_s_hw = (
-                                    hw
-                                    if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, sa[0], sa[1], px, py))
-                                    else s_stub_hw
+                            if dst > 1e-4:
+                                def _tail_extra_ok(c: list[tuple[float, float]]) -> bool:
+                                    if len(c) < 2:
+                                        return False
+                                    if len(s_pre_pts) >= 2 and not _bend_ok(
+                                        s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], c[1][0], c[1][1]
+                                    ):
+                                        return False
+                                    for u_t, v_t in zip(c, c[1:]):
+                                        leg_hw = (
+                                            hw
+                                            if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1]))
+                                            else s_stub_hw
+                                        )
+                                        if leg_hw > s_stub_hw + 1e-6 and not self.seg_ok(net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], leg_hw, stub_mode=True):
+                                            return False
+                                        if not _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])[0]:
+                                            return False
+                                    return True
+
+                                tail_pts = self._octilinear_path(
+                                    net, stub_ls, sa, (px, py), s_stub_hw,
+                                    stub_mode=True, exit_dir=sa_dir, check_start_angle=False, check_end_angle=False,
+                                    extra_ok=_tail_extra_ok,
                                 )
-                                if not self.seg_ok(net, stub_ls, sa[0], sa[1], px, py, seg_s_hw, stub_mode=True):
+                                if tail_pts is None or len(tail_pts) < 2:
                                     continue
-                                b_ok, b_pen = _seg_angle_soft(stub_ls, sa[0], sa[1], px, py)
-                                if not b_ok:
-                                    continue
-                                if can_merge_s and abs(width - s_stub_w) > 1e-6:
-                                    can_merge_s = (seg_s_hw >= hw - 1e-6) or self.seg_ok(
-                                        net, stub_ls, sa[0], sa[1], px, py, hw, stub_mode=True
+                                for u_t, v_t in zip(tail_pts, tail_pts[1:]):
+                                    leg_hw = (
+                                        hw
+                                        if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1]))
+                                        else s_stub_hw
                                     )
-                                ang_pen += b_pen + _bend_soft(sx, sy, sa[0], sa[1], px, py)
-                                s_vec = ((px - sa[0]) / dst, (py - sa[1]) / dst) if not s_via else (0.0, 0.0)
+                                    _, b_pen = _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])
+                                    ang_pen += b_pen
+                                    if can_merge_s and abs(width - s_stub_w) > 1e-6:
+                                        can_merge_s = (leg_hw >= hw - 1e-6) or self.seg_ok(
+                                            net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], hw, stub_mode=True
+                                        )
+                                if len(s_pre_pts) >= 2:
+                                    ang_pen += _bend_soft(s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], tail_pts[1][0], tail_pts[1][1])
+                                s_stub_pts = list(s_pre_pts) + [pt for pt in tail_pts[1:]]
+                                last_dx = s_stub_pts[-1][0] - s_stub_pts[-2][0]
+                                last_dy = s_stub_pts[-1][1] - s_stub_pts[-2][1]
+                                last_l = math.hypot(last_dx, last_dy)
+                                s_vec = (last_dx / last_l, last_dy / last_l) if (not s_via and last_l > 1e-6) else (0.0, 0.0)
                             else:
-                                d_esc = math.hypot(sa[0] - sx, sa[1] - sy)
-                                s_vec = ((sa[0] - sx) / d_esc, (sa[1] - sy) / d_esc) if (not s_via and d_esc >= 0.015) else (0.0, 0.0)
+                                s_stub_pts = list(s_pre_pts)
+                                if len(s_stub_pts) >= 2 and not s_via:
+                                    last_dx = s_stub_pts[-1][0] - s_stub_pts[-2][0]
+                                    last_dy = s_stub_pts[-1][1] - s_stub_pts[-2][1]
+                                    last_l = math.hypot(last_dx, last_dy)
+                                    s_vec = (last_dx / last_l, last_dy / last_l) if last_l >= 0.015 else (0.0, 0.0)
+                                else:
+                                    s_vec = (0.0, 0.0)
                             pen = dst + ang_pen + (2.5 if s_via else 0.0)
                             if pen < best_s_pen.get((ly, ix, iy), 1e9):
                                 best_s_pen[(ly, ix, iy)] = pen
-                                start_cands.append((ly, ix, iy, pen, s_via, sa, stub_ls, s_vec, can_merge_s))
+                                start_cands.append((ly, ix, iy, pen, s_via, s_stub_pts, stub_ls, s_vec, can_merge_s))
 
             if can_direct_g:
                 stub_lg, g_via = ly, False
@@ -3839,7 +4061,7 @@ class BoardRouter:
                 stub_lg, g_via = None, False
 
             if stub_lg is not None:
-                g_anchors: list[tuple[tuple[float, float], float, bool]] = []
+                g_anchors: list[tuple[tuple[float, float], float, bool, list[tuple[float, float]]]] = []
                 fp_g_meta = self.fine_pitch_pad_escape_meta.get(id(goal_pad)) if goal_pad is not None else None
                 if fp_g_meta is not None:
                     fux, fuy, fext, fstag, fparity = fp_g_meta
@@ -3858,33 +4080,29 @@ class BoardRouter:
                         cand_esc = (_rf(goal_pad["x"] + fux * (fext + d_cand)), _rf(goal_pad["y"] + fuy * (fext + d_cand)))
                         if math.hypot(cand_esc[0] - gx, cand_esc[1] - gy) <= 0.01:
                             continue
-                        a2_ok, a2_pen = _seg_angle_soft(stub_lg, cand_esc[0], cand_esc[1], gx, gy)
-                        if a2_ok and self.seg_ok(net, stub_lg, cand_esc[0], cand_esc[1], gx, gy, g_stub_hw, stub_mode=True):
-                            ga_merge_ok = (abs(width - g_stub_w) <= 1e-6) or self.seg_ok(
-                                net, stub_lg, cand_esc[0], cand_esc[1], gx, gy, hw, stub_mode=True
-                            )
-                            g_anchors.append((cand_esc, out_base_pen_g + a2_pen + d_idx * 0.12, ga_merge_ok))
+                        post_pts, a2_pen, ga_merge_ok = _oct_anchor_pts(stub_lg, cand_esc, (gx, gy), g_stub_hw, None)
+                        if post_pts is not None:
+                            g_anchors.append((cand_esc, out_base_pen_g + a2_pen + d_idx * 0.12, ga_merge_ok, post_pts))
                     if g_has_belly:
                         for in_idx, in_d in enumerate((0.70, 1.40)):
                             in_esc_g = (_rf(goal_pad["x"] - fux * (fext + in_d)), _rf(goal_pad["y"] - fuy * (fext + in_d)))
-                            a2_in_ok, a2_in_pen = _seg_angle_soft(stub_lg, in_esc_g[0], in_esc_g[1], gx, gy)
-                            if a2_in_ok and self.seg_ok(net, stub_lg, in_esc_g[0], in_esc_g[1], gx, gy, g_stub_hw, stub_mode=True):
-                                in_merge_g = (abs(width - g_stub_w) <= 1e-6) or self.seg_ok(
-                                    net, stub_lg, in_esc_g[0], in_esc_g[1], gx, gy, hw, stub_mode=True
-                                )
-                                g_anchors.append((in_esc_g, in_base_pen_g + a2_in_pen + in_idx * 0.12, in_merge_g))
+                            post_in, a2_in_pen, in_merge_g = _oct_anchor_pts(stub_lg, in_esc_g, (gx, gy), g_stub_hw, None)
+                            if post_in is not None:
+                                g_anchors.append((in_esc_g, in_base_pen_g + a2_in_pen + in_idx * 0.12, in_merge_g, post_in))
                 elif goal_esc and math.hypot(goal_esc[0] - gx, goal_esc[1] - gy) > 0.01:
-                    a2_ok, a2_pen = _seg_angle_soft(stub_lg, goal_esc[0], goal_esc[1], gx, gy)
-                    if a2_ok and self.seg_ok(net, stub_lg, goal_esc[0], goal_esc[1], gx, gy, g_stub_hw, stub_mode=True):
-                        ga_merge_ok = (abs(width - g_stub_w) <= 1e-6) or self.seg_ok(
-                            net, stub_lg, goal_esc[0], goal_esc[1], gx, gy, hw, stub_mode=True
-                        )
-                        g_anchors.append((goal_esc, a2_pen, ga_merge_ok))
+                    post_esc, a2_pen, ga_merge_ok = _oct_anchor_pts(stub_lg, goal_esc, (gx, gy), g_stub_hw, None)
+                    if post_esc is not None:
+                        g_anchors.append((goal_esc, a2_pen, ga_merge_ok, post_esc))
                 if g_anchors:
-                    g_anchors.append((goal_xy, 0.55 if fp_g_meta is not None else 0.45, True))
+                    g_anchors.append(((gx, gy), 0.55 if fp_g_meta is not None else 0.45, True, [(_rf(gx), _rf(gy))]))
                 else:
-                    g_anchors.append((goal_xy, 0.0, True))
-                for ga, ga_pen, ga_merge_ok in g_anchors:
+                    g_anchors.append(((gx, gy), 0.0, True, [(_rf(gx), _rf(gy))]))
+                for ga, ga_pen, ga_merge_ok, g_post_pts in g_anchors:
+                    ga_in_dir = (
+                        (g_post_pts[1][0] - g_post_pts[0][0], g_post_pts[1][1] - g_post_pts[0][1])
+                        if len(g_post_pts) >= 2
+                        else None
+                    )
                     for dx in range(-5, 6):
                         for dy in range(-5, 6):
                             ix2, iy2 = self.snap_x(ga[0]) + dx, self.snap_y(ga[1]) + dy
@@ -3904,32 +4122,67 @@ class BoardRouter:
                                 continue
                             ang_pen2 = ga_pen + via_c_pen2
                             can_merge_g = (not g_via) and (stub_lg == ly) and ga_merge_ok
-                            if dst2 >= 0.015:
-                                if not _bend_ok(px2, py2, ga[0], ga[1], gx, gy):
-                                    continue
-                                seg_g_hw = (
-                                    hw
-                                    if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, px2, py2, ga[0], ga[1]))
-                                    else g_stub_hw
+                            if dst2 > 1e-4:
+                                def _head_extra_ok(c: list[tuple[float, float]]) -> bool:
+                                    if len(c) < 2:
+                                        return False
+                                    if len(g_post_pts) >= 2 and not _bend_ok(
+                                        c[-2][0], c[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
+                                    ):
+                                        return False
+                                    for u_h, v_h in zip(c, c[1:]):
+                                        leg_hw2 = (
+                                            hw
+                                            if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1]))
+                                            else g_stub_hw
+                                        )
+                                        if leg_hw2 > g_stub_hw + 1e-6 and not self.seg_ok(net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], leg_hw2, stub_mode=True):
+                                            return False
+                                        if not _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])[0]:
+                                            return False
+                                    return True
+
+                                head_pts = self._octilinear_path(
+                                    net, stub_lg, (px2, py2), ga, g_stub_hw,
+                                    stub_mode=True, exit_dir=ga_in_dir, check_start_angle=False, check_end_angle=False,
+                                    extra_ok=_head_extra_ok,
                                 )
-                                if not self.seg_ok(net, stub_lg, px2, py2, ga[0], ga[1], seg_g_hw, stub_mode=True):
+                                if head_pts is None or len(head_pts) < 2:
                                     continue
-                                b2_ok, b2_pen = _seg_angle_soft(stub_lg, px2, py2, ga[0], ga[1])
-                                if not b2_ok:
-                                    continue
-                                if can_merge_g and abs(width - g_stub_w) > 1e-6:
-                                    can_merge_g = (seg_g_hw >= hw - 1e-6) or self.seg_ok(
-                                        net, stub_lg, px2, py2, ga[0], ga[1], hw, stub_mode=True
+                                for u_h, v_h in zip(head_pts, head_pts[1:]):
+                                    leg_hw2 = (
+                                        hw
+                                        if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1]))
+                                        else g_stub_hw
                                     )
-                                ang_pen2 += b2_pen + _bend_soft(px2, py2, ga[0], ga[1], gx, gy)
-                                g_vec = ((ga[0] - px2) / dst2, (ga[1] - py2) / dst2) if not g_via else (0.0, 0.0)
+                                    _, b2_pen = _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])
+                                    ang_pen2 += b2_pen
+                                    if can_merge_g and abs(width - g_stub_w) > 1e-6:
+                                        can_merge_g = (leg_hw2 >= hw - 1e-6) or self.seg_ok(
+                                            net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], hw, stub_mode=True
+                                        )
+                                if len(g_post_pts) >= 2:
+                                    ang_pen2 += _bend_soft(
+                                        head_pts[-2][0], head_pts[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
+                                    )
+                                g_stub_pts = list(head_pts[:-1]) + list(g_post_pts)
+                                first_dx = g_stub_pts[1][0] - g_stub_pts[0][0]
+                                first_dy = g_stub_pts[1][1] - g_stub_pts[0][1]
+                                first_l = math.hypot(first_dx, first_dy)
+                                g_vec = (first_dx / first_l, first_dy / first_l) if (not g_via and first_l > 1e-6) else (0.0, 0.0)
                             else:
-                                d_esc2 = math.hypot(gx - ga[0], gy - ga[1])
-                                g_vec = ((gx - ga[0]) / d_esc2, (gy - ga[1]) / d_esc2) if (not g_via and d_esc2 >= 0.015) else (0.0, 0.0)
+                                g_stub_pts = list(g_post_pts)
+                                if len(g_stub_pts) >= 2 and not g_via:
+                                    first_dx = g_stub_pts[1][0] - g_stub_pts[0][0]
+                                    first_dy = g_stub_pts[1][1] - g_stub_pts[0][1]
+                                    first_l = math.hypot(first_dx, first_dy)
+                                    g_vec = (first_dx / first_l, first_dy / first_l) if first_l >= 0.015 else (0.0, 0.0)
+                                else:
+                                    g_vec = (0.0, 0.0)
                             pen2 = dst2 + ang_pen2 + (2.5 if g_via else 0.0)
                             if pen2 < best_g_pen.get((ly, ix2, iy2), 1e9):
                                 best_g_pen[(ly, ix2, iy2)] = pen2
-                                goal_cands.append((ly, ix2, iy2, pen2, g_via, ga, stub_lg, g_vec, can_merge_g))
+                                goal_cands.append((ly, ix2, iy2, pen2, g_via, g_stub_pts, stub_lg, g_vec, can_merge_g))
 
         if not start_cands or not goal_cands:
             return False
@@ -3972,7 +4225,8 @@ class BoardRouter:
                 continue
             if st in goal_set:
                 _, _, _, _, g_vec_st, _ = goal_set[st]
-                if prev_dir == (0.0, 0.0) or g_vec_st == (0.0, 0.0) or (prev_dir[0] * g_vec_st[0] + prev_dir[1] * g_vec_st[1]) >= -0.05:
+                min_goal_dot = 0.0523 if strict_angles else -0.05
+                if prev_dir == (0.0, 0.0) or g_vec_st == (0.0, 0.0) or (prev_dir[0] * g_vec_st[0] + prev_dir[1] * g_vec_st[1]) >= min_goal_dot:
                     found_goal = st
                     break
             expansions += 1
@@ -3986,7 +4240,8 @@ class BoardRouter:
                 turn_pen = 0.0
                 if prev_dir != (0.0, 0.0):
                     dot = prev_dir[0] * ux + prev_dir[1] * uy
-                    if dot < -0.05:
+                    min_dot = 0.0523 if (strict_angles and parent[st] is None) else -0.05
+                    if dot < min_dot:
                         continue
                     if dot <= 0.5:
                         turn_pen = 0.65
@@ -4059,51 +4314,29 @@ class BoardRouter:
 
         sl, six, siy = chain[0]
         spx, spy = self.pt_mm(six, siy)
-        s_need_via, sa_used, stub_ls, merge_s = start_meta[chain[0]]
+        s_need_via, s_stub_pts, stub_ls, merge_s = start_meta[chain[0]]
         gl, gix, giy = chain[-1]
         gpx, gpy = self.pt_mm(gix, giy)
-        _, g_need_via, ga_used, stub_lg, _, merge_g = goal_set[chain[-1]]
+        _, g_need_via, g_stub_pts, stub_lg, _, merge_g = goal_set[chain[-1]]
 
         # True-width merge check: only merge stub into trunk if every stub segment already passed at full trunk hw
         vias_used: list[tuple[float, float]] = []
         if not merge_s:
-            pts_s: list[tuple[float, float]] = [(sx, sy)]
-            if math.hypot(sa_used[0] - sx, sa_used[1] - sy) > 0.01:
-                pts_s.append(sa_used)
-            if math.hypot(spx - pts_s[-1][0], spy - pts_s[-1][1]) > 0.01:
-                pts_s.append((spx, spy))
             ly_s_eff = stub_ls if s_need_via else sl
-            # Enforce full width on any power-neckdown tail segment that falls outside all courtyards
-            if (
-                s_stub_w < dru_min_w - 1e-6
-                and len(pts_s) == 3
-                and not self._seg_in_any_courtyard(ly_s_eff, pts_s[1][0], pts_s[1][1], pts_s[2][0], pts_s[2][1])
-            ):
-                self.commit_polyline(net, ly_s_eff, pts_s[:2], s_stub_w, role=role)
-                if s_need_via:
-                    self.commit_polyline(net, ly_s_eff, pts_s[1:], width, vias=[(spx, spy)], role=role)
-                    vias_used.append((spx, spy))
-                else:
-                    self.commit_polyline(net, ly_s_eff, pts_s[1:], width, role=role)
-            else:
-                w_s_eff = (
-                    width
-                    if (s_stub_w < dru_min_w - 1e-6 and len(pts_s) >= 2 and not self._seg_in_any_courtyard(ly_s_eff, pts_s[0][0], pts_s[0][1], pts_s[-1][0], pts_s[-1][1]))
-                    else s_stub_w
-                )
-                if s_need_via:
-                    self.commit_polyline(net, stub_ls, pts_s, w_s_eff, vias=[(spx, spy)], role=role)
-                    vias_used.append((spx, spy))
-                elif len(pts_s) >= 2:
-                    self.commit_polyline(net, sl, pts_s, w_s_eff, role=role)
+            self._commit_stub_polyline(
+                net, ly_s_eff, s_stub_pts, s_stub_w, width, dru_min_w,
+                via_at=(spx, spy) if s_need_via else None, role=role,
+            )
+            if s_need_via:
+                vias_used.append((spx, spy))
 
         run_layer = chain[0][0]
         run_pts: list[tuple[float, float]] = []
         if merge_s:
-            run_pts.append((sx, sy))
-            if math.hypot(sa_used[0] - sx, sa_used[1] - sy) > 0.01:
-                run_pts.append(sa_used)
-        run_pts.append(self.pt_mm(chain[0][1], chain[0][2]))
+            run_pts.extend(s_stub_pts)
+        start_chain_pt = self.pt_mm(chain[0][1], chain[0][2])
+        if not run_pts or math.hypot(start_chain_pt[0] - run_pts[-1][0], start_chain_pt[1] - run_pts[-1][1]) > 1e-4:
+            run_pts.append(start_chain_pt)
 
         for idx in range(1, len(chain)):
             cl, cix, ciy = chain[idx]
@@ -4117,42 +4350,20 @@ class BoardRouter:
                 run_pts = [(cpx, cpy)]
 
         if merge_g:
-            if math.hypot(ga_used[0] - gpx, ga_used[1] - gpy) > 0.01:
-                run_pts.append(ga_used)
-            if math.hypot(gx - ga_used[0], gy - ga_used[1]) > 0.01:
-                run_pts.append((gx, gy))
+            for pt_g in g_stub_pts:
+                if not run_pts or math.hypot(pt_g[0] - run_pts[-1][0], pt_g[1] - run_pts[-1][1]) > 1e-4:
+                    run_pts.append(pt_g)
         if len(run_pts) >= 2:
             self.commit_polyline(net, run_layer, run_pts, width, role=role)
 
         if not merge_g:
-            pts_g: list[tuple[float, float]] = [(gpx, gpy)]
-            if math.hypot(ga_used[0] - gpx, ga_used[1] - gpy) > 0.01:
-                pts_g.append(ga_used)
-            if math.hypot(gx - pts_g[-1][0], gy - pts_g[-1][1]) > 0.01:
-                pts_g.append((gx, gy))
             ly_g_eff = stub_lg if g_need_via else gl
-            if (
-                g_stub_w < dru_min_w - 1e-6
-                and len(pts_g) == 3
-                and not self._seg_in_any_courtyard(ly_g_eff, pts_g[0][0], pts_g[0][1], pts_g[1][0], pts_g[1][1])
-            ):
-                if g_need_via:
-                    self.commit_polyline(net, ly_g_eff, pts_g[:2], width, vias=[(gpx, gpy)], role=role)
-                    vias_used.append((gpx, gpy))
-                else:
-                    self.commit_polyline(net, ly_g_eff, pts_g[:2], width, role=role)
-                self.commit_polyline(net, ly_g_eff, pts_g[1:], g_stub_w, role=role)
-            else:
-                w_g_eff = (
-                    width
-                    if (g_stub_w < dru_min_w - 1e-6 and len(pts_g) >= 2 and not self._seg_in_any_courtyard(ly_g_eff, pts_g[0][0], pts_g[0][1], pts_g[-1][0], pts_g[-1][1]))
-                    else g_stub_w
-                )
-                if g_need_via:
-                    self.commit_polyline(net, stub_lg, pts_g, w_g_eff, vias=[(gpx, gpy)], role=role)
-                    vias_used.append((gpx, gpy))
-                elif len(pts_g) >= 2:
-                    self.commit_polyline(net, gl, pts_g, w_g_eff, role=role)
+            self._commit_stub_polyline(
+                net, ly_g_eff, g_stub_pts, g_stub_w, width, dru_min_w,
+                via_at=(gpx, gpy) if g_need_via else None, role=role,
+            )
+            if g_need_via:
+                vias_used.append((gpx, gpy))
 
         if gnd_stitch_on_via and vias_used:
             self.pending_stitch.extend(vias_used)
@@ -4437,14 +4648,187 @@ class BoardRouter:
                 }
             )
 
+    def _check_meander_polyline_ok(
+        self,
+        short_net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        meander_pts: list[tuple[float, float]],
+        hw: float,
+    ) -> bool:
+        """Validate DRC, fine-pitch corridor avoidance, and same-net self-clearance for a meander train."""
+        segs = [
+            (a, b) for a, b in zip(meander_pts, meander_pts[1:])
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4
+        ]
+        if not segs:
+            return False
+        for a, b in segs:
+            if not self.seg_ok(short_net, layer, a[0], a[1], b[0], b[1], hw):
+                return False
+
+        min_bx = min(pt[0] for pt in meander_pts)
+        min_by = min(pt[1] for pt in meander_pts)
+        max_bx = max(pt[0] for pt in meander_pts)
+        max_by = max(pt[1] for pt in meander_pts)
+
+        if self.fp_corridor_bins and layer in ("F.Cu", "B.Cu"):
+            partner = self.pair_partner.get(short_net)
+            for gx_c in range(int((min_bx - 0.8) // 2), int((max_bx + 0.8) // 2) + 1):
+                for gy_c in range(int((min_by - 0.8) // 2), int((max_by + 0.8) // 2) + 1):
+                    for ply, pnet, ax, ay, bx, by, is_inward in self.fp_corridor_bins.get((gx_c, gy_c), ()):
+                        if is_inward or ply != layer or pnet == short_net or (partner and pnet == partner):
+                            continue
+                        need_c = hw + self.req_clearance(short_net, pnet) + 0.15
+                        if any(segment_to_segment_dist(a, b, (ax, ay), (bx, by)) < need_c for a, b in segs):
+                            return False
+
+        self_clr = max(0.16, self.base_clearance)
+        min_self_c2c = 2.0 * hw + self_clr
+        for i in range(len(segs)):
+            for j in range(i + 2, len(segs)):
+                if segment_to_segment_dist(segs[i][0], segs[i][1], segs[j][0], segs[j][1]) < min_self_c2c:
+                    return False
+
+        for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(layer, min_bx, min_by, max_bx, max_by):
+            if sn != short_net:
+                continue
+            if (
+                (math.hypot(x1 - sx1, y1 - sy1) < 0.05 and math.hypot(x2 - sx2, y2 - sy2) < 0.05)
+                or (math.hypot(x2 - sx1, y2 - sy1) < 0.05 and math.hypot(x1 - sx2, y1 - sy2) < 0.05)
+                or math.hypot(x1 - sx1, y1 - sy1) < 0.05
+                or math.hypot(x1 - sx2, y1 - sy2) < 0.05
+                or math.hypot(x2 - sx1, y2 - sy1) < 0.05
+                or math.hypot(x2 - sx2, y2 - sy2) < 0.05
+            ):
+                continue
+            for a, b in segs:
+                if segment_to_segment_dist(a, b, (sx1, sy1), (sx2, sy2)) < hw + shw + self_clr:
+                    return False
+        return True
+
+    def _try_uniform_meander_on_segment(
+        self,
+        short_net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        diff: float,
+        width: float,
+    ) -> list[tuple[float, float]] | None:
+        """Build a uniform-amplitude, uniform-pitch 45-deg trombone meander train (amplitude >= 0.40 mm)."""
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 1.35 or diff <= 0.02:
+            return None
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        is_axis = abs(ux) > 0.999 or abs(uy) > 0.999
+        is_diag = abs(abs(ux) - 0.70710678) < 0.02 and abs(abs(uy) - 0.70710678) < 0.02
+        if not (is_axis or is_diag):
+            return None
+        nx_u, ny_u = -uy, ux
+        hw = 0.5 * width
+        min_self_sep = width + max(0.16, self.base_clearance) + 0.02
+        flat_top = max(0.24, min_self_sep)
+        pitch_gap = max(0.30, min_self_sep)
+        end_margin = max(0.14, 0.85 * width)
+        gain_per_mm = 2.0 * (math.sqrt(2.0) - 1.0)
+
+        avail = L - 2.0 * end_margin
+        min_lobe_span = 2.0 * _MIN_MEANDER_AMP_MM + flat_top
+        max_n = min(12, int((avail + pitch_gap + 1e-9) // (min_lobe_span + pitch_gap)))
+        if max_n < 1:
+            return None
+
+        scored_n: list[tuple[int, float, int]] = []
+        for n in range(1, max_n + 1):
+            max_h_n = ((avail - (n - 1) * pitch_gap) / n - flat_top) * 0.5
+            if max_h_n < _MIN_MEANDER_AMP_MM - 1e-6:
+                continue
+            h_ideal = diff / (gain_per_mm * n)
+            if 0.45 <= h_ideal <= 1.25 and h_ideal <= max_h_n + 1e-6:
+                tier = 0
+                err = abs(h_ideal - 0.75)
+            elif _MIN_MEANDER_AMP_MM <= h_ideal <= min(2.40, max_h_n + 1e-6):
+                tier = 1
+                err = abs(h_ideal - 0.85)
+            elif h_ideal > min(2.40, max_h_n):
+                max_gain = n * gain_per_mm * min(max_h_n, 2.20)
+                tier = 2
+                err = -max_gain
+            else:
+                tier = 3
+                err = abs(0.40 - h_ideal) + 0.2 * n
+            scored_n.append((tier, err, n))
+        scored_n.sort()
+
+        best_score: tuple[float, int, float] | None = None
+        best_pts: list[tuple[float, float]] | None = None
+        for _, _, n in scored_n:
+            max_h_fit = ((avail - (n - 1) * pitch_gap) / n - flat_top) * 0.5
+            h_ideal = diff / (gain_per_mm * n)
+            h_top = min(h_ideal, max_h_fit, 2.20)
+            raw_h_cands = [h_top, 0.85 * h_top, 0.70 * h_top, 0.55 * h_top, _MIN_MEANDER_AMP_MM]
+            h_cands: list[float] = []
+            for hc in raw_h_cands:
+                hc_r = round(float(hc), 3)
+                if hc_r >= _MIN_MEANDER_AMP_MM - 1e-6 and hc_r <= max_h_fit + 1e-6:
+                    hc_clamped = max(_MIN_MEANDER_AMP_MM, min(max_h_fit, hc_r))
+                    if all(abs(hc_clamped - prev) > 0.035 for prev in h_cands):
+                        h_cands.append(hc_clamped)
+
+            for h_try in h_cands:
+                lobe_span = 2.0 * h_try + flat_top
+                total_span = n * lobe_span + (n - 1) * pitch_gap
+                if total_span > avail + 1e-6:
+                    continue
+                seen_starts: list[float] = []
+                for frac in (0.5, 0.36, 0.64):
+                    s_start = max(end_margin, min(L - end_margin - total_span, frac * L - 0.5 * total_span))
+                    if any(abs(s_start - ss) < 0.15 for ss in seen_starts):
+                        continue
+                    seen_starts.append(s_start)
+                    for sign in (1.0, -1.0):
+                        pts_inner: list[tuple[float, float]] = []
+                        for k in range(n):
+                            s0 = s_start + k * (lobe_span + pitch_gap)
+                            pA = (_rf(x1 + ux * s0), _rf(y1 + uy * s0))
+                            pB = (
+                                _rf(x1 + ux * (s0 + h_try) + sign * nx_u * h_try),
+                                _rf(y1 + uy * (s0 + h_try) + sign * ny_u * h_try),
+                            )
+                            pC = (
+                                _rf(x1 + ux * (s0 + h_try + flat_top) + sign * nx_u * h_try),
+                                _rf(y1 + uy * (s0 + h_try + flat_top) + sign * ny_u * h_try),
+                            )
+                            pD = (
+                                _rf(x1 + ux * (s0 + 2.0 * h_try + flat_top)),
+                                _rf(y1 + uy * (s0 + 2.0 * h_try + flat_top)),
+                            )
+                            pts_inner.extend((pA, pB, pC, pD))
+                        if self._check_meander_polyline_ok(short_net, layer, x1, y1, x2, y2, pts_inner, hw):
+                            gain = n * gain_per_mm * h_try
+                            cand_score = (round(abs(diff - gain), 4), 0 if 0.45 <= h_try <= 1.30 else 1, abs(h_try - 0.80))
+                            if abs(diff - gain) <= 0.08 and 0.45 <= h_try <= 1.35:
+                                return pts_inner
+                            if best_score is None or cand_score < best_score:
+                                best_score = cand_score
+                                best_pts = pts_inner
+                            break
+        return best_pts
+
     def equalize_diff_pair(self, p_net: str, n_net: str, max_skew_mm: float = 0.5) -> dict[str, Any]:
-        """Insert collision-checked 45-degree meander bumps on the shorter side of a differential pair."""
+        """Insert collision-checked uniform 45-deg trombone meander trains (amp >= 0.40 mm)."""
         target_diff = min(0.35, max_skew_mm * 0.70)
         rejected_main: set[tuple[str, str, int, int, int, int]] = set()
         rejected_raw: set[tuple[str, str, int, int, int, int]] = set()
-        for _ in range(40):
-            rp_seg, vp_cnt, lp = self.net_elec_length(p_net)
-            rn_seg, vn_cnt, ln = self.net_elec_length(n_net)
+        for _ in range(20):
+            rp_seg, _, lp = self.net_elec_length(p_net)
+            rn_seg, _, ln = self.net_elec_length(n_net)
             rp_tot = rp_seg + self._net_via_z_sum(p_net)
             rn_tot = rn_seg + self._net_via_z_sum(n_net)
             diff_main = abs(lp - ln)
@@ -4471,7 +4855,6 @@ class BoardRouter:
                 if len(pts) < 2:
                     continue
                 width = float(r["width_mm"])
-                hw = 0.5 * width
                 cand_idxs = sorted(
                     range(len(pts) - 1),
                     key=lambda k: -math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]),
@@ -4482,124 +4865,35 @@ class BoardRouter:
                     seg_key = (short_net, layer, round(x1 * 100), round(y1 * 100), round(x2 * 100), round(y2 * 100))
                     if seg_key in active_rejected:
                         continue
-                    L = math.hypot(x2 - x1, y2 - y1)
-                    if L < 0.75:
+                    meander_pts = self._try_uniform_meander_on_segment(
+                        short_net, layer, x1, y1, x2, y2, diff, width
+                    )
+                    if not meander_pts:
                         continue
-                    ux, uy = (x2 - x1) / L, (y2 - y1) / L
-                    is_axis = abs(ux) > 0.999 or abs(uy) > 0.999
-                    is_diag = abs(abs(ux) - 0.70710678) < 0.02 and abs(abs(uy) - 0.70710678) < 0.02
-                    if not (is_axis or is_diag):
+
+                    snap_m = self._snapshot_router_state()
+                    pts_before = list(pts)
+                    new_chain = [(x1, y1), *meander_pts, (x2, y2)]
+                    self._replace_new_segment(short_net, layer, (x1, y1), (x2, y2), new_chain, width)
+                    r["points_mm"] = pts[: i + 1] + [list(pt) for pt in meander_pts] + pts[i + 1 :]
+
+                    rp2_s, _, lp2 = self.net_elec_length(p_net)
+                    rn2_s, _, ln2 = self.net_elec_length(n_net)
+                    diff_main_new = abs(lp2 - ln2)
+                    diff_raw_new = abs((rp2_s + self._net_via_z_sum(p_net)) - (rn2_s + self._net_via_z_sum(n_net)))
+                    if mode == "main":
+                        improved = (diff_main_new < diff_main - 0.02) and (
+                            diff_raw_new <= max(diff_raw + 0.25, max_skew_mm * 0.90)
+                        )
+                    else:
+                        improved = (diff_raw_new < diff_raw - 0.02) and (diff_main_new <= max(max_skew_mm * 0.90, diff_main + 0.05))
+                    if not improved:
+                        self._restore_router_state(snap_m)
+                        r["points_mm"] = pts_before
+                        active_rejected.add(seg_key)
                         continue
-                    nx_u, ny_u = -uy, ux
-                    flat = 0.15 if L >= 1.20 else 0.08
-                    for frac in (0.5, 0.32, 0.68, 0.22, 0.78):
-                        edge_room = min(frac, 1.0 - frac) * L
-                        max_h_fit = (edge_room - flat - 0.04) * 0.90
-                        h_need = min(3.2, diff / 0.8284, max_h_fit)
-                        if h_need < 0.14:
-                            continue
-                        mid_x, mid_y = x1 + (x2 - x1) * frac, y1 + (y2 - y1) * frac
-                        for h_try in (h_need, min(h_need * 0.60, 0.85), min(h_need * 0.35, 0.45), 0.25, 0.16):
-                            if h_try < 0.14 or h_try > max_h_fit + 1e-6:
-                                continue
-                            for sign in (1.0, -1.0):
-                                pA = (_rf(mid_x - ux * (h_try + flat)), _rf(mid_y - uy * (h_try + flat)))
-                                pB = (_rf(mid_x - ux * flat + sign * nx_u * h_try), _rf(mid_y - uy * flat + sign * ny_u * h_try))
-                                pC = (_rf(mid_x + ux * flat + sign * nx_u * h_try), _rf(mid_y + uy * flat + sign * ny_u * h_try))
-                                pD = (_rf(mid_x + ux * (h_try + flat)), _rf(mid_y + uy * (h_try + flat)))
-                                if not (
-                                    self.seg_ok(short_net, layer, pA[0], pA[1], pB[0], pB[1], hw)
-                                    and self.seg_ok(short_net, layer, pB[0], pB[1], pC[0], pC[1], hw)
-                                    and self.seg_ok(short_net, layer, pC[0], pC[1], pD[0], pD[1], hw)
-                                ):
-                                    continue
-
-                                # Keep meanders out of other nets' fine-pitch pin escape corridors
-                                if self.fp_corridor_bins and layer in ("F.Cu", "B.Cu"):
-                                    corr_hit = False
-                                    partner = self.pair_partner.get(short_net)
-                                    min_bx_c = min(pA[0], pB[0], pC[0], pD[0])
-                                    min_by_c = min(pA[1], pB[1], pC[1], pD[1])
-                                    max_bx_c = max(pA[0], pB[0], pC[0], pD[0])
-                                    max_by_c = max(pA[1], pB[1], pC[1], pD[1])
-                                    for gx_c in range(int((min_bx_c - 0.8) // 2), int((max_bx_c + 0.8) // 2) + 1):
-                                        for gy_c in range(int((min_by_c - 0.8) // 2), int((max_by_c + 0.8) // 2) + 1):
-                                            for ply, pnet, ax, ay, bx, by, is_inward in self.fp_corridor_bins.get((gx_c, gy_c), ()):
-                                                if is_inward or ply != layer or pnet == short_net or (partner and pnet == partner):
-                                                    continue
-                                                need_c = hw + self.req_clearance(short_net, pnet) + 0.15
-                                                if any(
-                                                    segment_to_segment_dist(ba, bb, (ax, ay), (bx, by)) < need_c
-                                                    for ba, bb in ((pA, pB), (pB, pC), (pC, pD))
-                                                ):
-                                                    corr_hit = True
-                                                    break
-                                            if corr_hit:
-                                                break
-                                        if corr_hit:
-                                            break
-                                    if corr_hit:
-                                        continue
-
-                                # Same-net self-clearance check against non-adjacent segments
-                                self_ok = True
-                                min_bx = min(pA[0], pB[0], pC[0], pD[0])
-                                min_by = min(pA[1], pB[1], pC[1], pD[1])
-                                max_bx = max(pA[0], pB[0], pC[0], pD[0])
-                                max_by = max(pA[1], pB[1], pC[1], pD[1])
-                                for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(layer, min_bx, min_by, max_bx, max_by):
-                                    if sn != short_net:
-                                        continue
-                                    if (
-                                        (math.hypot(x1 - sx1, y1 - sy1) < 0.05 and math.hypot(x2 - sx2, y2 - sy2) < 0.05)
-                                        or (math.hypot(x2 - sx1, y2 - sy1) < 0.05 and math.hypot(x1 - sx2, y1 - sy2) < 0.05)
-                                        or math.hypot(x1 - sx1, y1 - sy1) < 0.05
-                                        or math.hypot(x1 - sx2, y1 - sy2) < 0.05
-                                        or math.hypot(x2 - sx1, y2 - sy1) < 0.05
-                                        or math.hypot(x2 - sx2, y2 - sy2) < 0.05
-                                    ):
-                                        continue
-                                    for ba, bb in ((pA, pB), (pB, pC), (pC, pD)):
-                                        if segment_to_segment_dist(ba, bb, (sx1, sy1), (sx2, sy2)) < hw + shw + max(0.16, self.base_clearance):
-                                            self_ok = False
-                                            break
-                                    if not self_ok:
-                                        break
-                                if not self_ok:
-                                    continue
-
-                                snap_m = self._snapshot_router_state()
-                                pts_before = list(pts)
-                                new_chain = [(x1, y1), pA, pB, pC, pD, (x2, y2)]
-                                self._replace_new_segment(short_net, layer, (x1, y1), (x2, y2), new_chain, width)
-                                r["points_mm"] = (
-                                    pts[: i + 1]
-                                    + [list(pA), list(pB), list(pC), list(pD)]
-                                    + pts[i + 1 :]
-                                )
-                                rp2_s, vp2_c, lp2 = self.net_elec_length(p_net)
-                                rn2_s, vn2_c, ln2 = self.net_elec_length(n_net)
-                                diff_main_new = abs(lp2 - ln2)
-                                diff_raw_new = abs((rp2_s + self._net_via_z_sum(p_net)) - (rn2_s + self._net_via_z_sum(n_net)))
-                                if mode == "main":
-                                    improved = (diff_main_new < diff_main - 0.02) and (
-                                        diff_raw_new <= max(diff_raw + 0.25, max_skew_mm * 0.90)
-                                    )
-                                else:
-                                    improved = (diff_raw_new < diff_raw - 0.02) and (diff_main_new <= max(max_skew_mm * 0.90, diff_main + 0.05))
-                                if not improved:
-                                    self._restore_router_state(snap_m)
-                                    r["points_mm"] = pts_before
-                                    active_rejected.add(seg_key)
-                                    continue
-                                added = True
-                                break
-                            if added:
-                                break
-                        if added:
-                            break
-                    if added:
-                        break
+                    added = True
+                    break
                 if added:
                     break
             if not added:
