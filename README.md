@@ -4,7 +4,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB.svg)](https://www.python.org/)
 [![KiCad 8 | 9 | 10](https://img.shields.io/badge/KiCad-8%20%7C%209%20%7C%2010-314CB0.svg)](https://www.kicad.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.4.2-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.4.3-green.svg)](./CHANGELOG.md)
 
 [繁體中文版 README](./README.zh-TW.md)
 
@@ -26,12 +26,23 @@ A **zero-dependency Pure Python (3.10+ stdlib only) closed-loop PCB engineering 
 
 ## Visual Output Previews
 
-Real boards rendered automatically (`reports/preview_pcb_*.png`) from the runnable specs in [`demo/`](./demo/) after passing all **4 Automated Iron Laws**:
+Real boards rendered automatically (`reports/preview_pcb_*.png`) from the runnable specs in [`demo/`](./demo/) and regression suites after passing all **4 Automated Iron Laws**:
+
+| Demo | Top (`F.Cu`) | Bottom (`B.Cu`) | Specs |
+| :--- | :---: | :---: | :--- |
+| **Demo 1**<br>Single-Sided DIY PWM Driver | *— (1-Layer `B.Cu` only)* | ![Demo 1 DIY Bottom](./docs/images/demo1_diy_bottom.png) | 1-Layer `diy-water-wash` (`80 × 60 mm`, `21` parts), zero vias, 45° chamfered bus ([spec](./demo/demo1_diy_pwm_driver/design.json)) |
+| **Demo 2**<br>4-Layer STM32 Data Logger | ![Demo 2 4L Logger Top](./docs/images/demo2_4l_logger_top.png) | ![Demo 2 4L Logger Bottom](./docs/images/demo2_4l_logger_bottom.png) | 4-Layer `jlc-4l-3313` (`95 × 70 mm`, `63` parts), STM32F405 LQFP-64 + USB-C + CAN + RS-485 ([spec](./demo/demo2_stm32_data_logger/design.json)) |
+| **Demo 3**<br>6-Layer Artix-7 FPGA Carrier | ![Demo 3 6L FPGA Top](./docs/images/demo3_6l_fpga_top.png) | ![Demo 3 6L FPGA Bottom](./docs/images/demo3_6l_fpga_bottom.png) | 6-Layer `jlc-6l-3313` (`90 × 70 mm`, `102` parts), XC7A35T-FTG256 BGA + multi-rail pours ([spec](./demo/demo3_artix7_fpga_carrier/design.json)) |
+
+<details>
+<summary>Previous Visual Previews (v0.4.1 Reference Suite in tests/fixtures/)</summary>
 
 | 4-Layer High-Speed Top (`F.Cu`) | 4-Layer High-Speed Bottom (`B.Cu`) | Single-Sided DIY Etch (`B.Cu`) |
 | :---: | :---: | :---: |
 | ![4-Layer High-Speed Top](./docs/images/4l_highspeed_top.png) | ![4-Layer High-Speed Bottom](./docs/images/4l_highspeed_bottom.png) | ![Single-Sided DIY Bottom](./docs/images/diy_esp32_bottom.png) |
-| ESP32-S3 + W5500 `0.50 mm` LQFP-48 + USB-C + 100M Ethernet ([spec](./demo/reference_4l_highspeed_eth.json)) | Alt-layer coupled `USB_D` diff pair + GND pour & return stitching vias | Zero vias, `0` `F.Cu` copper, 45° chamfered bus ([spec](./demo/reference_esp32_closed_loop.json)) |
+| ESP32-S3 + W5500 `0.50 mm` LQFP-48 + USB-C + 100M Ethernet ([spec](./tests/fixtures/reference_4l_highspeed_eth.json)) | Alt-layer coupled `USB_D` diff pair + GND pour & return stitching vias | Zero vias, `0` `F.Cu` copper, 45° chamfered bus ([spec](./tests/fixtures/reference_esp32_closed_loop.json)) |
+
+</details>
 
 ---
 
@@ -77,36 +88,43 @@ git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git
 cd kicad-hybrid-designer-skill
 ```
 
-#### Demo Catalog ([`demo/`](./demo/))
+#### Demo Catalog ([`demo/`](./demo/) & Regression Fixtures in [`tests/fixtures/`](./tests/fixtures/))
 
-| Demo File | Workflow / Stackup | Highlights |
+| Demo / Fixture File | Workflow / Stackup | Highlights |
 | :--- | :--- | :--- |
-| [`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json) | 4-Layer `jlcpcb-4l-highspeed` (`85 × 55 mm`) | Flagship ESP32-S3 + W5500 + USB-C + Ethernet (`43` parts, `3` diff pairs, built-in A\*) |
-| [`demo/reference_2l_blocks_demo.json`](./demo/reference_2l_blocks_demo.json) | 2-Layer `jlcpcb-2l` (`60 × 40 mm`) | Modular `includes` composition (`ldo_3v3_ams1117` + `i2c_pullups` blocks) |
-| [`demo/reference_esp32_closed_loop.json`](./demo/reference_esp32_closed_loop.json) | 1-Layer `diy-water-wash` (`100 × 65 mm`) | Single-sided `B.Cu` corridor routing + 45° chamfer polish + mirrored etch PDF |
+| [`demo/demo1_diy_pwm_driver/design.json`](./demo/demo1_diy_pwm_driver/design.json) | 1-Layer `diy-water-wash` (`80 × 60 mm`) | `21`-part PWM fan/LED driver with `0` vias, `B.Cu` corridor routing & locked trace |
+| [`demo/demo2_stm32_data_logger/design.json`](./demo/demo2_stm32_data_logger/design.json) | 4-Layer `jlcpcb-4l-highspeed` (`95 × 70 mm`) | `63`-part industrial STM32F405 LQFP-64 logger (`45` nets, `3` pours, built-in A\*) |
+| [`demo/demo3_artix7_fpga_carrier/design.json`](./demo/demo3_artix7_fpga_carrier/design.json) | 6-Layer `jlcpcb-6l-highspeed` (`90 × 70 mm`) | `102`-part XC7A35T-FTG256 FPGA carrier (`51` nets, `5` pours, `36` declarative routes (`6` locked), bank-split `.kicad_sym` via `import_pkg_pinout.py`) |
 | [`demo/scenario_b_sample/sample_ldo_board.kicad_sch`](./demo/scenario_b_sample/sample_ldo_board.kicad_sch) | 2-Layer Existing `.kicad_sch` (`50 × 35 mm`) | End-to-end Scenario B netlist import & `--preserve-sch` read-only build |
-| [`demo/reference_esp32_diy.json`](./demo/reference_esp32_diy.json) + [`run_comparison.py`](./demo/run_comparison.py) | 1-Layer Placement Benchmark (`120 × 85 mm`) | Reproducible 3-way comparison (Random vs Manual vs Optimizer) |
+| [`tests/fixtures/reference_4l_highspeed_eth.json`](./tests/fixtures/reference_4l_highspeed_eth.json) | 4-Layer `jlcpcb-4l-highspeed` (`85 × 55 mm`) | Archived `v0.4.1` regression fixture: ESP32-S3 + W5500 + USB-C + Ethernet (`43` parts, `3` diff pairs) |
+| [`tests/fixtures/reference_2l_blocks_demo.json`](./tests/fixtures/reference_2l_blocks_demo.json) | 2-Layer `jlcpcb-2l` (`60 × 40 mm`) | Archived `v0.4.1` regression fixture: Modular `includes` (`ldo_3v3_ams1117` + `i2c_pullups`) |
+| [`tests/fixtures/reference_esp32_closed_loop.json`](./tests/fixtures/reference_esp32_closed_loop.json) | 1-Layer `diy-water-wash` (`100 × 65 mm`) | Archived `v0.4.1` regression fixture: Single-sided `B.Cu` corridor routing + mirrored etch PDF |
+| [`tests/fixtures/reference_esp32_diy.json`](./tests/fixtures/reference_esp32_diy.json) + [`run_comparison.py`](./demo/run_comparison.py) | 1-Layer Placement Benchmark (`120 × 85 mm`) | Reproducible 3-way placement comparison (Random vs Manual vs Optimizer) |
+
+> *Demo 3 scope note: BGA inner-ring escape traces (`36` declarative `routes`, `6` `"locked": true`) and multi-rail split power islands (`5` `pours`) are explicitly declared in `design.json`; native `<= 256`-ball BGA fanout and `auto_island` split pours are planned in [`ROADMAP.md`](./ROADMAP.md) (`v0.7.0`).*
 
 #### Scenario A: Spec-First Closed-Loop Builds (`design.json` → Fab Pack)
 
 ```bash
-# Flagship 4-layer high-speed ESP32-S3 + W5500 Ethernet board (Pure-Python A*)
+# Demo 1: Single-sided DIY PWM fan/LED driver
 python ./scripts/run_pipeline.py \
-  --spec ./demo/reference_4l_highspeed_eth.json \
-  --out-dir ./_4l_build \
-  --export-dir ./_4l_build/fab
+  --spec ./demo/demo1_diy_pwm_driver/design.json \
+  --out-dir ./_demo1_build \
+  --export-dir ./_demo1_build/fab
 
-# Modular 2-layer JLCPCB I2C + LDO hub using reusable resources/blocks/* includes
+# Demo 2: 4-layer industrial STM32F405 data logger (Pure-Python A*)
 python ./scripts/run_pipeline.py \
-  --spec ./demo/reference_2l_blocks_demo.json \
-  --out-dir ./_2l_build \
-  --export-dir ./_2l_build/fab
+  --spec ./demo/demo2_stm32_data_logger/design.json \
+  --out-dir ./_demo2_build \
+  --export-dir ./_demo2_build/fab
 
-# Single-sided DIY water-wash board
+# Demo 3: 6-layer Artix-7 XC7A35T FPGA carrier (include both custom & system symbol dirs)
 python ./scripts/run_pipeline.py \
-  --spec ./demo/reference_esp32_closed_loop.json \
-  --out-dir ./_esp32_build \
-  --export-dir ./_esp32_build/fab
+  --spec ./demo/demo3_artix7_fpga_carrier/design.json \
+  --symbols-dir ./demo/demo3_artix7_fpga_carrier/symbols \
+  --symbols-dir <KICAD_SYMBOLS_DIR> \
+  --out-dir ./_demo3_build \
+  --export-dir ./_demo3_build/fab
 ```
 
 - First run validates (`--validate --deep`), computes DRU/PRO rules, scaffolds native `.kicad_sch` / `.kicad_pcb`, places without overlaps, routes & chamfers, refills zones, enforces all 4 Iron Laws, and exports fab packs + `reports/preview_*.png|.svg` (pass `--skip-preview` to skip image rendering).
@@ -153,7 +171,7 @@ python ./scripts/run_pipeline.py \
 
 ---
 
-## Standalone CLI Toolbox (12 Scripts)
+## Standalone CLI Toolbox (13 Scripts)
 
 Every script in `scripts/` runs standalone in Pure Python stdlib (`python ./scripts/<script>.py --help`):
 
@@ -161,6 +179,7 @@ Every script in `scripts/` runs standalone in Pure Python stdlib (`python ./scri
 | :--- | :--- | :--- |
 | `run_pipeline.py` | End-to-End Closed-Loop Orchestrator | Pre-flight deep check, scaffold/ECO, placement, routing, zone refill, 4 Iron Laws, `--preserve-sch`, fab pack & previews |
 | `import_schematic.py` | Scenario B Schematic Importer | Parses `.kicad_sch` (via `kicad-cli` or `--net`) into Contract v2 (`source_of_truth: "schematic"`) |
+| `import_pkg_pinout.py` | FPGA Package Pinout Importer | Converts AMD/Xilinx `*pkg.txt` pinout tables into bank-split multi-unit `.kicad_sym` libraries and starter specs |
 | `scaffold_kicad.py` | Contract Validator & KiCad Generator | `--validate --deep` pin-to-pad & beginner checks, `--search-lib` fuzzy KiCad lib lookup, `.kicad_sch`/`.kicad_pcb` synthesis |
 | `calc_impedance.py` | Closed-Form Impedance & Rule Emitter | Microstrip / CBCPWG Z0/Zdiff (`jlc-2l`, `jlc-4l-3313`, `jlc-6l-3313`), IPC-2152 trace width, emits `.kicad_dru` & `.kicad_pro` |
 | `optimize_placement.py` | Constraint-Aware Placement Engine | Force-directed + simulated annealing / GA with keepout guardrails, breathing gap & 0-overlap legalization |
@@ -217,7 +236,19 @@ python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb -
 
 ## Reference Benchmarks
 
-### 1. 4-Layer High-Speed Embedded Board ([`demo/reference_4l_highspeed_eth.json`](./demo/reference_4l_highspeed_eth.json), Pure A\*)
+### 1. 3-Tier Flagship Demo Suite (`v0.4.3`, Native Corridor / Pure A\*)
+
+Measured end-to-end with `run_pipeline.py --skip-preview` on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`** (zero external Java/FreeRouting or MCP dependencies):
+
+| Demo | Stackup / Dimensions | Parts / Nets | Runtime | Segs / Vias | 4 Iron Laws (`ERC/Unconn/DRC/SI`) & Notes |
+| :--- | :--- | :---: | ---: | :---: | :--- |
+| [`demo1_diy_pwm_driver`](./demo/demo1_diy_pwm_driver/design.json) | 1L `diy-water-wash` (`80 × 60 mm`) | `21 / 14` | **`14.5 s`** | `109 / 0` | **`0/0/0/0`**, `validate_deep (0, 0)`, `net 0` copper `(0, 0)` |
+| [`demo2_stm32_data_logger`](./demo/demo2_stm32_data_logger/design.json) | 4L `jlcpcb-4l-highspeed` (`95 × 70 mm`) | `63 / 45` | **`153.6 s`** | `560 / 140` | **`0/0/0/0`**, `4` diff pairs (`CAN1 0.001 mm`, `CAN2/RS485/USB_D 0.000 mm`), `validate_deep (0, 0)`, `net 0` `(0, 0)` |
+| [`demo3_artix7_fpga_carrier`](./demo/demo3_artix7_fpga_carrier/design.json) | 6L `jlcpcb-6l-highspeed` (`90 × 70 mm`) | `102 / 51` | **`630.5 s`** | `1,680 / 414` | **`0/0/0/0`**, `5` diff pairs (`4× TMDS + USB_D`, all `0.000 mm`), `validate_deep (0, 0)`, `net 0` `(0, 0)` |
+
+> *Notes: `Unconn` verifies both `drc_unconnected == 0` and `ast_incomplete == 0`; `validate_deep (0, 0)` denotes zero errors and zero warnings; `net 0` `(0, 0)` confirms zero orphan track segments or vias on net 0. Demo 3 declares `36` `routes` (`6` locked) for inner-ring BGA escape and `5` multi-rail `pours` in `design.json`.*
+
+### 2. 4-Layer High-Speed Embedded Board ([`tests/fixtures/reference_4l_highspeed_eth.json`](./tests/fixtures/reference_4l_highspeed_eth.json), Pure A\*)
 
 Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer design (`43` components, `0.50 mm` fine-pitch QFN/LQFP, `3` impedance-controlled diff pairs) using **built-in Pure-Python A\*** (`--routing-strategy astar`, zero Java, zero MCP) on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`**:
 
@@ -231,9 +262,9 @@ Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer design (`43`
 | **Diff-Pair Skew & Alt-Layer Routing** | `ETH_RX` `0.258 mm`, `ETH_TX` `0.165 mm`, `USB_D` `0.000 mm` (`B.Cu` + `9` GND stitching vias) | `<= 1.5 mm` / `<= 1.0 mm` |
 | **Route Geometry** | `399` segments, `109` vias | 100% DRC clean |
 
-### 2. Single-Sided DIY Placement Comparison (`demo/run_comparison.py`)
+### 3. Single-Sided DIY Placement Comparison (`demo/run_comparison.py`)
 
-Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_esp32_diy.json` (`27` components, `10` locked parts, `120 × 85 mm`, single-sided `B.Cu`, live KiCad 10 `kicad-cli pcb drc`):
+Measured with `python ./demo/run_comparison.py --seeds 10` on `tests/fixtures/reference_esp32_diy.json` (`27` components, `10` locked parts, `120 × 85 mm`, single-sided `B.Cu`, live KiCad 10 `kicad-cli pcb drc`):
 
 | Method | HPWL (mm) | Crossings | Overlaps | Jumpers Needed | KiCad DRC Unconnected | DRC Errors | Time (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -241,7 +272,7 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 | Manual Baseline | 692.6 | 2 | 0 | 10 | 10 | 0 | 0.00 |
 | `optimize_placement.py --mode zero-jumper --seed 42` | 686.5 | 1 | 0 | 11 | 11 | 0 | 1.02 |
 
-### 3. Synthetic 2-Pin SMD Placement Scaling (`optimize_placement.py --mode balanced`)
+### 4. Synthetic 2-Pin SMD Placement Scaling (`optimize_placement.py --mode balanced`)
 
 | Components | Time (s) | Wirelength Δ | Crossings (Init → Opt) | Overlaps (Init → Opt) |
 | :---: | :---: | :---: | :---: | :---: |
@@ -253,7 +284,7 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 
 ## Boundaries, Guardrails & Optional Add-Ons
 
-- **Out of Scope**: SPICE circuit simulation, full-wave 3D EM solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (existing `.kicad_pcb` audit only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and from-scratch multi-unit `.kicad_sym` generation (use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch` for existing multi-unit schematics).
+- **Out of Scope**: SPICE circuit simulation, full-wave 3D EM solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (existing `.kicad_pcb` audit only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinout tables can be converted into bank-split multi-unit `.kicad_sym` files via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
 - **Generic Fallback Symbol ERC Boundary**: When local KiCad `.kicad_sym` libraries are unavailable (`--no-kicad-lib` or headless CI), fallback box pins default to `passive`, so ERC cannot detect undriven power pins or output-to-output conflicts on fallback parts.
 - **JLCPCB SMT Orientation Preview**: Always inspect component rotation in JLCPCB's 3D assembly preview before ordering (`jlcpcb_rot_offset` overrides are supported in `design.json`).
 - **Optional External FreeRouting Add-On**: Built-in A\* handles 2–6 layer boards natively with zero Java dependencies. Only for legacy dense low-speed boards where `run_pipeline.py` emits `freerouting_advisory` (`>= 80` low-speed nets or `>= 5` residual unrouted low-speed nets), you may opt into `--routing-strategy hybrid` by providing **Java 25+** and a standalone `freerouting-executable.jar` (`>= 2.1`; not bundled due to FreeRouting GPLv3 vs this repo's MIT license).

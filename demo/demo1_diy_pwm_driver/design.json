@@ -1,0 +1,345 @@
+{
+  "project": "diy_pwm_fan_led_driver",
+  "board": {
+    "width_mm": 80.0,
+    "height_mm": 60.0,
+    "origin_mm": [0.0, 0.0],
+    "thickness_mm": 1.6,
+    "layers": 1,
+    "outline": "rect",
+    "center_on_sheet": true
+  },
+  "fab": {
+    "mode": "diy-water-wash",
+    "power_current_a": 3.0,
+    "temp_rise_c": 20.0,
+    "copper_oz": 1.0
+  },
+  "netclasses": {
+    "POWER": ["+12V", "GND", "LOAD_SW", "VCC_555"],
+    "DEFAULT": [
+      "PWM_OUT",
+      "MOS_GATE",
+      "POT_WIPER",
+      "POT_A",
+      "POT_B",
+      "TIMING_N",
+      "TIMING_N_R",
+      "CTRL_555",
+      "LED_PWR_A",
+      "LED_OUT_A"
+    ]
+  },
+  "placement": {
+    "mode": "zero-jumper",
+    "seed": 42,
+    "grid_mm": 0.5,
+    "groups": [
+      { "anchor": "U1", "members": ["C3", "C4", "JMP1"], "max_dist_mm": 18.0, "weight": 2.0 },
+      { "anchor": "RV1", "members": ["D1", "D2", "R1"], "max_dist_mm": 18.0, "weight": 1.5 },
+      { "anchor": "Q1", "members": ["R2", "R3", "D3"], "max_dist_mm": 35.0, "weight": 1.5 },
+      { "anchor": "J1", "members": ["C1", "JP1"], "max_dist_mm": 22.0, "weight": 1.5 }
+    ]
+  },
+  "routing": {
+    "strategy": "auto",
+    "polish_45deg": true,
+    "chamfer_mm": 0.5,
+    "default_layer": "B.Cu"
+  },
+  "routes": [
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "width_mm": 1.8,
+      "locked": true,
+      "points_mm": [
+        [28.0, 28.0],
+        [28.0, 50.5],
+        [28.0, 53.5],
+        [29.5, 55.0],
+        [52.34, 55.0],
+        [53.84, 53.5],
+        [53.84, 51.5],
+        [53.84, 50.0],
+        [57.5, 46.34],
+        [57.5, 43.5],
+        [58.92, 42.08],
+        [58.92, 41.0],
+        [58.92, 34.0],
+        [58.5, 33.58],
+        [58.5, 29.0]
+      ]
+    }
+  ],
+  "pours": [],
+  "mounting_holes": [
+    { "ref": "H1", "x_mm": 5.0, "y_mm": 5.0, "drill_mm": 3.2, "locked": true },
+    { "ref": "H2", "x_mm": 75.0, "y_mm": 5.0, "drill_mm": 3.2, "locked": true },
+    { "ref": "H3", "x_mm": 5.0, "y_mm": 55.0, "drill_mm": 3.2, "locked": true },
+    { "ref": "H4", "x_mm": 75.0, "y_mm": 55.0, "drill_mm": 3.2, "locked": true }
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "DC_IN_12V",
+      "lib_id": "Connector:Screw_Terminal_01x02",
+      "footprint": "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal",
+      "x_mm": 9.0,
+      "y_mm": 17.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "GND" }
+    },
+    {
+      "ref": "J2",
+      "value": "LOAD_OUT",
+      "lib_id": "Connector:Screw_Terminal_01x02",
+      "footprint": "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal",
+      "x_mm": 71.0,
+      "y_mm": 17.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "LOAD_SW" }
+    },
+    {
+      "ref": "JP1",
+      "value": "JP_PWR_CHECK",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 28.0,
+      "y_mm": 9.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "VCC_555" }
+    },
+    {
+      "ref": "RV1",
+      "value": "10k",
+      "lib_id": "Device:R_Potentiometer",
+      "footprint": "Potentiometer_THT:Potentiometer_Piher_PC-16_Single_Vertical",
+      "x_mm": 20.0,
+      "y_mm": 36.0,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "POT_A", "2": "POT_WIPER", "3": "POT_B" }
+    },
+    {
+      "ref": "U1",
+      "value": "NE555P",
+      "lib_id": "Timer:NE555P",
+      "footprint": "Package_DIP:DIP-8_W7.62mm",
+      "x_mm": 40.0,
+      "y_mm": 19.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": {
+        "1": "GND",
+        "2": "TIMING_N",
+        "3": "PWM_OUT",
+        "4": "VCC_555",
+        "5": "CTRL_555",
+        "6": "TIMING_N_R",
+        "8": "VCC_555"
+      },
+      "nc": ["7"]
+    },
+    {
+      "ref": "Q1",
+      "value": "IRLZ44N",
+      "lib_id": "Transistor_FET:IRLZ44N",
+      "footprint": "Package_TO_SOT_THT:TO-220-3_Vertical",
+      "x_mm": 64.0,
+      "y_mm": 41.0,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "MOS_GATE", "2": "LOAD_SW", "3": "GND" }
+    },
+    {
+      "ref": "C1",
+      "value": "470uF",
+      "lib_id": "Device:C_Polarized",
+      "footprint": "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm",
+      "x_mm": 20.5,
+      "y_mm": 19.5,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "GND" }
+    },
+    {
+      "ref": "C2",
+      "value": "4.7nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm",
+      "x_mm": 33.0,
+      "y_mm": 50.5,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "TIMING_N", "2": "GND" }
+    },
+    {
+      "ref": "C3",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm",
+      "x_mm": 36.0,
+      "y_mm": 13.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "VCC_555", "2": "GND" }
+    },
+    {
+      "ref": "C4",
+      "value": "10nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm",
+      "x_mm": 53.5,
+      "y_mm": 29.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "CTRL_555", "2": "GND" }
+    },
+    {
+      "ref": "D1",
+      "value": "1N4148",
+      "lib_id": "Diode:1N4148",
+      "footprint": "Diode_THT:D_DO-35_SOD27_P10.16mm_Horizontal",
+      "x_mm": 35.16,
+      "y_mm": 34.0,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "TIMING_N", "2": "POT_A" }
+    },
+    {
+      "ref": "D2",
+      "value": "1N4148",
+      "lib_id": "Diode:1N4148",
+      "footprint": "Diode_THT:D_DO-35_SOD27_P10.16mm_Horizontal",
+      "x_mm": 25.0,
+      "y_mm": 44.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "POT_B", "2": "TIMING_N" }
+    },
+    {
+      "ref": "D3",
+      "value": "1N5822",
+      "lib_id": "Diode:1N5822",
+      "footprint": "Diode_THT:D_DO-201AD_P12.70mm_Horizontal",
+      "x_mm": 56.0,
+      "y_mm": 8.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "LOAD_SW" }
+    },
+    {
+      "ref": "R1",
+      "value": "470",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 35.16,
+      "y_mm": 39.0,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "PWM_OUT", "2": "POT_WIPER" }
+    },
+    {
+      "ref": "R2",
+      "value": "100",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 52.0,
+      "y_mm": 46.5,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "PWM_OUT", "2": "MOS_GATE" }
+    },
+    {
+      "ref": "R3",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 64.0,
+      "y_mm": 51.5,
+      "rot_deg": 180.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "MOS_GATE", "2": "GND" }
+    },
+    {
+      "ref": "R4",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 31.5,
+      "y_mm": 13.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "VCC_555", "2": "LED_PWR_A" }
+    },
+    {
+      "ref": "R5",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 63.0,
+      "y_mm": 8.0,
+      "rot_deg": 270.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "+12V", "2": "LED_OUT_A" }
+    },
+    {
+      "ref": "LED1",
+      "value": "LED_Green",
+      "lib_id": "Device:LED",
+      "footprint": "LED_THT:LED_D5.0mm",
+      "x_mm": 28.0,
+      "y_mm": 28.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "GND", "2": "LED_PWR_A" }
+    },
+    {
+      "ref": "LED2",
+      "value": "LED_Amber",
+      "lib_id": "Device:LED",
+      "footprint": "LED_THT:LED_D5.0mm",
+      "x_mm": 63.5,
+      "y_mm": 29.0,
+      "rot_deg": 0.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "LOAD_SW", "2": "LED_OUT_A" }
+    },
+    {
+      "ref": "JMP1",
+      "value": "0R_Jumper",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal",
+      "x_mm": 44.0,
+      "y_mm": 44.66,
+      "rot_deg": 90.0,
+      "layer": "F.Cu",
+      "locked": true,
+      "pins": { "1": "TIMING_N", "2": "TIMING_N_R" }
+    }
+  ]
+}

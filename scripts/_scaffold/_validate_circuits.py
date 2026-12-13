@@ -48,6 +48,9 @@ _DIY_FINE_PITCH_TOKENS = (
 )
 _I2C_NET_RE = re.compile(r"(?:^|_)(?:SDA|SCL)(?:$|_?\d+$)|^I2C\d*_(?:SDA|SCL)$", re.IGNORECASE)
 _ACTIVE_OSC_RE = re.compile(r"(?:OSC|MEMS|TCXO|VCXO|CLOCK|CLK_OSC)", re.IGNORECASE)
+_OSC_PWR_PIN_RE = re.compile(r"^(?:VDD|VCC|VDDIO|AVDD|DVDD|V\+|PWR|POWER)$", re.IGNORECASE)
+_OSC_OUT_PIN_RE = re.compile(r"^(?:OUT|CLK|CLK_OUT|CLKOUT|F_OUT|FOUT|Q|Z|OUTPUT)$", re.IGNORECASE)
+_INVERT_PIN_RE = re.compile(r"^(?:XIN|XOUT|XTAL1|XTAL2|XTAL_IN|XTAL_OUT|XI|XO|OSCIN|OSCOUT)$", re.IGNORECASE)
 _USBC_CC_RE = re.compile(r"^(?:USB_?|TYPEC_?)?CC[12]$", re.IGNORECASE)
 _RKM_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)([pnuµμm])(\d+)(?:f)?(?![A-Za-z0-9.])", re.IGNORECASE)
 _SI_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d*)?|\.\d+)\s*([pnuµμm]f?|f)(?![A-Za-z0-9.])", re.IGNORECASE)
@@ -228,20 +231,65 @@ def _check_i2c_pullups(
             )
 
 
+def _is_active_oscillator(
+    comp: dict[str, Any],
+    sym_pin_names: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Return True for active CMOS/MEMS/TCXO oscillators via value, lib/footprint prefix, or pin names."""
+    if _ACTIVE_OSC_RE.search(str(comp.get("value") or "")):
+        return True
+    for key in ("lib_id", "symbol", "footprint"):
+        if "oscillator:" in str(comp.get(key) or "").lower():
+            return True
+    pin_names = [
+        str(p).strip().lstrip("~")
+        for p in (*sym_pin_names, *(comp.get("pins") or {}).keys())
+        if str(p).strip()
+    ]
+    if any(_INVERT_PIN_RE.match(p) for p in pin_names):
+        return False
+    return any(_OSC_PWR_PIN_RE.match(p) for p in pin_names) and any(_OSC_OUT_PIN_RE.match(p) for p in pin_names)
+
+
 def _check_crystal_load_caps(
     contract: dict[str, Any],
     resolved_comp_pins: dict[str, dict[str, str]],
     resolved_comp_nc: dict[str, set[str]],
     gnd_shunt_cap_nets: set[str],
     raw_warnings: list[dict[str, Any]],
+    *,
+    net_to_class: dict[str, str] | None = None,
+    decoupling_pwr_nets: set[str] | None = None,
+    sym_pin_names_by_ref: dict[str, list[str]] | None = None,
+    raw_infos: list[dict[str, Any]] | None = None,
 ) -> None:
+    n2c = net_to_class or {}
+    dec_nets = decoupling_pwr_nets or set()
+    sym_pins_map = sym_pin_names_by_ref or {}
     for comp in contract["components"]:
         if comp["dnp"]:
             continue
         ref = comp["ref"]
-        if not re.match(r"^(?:Y|X)\d+", ref, re.IGNORECASE) or _ACTIVE_OSC_RE.search(comp.get("value", "")):
+        if not re.match(r"^(?:Y|X)\d+", ref, re.IGNORECASE):
             continue
         nc_set = resolved_comp_nc[ref]
+        if _is_active_oscillator(comp, sym_pins_map.get(ref, ())):
+            active_nets = {n for p, n in resolved_comp_pins[ref].items() if n and p not in nc_set}
+            osc_pwr = sorted(n for n in active_nets if _is_power_net(n, n2c))
+            if osc_pwr and (not any(pn in dec_nets for pn in osc_pwr)) and raw_infos is not None:
+                raw_infos.append(
+                    {
+                        "rule_id": "VAL-CKT-005-INFO",
+                        "severity": "info",
+                        "ref": ref,
+                        "target": ref,
+                        "message": (
+                            f"Active oscillator '{ref}' power rail(s) ({', '.join(osc_pwr)}) lack a decoupling "
+                            "capacitor (< 4.7 uF) between rail and GND"
+                        ),
+                    }
+                )
+            continue
         xtal_nets = sorted({n for p, n in resolved_comp_pins[ref].items() if n and p not in nc_set and not is_gnd_name(n)})
         missing_load = [xn for xn in xtal_nets if xn not in gnd_shunt_cap_nets]
         if xtal_nets and missing_load:
@@ -349,6 +397,9 @@ def validate_circuits(
     resolved_comp_nc: dict[str, set[str]],
     min_smd_pitch_by_ref: dict[str, float],
     raw_warnings: list[dict[str, Any]],
+    *,
+    sym_pin_names_by_ref: dict[str, list[str]] | None = None,
+    raw_infos: list[dict[str, Any]] | None = None,
 ) -> None:
     """Run all VAL-CKT-001..007 and VAL-POUR-001 subcircuit sanity checks."""
     net_to_class: dict[str, str] = contract.get("net_to_class", {})
@@ -372,6 +423,10 @@ def validate_circuits(
         resolved_comp_nc,
         collected["gnd_shunt_cap_nets"],
         raw_warnings,
+        net_to_class=net_to_class,
+        decoupling_pwr_nets=collected["decoupling_pwr_nets"],
+        sym_pin_names_by_ref=sym_pin_names_by_ref,
+        raw_infos=raw_infos,
     )
     _check_diy_fine_pitch(contract, min_smd_pitch_by_ref, raw_warnings)
     _check_usbc_cc_resistors(net_endpoints, collected["cc_gnd_resistor_nets"], raw_warnings)

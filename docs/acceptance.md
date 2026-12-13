@@ -23,7 +23,7 @@ A board reaches `"status": "passed"` (`"all_passed": true`) in `reports/pipeline
 
 `scaffold_kicad.py` automatically scans local KiCad `.kicad_sym` libraries to embed real single-unit symbols and insert `power:PWR_FLAG` on undriven `power_in` rails. However, when:
 - Local KiCad symbol libraries are absent (`--no-kicad-lib` or headless CI without KiCad installed), or
-- A symbol is multi-unit (`unit > 1`, e.g., dual op-amps or segmented MCUs; use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch` for existing multi-unit schematics, or dedicated bank-splitting symbol importers planned for `v0.4.1`),
+- A symbol is multi-unit (`unit > 1`, e.g., dual op-amps or arbitrary segmented MCUs outside AMD/Xilinx `*pkg.txt` pinout imports handled by `import_pkg_pinout.py`; use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch` for other existing multi-unit schematics),
 
 `scaffold_kicad.py` gracefully falls back to generic rectangular box symbols whose pins are typed `passive`.
 - Any fallback is recorded in `pipeline_report.json` under `iron_laws.erc_zero_errors.symbol_fallbacks`.
@@ -31,13 +31,13 @@ A board reaches `"status": "passed"` (`"all_passed": true`) in `reports/pipeline
 
 ---
 
-## 3. ESP32 Single-Sided DIY Reference Board Verification
+## 3. Reference Board Verification (`demo/` & `tests/fixtures/`)
 
-### A. One-Command Closed-Loop Pass (`demo/reference_esp32_closed_loop.json`)
+### A. One-Command Closed-Loop Pass (`tests/fixtures/reference_esp32_closed_loop.json`)
 
 ```bash
 python ./scripts/run_pipeline.py \
-  --spec ./demo/reference_esp32_closed_loop.json \
+  --spec ./tests/fixtures/reference_esp32_closed_loop.json \
   --out-dir ./_esp32_build \
   --export-dir ./_esp32_build/fab
 ```
@@ -51,7 +51,7 @@ Verified on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`** (using officia
 
 ### B. 3-Way Placement Comparison (`demo/run_comparison.py`)
 
-Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_esp32_diy.json` (`27` components, `10` locked mechanical/ESP32/header parts, `120 mm × 85 mm`, single-sided `B.Cu`, `diy_water_wash.kicad_dru`, live KiCad 10 `kicad-cli pcb drc`):
+Measured with `python ./demo/run_comparison.py --seeds 10` on `tests/fixtures/reference_esp32_diy.json` (`27` components, `10` locked mechanical/ESP32/header parts, `120 mm × 85 mm`, single-sided `B.Cu`, `diy_water_wash.kicad_dru`, live KiCad 10 `kicad-cli pcb drc`):
 
 | Method | HPWL (mm) | Crossings | Overlaps | Jumpers Needed | KiCad DRC Unconnected | DRC Errors | Time (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -63,11 +63,11 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 - Compared to the 10-seed random median, `optimize_placement.py` reduced wirelength by **45.5%** (`1258.8 → 686.5 mm`), cut rat's-nest crossings from **33 → 1** (`-97.0%`), halved single-sided unroutable jumpers (`21 → 11`), and eliminated all `12` placement-induced DRC errors in **1.02 s**.
 - Compared to a careful human baseline (`692.6 mm`, `2` crossings), the optimizer slightly improved both HPWL and crossings while keeping `0` overlaps and `0` DRC errors. Note that the remaining `10–11` unrouted edges in the naive planar grid router reflect physical single-layer `+5V`/`GND` star congestion (where `1.85 mm` power traces + `0.65 mm` DIY clearance require explicit `free_bridge_refs`, `JMP*` jumpers, or a 2-layer board).
 
-### C. 4-Layer High-Speed Reference Board (`demo/reference_4l_highspeed_eth.json`, `v0.4.0`)
+### C. 4-Layer High-Speed Reference Board (`tests/fixtures/reference_4l_highspeed_eth.json`, `v0.4.0`)
 
 ```bash
 python ./scripts/run_pipeline.py \
-  --spec ./demo/reference_4l_highspeed_eth.json \
+  --spec ./tests/fixtures/reference_4l_highspeed_eth.json \
   --out-dir ./_4l_build \
   --export-dir ./_4l_build/fab
 ```
@@ -79,6 +79,16 @@ Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer reference de
 - **Iron Law #3 (DRC)**: `0` errors against `high_speed_4layer.kicad_dru`
 - **Iron Law #4 (SI/EMC)**: `0` errors, `0` warnings
 - **Differential Pairs & Topology**: `ETH_RX` skew `0.258 mm` (`<= 1.5 mm`), `ETH_TX` skew `0.165 mm` (`<= 1.5 mm`), `USB_D` skew `0.000 mm` (`<= 1.0 mm`) via alternate-layer `B.Cu` coupled routing with `9` GND return stitching vias (`399` segments, `109` vias)
+
+### D. Flagship Multi-Tier Showcase Suite (`v0.4.3`)
+
+| Demo | Stackup / Dimensions | Complexity | Runtime / Geometry | Verified Verification Gate |
+| :--- | :--- | :--- | :---: | :--- |
+| `demo/demo1_diy_pwm_driver/design.json` | 1-Layer `diy-water-wash` (`80 × 60 mm`) | `21` components, `14` nets, `1` locked route | `14.5 s` (`109` segs, `0` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `net 0=(0, 0)`) |
+| `demo/demo2_stm32_data_logger/design.json` | 4-Layer `jlcpcb-4l-highspeed` (`jlc-4l-3313`, `95 × 70 mm`) | `63` components, `45` nets, `3` pours | `153.6 s` (`560` segs, `140` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `4` diff pairs `<= 0.001 mm` skew, `net 0=(0, 0)`) |
+| `demo/demo3_artix7_fpga_carrier/design.json` | 6-Layer `jlcpcb-6l-highspeed` (`jlc-6l-3313`, `90 × 70 mm`) | `102` components, `51` nets, `5` pours, `36` declarative routes (`6` locked) | `630.5 s` (`1,680` segs, `414` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `5` diff pairs `0.000 mm` skew, `net 0=(0, 0)`; pass `--symbols-dir ./demo/demo3_artix7_fpga_carrier/symbols` alongside `<KICAD_SYMBOLS_DIR>`) |
+
+> *Demo 3 scope note: BGA inner-ring escape routes (`36` declarative `routes`, `6` `"locked": true`) and multi-rail split copper islands (`5` `pours`) are explicitly declared in `design.json`; automated `<= 256`-ball BGA fanout and `auto_island` split pours are scheduled for `v0.7.0` (see `../ROADMAP.md`).*
 
 ---
 
@@ -98,9 +108,9 @@ Automated scripts cannot solve every physical layout constraint silently. Below 
 
 ---
 
-## 5. Scope Guardrails (`v0.4.0`)
+## 5. Scope Guardrails (`v0.4.3`)
 
-Out of scope for `v0.4.0`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (audit existing `.kicad_pcb` files only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and from-scratch multi-unit `.kicad_sym` generation (use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch` for existing schematics; dedicated multi-unit symbol bank splitting is planned for `v0.4.1`).
+Out of scope for `v0.4.3`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (audit existing `.kicad_pcb` files only; automated `<= 256`-ball BGA fanout is planned for `v0.7.0`), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinouts are supported via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
 
 ---
 

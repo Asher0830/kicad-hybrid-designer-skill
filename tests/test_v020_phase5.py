@@ -432,7 +432,7 @@ class TestRunPipelineClosedLoop(unittest.TestCase):
     def test_live_kicad_closed_loop_4_iron_laws_and_diy_fab_pack(self) -> None:
         if not kicad_gate.find_kicad_cli():
             self.skipTest("kicad-cli not installed")
-        spec_path = DEMO_DIR / "reference_esp32_closed_loop.json"
+        spec_path = FIXTURES_DIR / "reference_esp32_closed_loop.json"
         self.assertTrue(spec_path.is_file())
 
         with tempfile.TemporaryDirectory() as tmp:

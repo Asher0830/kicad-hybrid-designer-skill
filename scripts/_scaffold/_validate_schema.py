@@ -218,6 +218,7 @@ def validate_pins_and_footprints(
     footprint_resolution: dict[str, str] = {}
     resolved_comp_pins: dict[str, dict[str, str]] = {}
     resolved_comp_nc: dict[str, set[str]] = {}
+    sym_pin_names_by_ref: dict[str, list[str]] = {}
     min_smd_pitch_by_ref: dict[str, float] = {}
 
     for comp in contract["components"]:
@@ -231,6 +232,11 @@ def validate_pins_and_footprints(
             if sym_info is not None:
                 unit_count = int(sym_info.get("unit_count", 1) or 1)
                 symbol_resolution[ref] = "official_multi_unit" if unit_count > 1 else "official_single_unit"
+                sym_pin_names_by_ref[ref] = [
+                    str(p.get("name") or "").strip()
+                    for p in (sym_info.get("pins") or ())
+                    if str(p.get("name") or "").strip()
+                ]
             else:
                 symbol_resolution[ref] = f"fallback: {fb_reason}"
         else:
@@ -277,5 +283,6 @@ def validate_pins_and_footprints(
         "footprint_resolution": footprint_resolution,
         "resolved_comp_pins": resolved_comp_pins,
         "resolved_comp_nc": resolved_comp_nc,
+        "sym_pin_names_by_ref": sym_pin_names_by_ref,
         "min_smd_pitch_by_ref": min_smd_pitch_by_ref,
     }

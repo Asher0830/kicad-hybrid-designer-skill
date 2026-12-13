@@ -15,8 +15,8 @@
     "copper_oz": 1.0
   },
   "includes": [
-    "../resources/blocks/ldo_3v3_ams1117.json",
-    "../resources/blocks/i2c_pullups.json"
+    "../../resources/blocks/ldo_3v3_ams1117.json",
+    "../../resources/blocks/i2c_pullups.json"
   ],
   "netclasses": {
     "POWER": ["VBUS", "+3V3", "GND"],

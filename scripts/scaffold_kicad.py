@@ -330,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  [ERROR] {err['rule_id']}: {err['message']}")
                 for warn in deep_res["warnings"]:
                     print(f"  [WARN]  {warn['rule_id']}: {warn['message']}")
+                for info in deep_res.get("infos") or ():
+                    print(f"  [INFO]  {info['rule_id']}: {info['message']}")
                 if deep_res["waived_count"]:
                     print(f"  [INFO]  {deep_res['waived_count']} warning(s) waived via verification.waivers")
         return rc

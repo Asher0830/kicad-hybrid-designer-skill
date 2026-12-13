@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 DEMO_DIR = REPO_ROOT / "demo"
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
 DOCS_IMAGES_DIR = REPO_ROOT / "docs" / "images"
 
 if str(REPO_ROOT) not in sys.path:
@@ -20,19 +22,24 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from scripts import _kicad_env, import_schematic  # noqa: E402
-from scripts._scaffold import validate_and_normalize_contract  # noqa: E402
+from scripts._scaffold import run_deep_validation, validate_and_normalize_contract  # noqa: E402
+from scripts._scaffold.symbols import find_symbol_dirs  # noqa: E402
 from scripts._sexp import find_all_sub, find_sub, parse_sexp  # noqa: E402
 
 
 class TestDemoSpecs(unittest.TestCase):
+    _PERSONAL_PATH_RE = re.compile(
+        r"(?:[A-Za-z]:\\Users\\|[A-Za-z]:/Users/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+    )
+
     def test_4l_highspeed_demo_contract_valid(self) -> None:
-        spec_path = DEMO_DIR / "reference_4l_highspeed_eth.json"
+        spec_path = FIXTURES_DIR / "reference_4l_highspeed_eth.json"
         self.assertTrue(spec_path.is_file(), f"Missing demo spec: {spec_path}")
         raw_text = spec_path.read_text(encoding="utf-8")
-        lower_text = raw_text.lower()
-        self.assertNotIn("c:\\users", lower_text)
-        self.assertNotIn("hsieh", lower_text)
-        self.assertNotIn("test_my_skill", lower_text)
+        self.assertIsNone(
+            self._PERSONAL_PATH_RE.search(raw_text),
+            f"Personal absolute path leaked in {spec_path}",
+        )
 
         raw = json.loads(raw_text)
         norm = validate_and_normalize_contract(raw, base_dir=spec_path.parent)
@@ -41,7 +48,7 @@ class TestDemoSpecs(unittest.TestCase):
         self.assertEqual(len(norm["components"]), 43)
 
     def test_2l_blocks_demo_resolves_includes(self) -> None:
-        spec_path = DEMO_DIR / "reference_2l_blocks_demo.json"
+        spec_path = FIXTURES_DIR / "reference_2l_blocks_demo.json"
         self.assertTrue(spec_path.is_file(), f"Missing demo spec: {spec_path}")
         raw = json.loads(spec_path.read_text(encoding="utf-8"))
         self.assertEqual(len(raw.get("includes") or []), 2)
@@ -140,11 +147,60 @@ class TestDemoSpecs(unittest.TestCase):
                 imported = json.loads(out_spec.read_text(encoding="utf-8"))
                 self.assertEqual(imported["source_of_truth"], "schematic")
 
+    def _assert_demo_clean(self, demo_subdir: str) -> tuple[Path, dict]:
+        spec_path = DEMO_DIR / demo_subdir / "design.json"
+        self.assertTrue(spec_path.is_file(), f"Missing demo spec: {spec_path}")
+        raw_text = spec_path.read_text(encoding="utf-8")
+        self.assertIsNone(
+            self._PERSONAL_PATH_RE.search(raw_text),
+            f"Personal absolute path leaked in {spec_path}",
+        )
+        raw = json.loads(raw_text)
+        norm = validate_and_normalize_contract(raw, base_dir=spec_path.parent)
+        return spec_path, norm
+
+    def test_demo1_diy_pwm_driver_valid(self) -> None:
+        spec_path, norm = self._assert_demo_clean("demo1_diy_pwm_driver")
+        self.assertEqual(norm["board"]["layers"], 1)
+        self.assertEqual(norm["fab"]["mode"], "diy-water-wash")
+        self.assertEqual(len(norm["components"]), 21)
+        res = run_deep_validation(norm, symbols_dirs=find_symbol_dirs())
+        self.assertEqual(res["error_count"], 0, res["errors"])
+        self.assertEqual(res["warning_count"], 0, res["warnings"])
+
+    def test_demo2_stm32_data_logger_valid(self) -> None:
+        spec_path, norm = self._assert_demo_clean("demo2_stm32_data_logger")
+        self.assertEqual(norm["board"]["layers"], 4)
+        self.assertEqual(norm["fab"]["mode"], "jlcpcb-4l-highspeed")
+        self.assertEqual(len(norm["components"]), 63)
+        res = run_deep_validation(norm, symbols_dirs=find_symbol_dirs())
+        self.assertEqual(res["error_count"], 0, res["errors"])
+        self.assertEqual(res["warning_count"], 0, res["warnings"])
+
+    def test_demo3_artix7_fpga_carrier_valid_zero_warnings(self) -> None:
+        spec_path, norm = self._assert_demo_clean("demo3_artix7_fpga_carrier")
+        sym_dir = spec_path.parent / "symbols"
+        self.assertTrue((sym_dir / "FPGA_Artix7_Demo3.kicad_sym").is_file())
+        self.assertTrue((spec_path.parent / "xc7a35tftg256pkg.txt").is_file())
+        self.assertEqual(norm["board"]["layers"], 6)
+        self.assertEqual(norm["fab"]["mode"], "jlcpcb-6l-highspeed")
+        self.assertEqual(len(norm["components"]), 102)
+        self.assertEqual(len([r for r in norm.get("routes", []) if r.get("locked")]), 6)
+        res = run_deep_validation(norm, symbols_dirs=[sym_dir, *find_symbol_dirs()])
+        self.assertEqual(res["error_count"], 0, res["errors"])
+        self.assertEqual(res["warning_count"], 0, res["warnings"])
+        self.assertFalse(any(w["rule_id"] == "VAL-CKT-005" for w in res["warnings"]), res["warnings"])
+
     def test_docs_preview_images_exist(self) -> None:
         expected = (
             "4l_highspeed_top.png",
             "4l_highspeed_bottom.png",
             "diy_esp32_bottom.png",
+            "demo1_diy_bottom.png",
+            "demo2_4l_logger_top.png",
+            "demo2_4l_logger_bottom.png",
+            "demo3_6l_fpga_top.png",
+            "demo3_6l_fpga_bottom.png",
         )
         for name in expected:
             img_path = DOCS_IMAGES_DIR / name

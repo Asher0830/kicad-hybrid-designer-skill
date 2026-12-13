@@ -1,0 +1,1088 @@
+{
+  "schema_version": 2,
+  "project": "industrial_data_logger",
+  "source_of_truth": "contract",
+  "board": {
+    "width_mm": 95.0,
+    "height_mm": 70.0,
+    "origin_mm": [0.0, 0.0],
+    "thickness_mm": 1.6,
+    "layers": 4,
+    "outline": "rect",
+    "center_on_sheet": true
+  },
+  "fab": {
+    "mode": "jlcpcb-4l-highspeed",
+    "stackup": "jlc-4l-3313",
+    "impedance": {
+      "z0_ohm": 50.0,
+      "zdiff_ohm": 90.0,
+      "mode": "microstrip",
+      "gap_mm": 0.15,
+      "coplanar_gap_mm": 0.2,
+      "solder_mask_thickness_mm": 0.025,
+      "solder_mask_er": 3.5
+    },
+    "power_current_a": 1.5,
+    "temp_rise_c": 20.0,
+    "copper_oz": 1.0
+  },
+  "netclasses": {
+    "POWER": [
+      "GND",
+      "VBUS",
+      "EXT_5V",
+      "+5V",
+      "+3V3"
+    ],
+    "USB_DIFF": [
+      "USB_D_P",
+      "USB_D_N"
+    ],
+    "DIFF_PAIR": [
+      "CAN1_P",
+      "CAN1_N",
+      "CAN2_P",
+      "CAN2_N",
+      "RS485_P",
+      "RS485_N"
+    ],
+    "HS_CLK": [
+      "HSE_IN",
+      "HSE_OUT"
+    ],
+    "SPI": [
+      "SD_SCK",
+      "SD_MOSI",
+      "SD_MISO",
+      "SD_CS"
+    ],
+    "LOGIC": [
+      "CAN1_TX",
+      "CAN1_RX",
+      "CAN1_STBY",
+      "CAN2_TX",
+      "CAN2_RX",
+      "CAN2_STBY",
+      "RS485_TX",
+      "RS485_RX",
+      "RS485_DE",
+      "SD_CD",
+      "SWDIO",
+      "SWCLK",
+      "NRST",
+      "BOOT0",
+      "USB_CC1",
+      "USB_CC2"
+    ],
+    "DEFAULT": [
+      "CAN1_TERM_N",
+      "CAN2_TERM_N",
+      "RS485_TERM_N",
+      "PA9_DBDIS",
+      "SD_SHIELD",
+      "LED_PWR_A",
+      "LED_STAT_MCU",
+      "LED_STAT_A",
+      "LED_ERR_MCU",
+      "LED_ERR_A"
+    ]
+  },
+  "mounting_holes": [
+    {
+      "ref": "H1",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 5.0,
+      "y_mm": 5.0,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H2",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 90.0,
+      "y_mm": 5.0,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H3",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 5.0,
+      "y_mm": 65.0,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    },
+    {
+      "ref": "H4",
+      "value": "MountingHole_3.2mm_M3_Pad",
+      "footprint": "MountingHole:MountingHole_3.2mm_M3_Pad",
+      "x_mm": 90.0,
+      "y_mm": 65.0,
+      "drill_mm": 3.2,
+      "pad_mm": 5.8,
+      "net": "GND",
+      "locked": true
+    }
+  ],
+  "pours": [
+    {
+      "net": "GND",
+      "layer": "In1.Cu",
+      "clearance_mm": 0.3,
+      "priority": 1,
+      "min_thickness_mm": 0.25,
+      "thermal_gap_mm": 0.4,
+      "thermal_bridge_width_mm": 0.4,
+      "points_mm": [[0.55, 0.55], [94.45, 0.55], [94.45, 69.45], [0.55, 69.45]]
+    },
+    {
+      "net": "+3V3",
+      "layer": "In2.Cu",
+      "clearance_mm": 0.3,
+      "priority": 1,
+      "min_thickness_mm": 0.25,
+      "thermal_gap_mm": 0.4,
+      "thermal_bridge_width_mm": 0.4,
+      "points_mm": [[0.55, 0.55], [94.45, 0.55], [94.45, 69.45], [0.55, 69.45]]
+    },
+    {
+      "net": "GND",
+      "layer": "B.Cu",
+      "clearance_mm": 0.3,
+      "priority": 0,
+      "min_thickness_mm": 0.25,
+      "thermal_gap_mm": 0.4,
+      "thermal_bridge_width_mm": 0.4,
+      "points_mm": [[0.55, 0.55], [94.45, 0.55], [94.45, 69.45], [0.55, 69.45]]
+    }
+  ],
+  "placement": {
+    "mode": "balanced",
+    "seed": 42,
+    "grid_mm": 0.5,
+    "groups": [
+      {
+        "anchor": "U1",
+        "members": [
+          "C1", "C2", "C3", "C4", "C5", "C6",
+          "Y1", "C7", "C8",
+          "R3", "C9", "R4", "R5"
+        ],
+        "max_dist_mm": 6.5,
+        "weight": 2.5
+      },
+      {
+        "anchor": "J2",
+        "members": ["R1", "R2", "D1"],
+        "max_dist_mm": 12.0,
+        "weight": 2.0
+      },
+      {
+        "anchor": "U2",
+        "members": ["C12", "C13", "C14", "C15", "D2", "D3"],
+        "max_dist_mm": 15.0,
+        "weight": 2.5
+      },
+      {
+        "anchor": "J1",
+        "members": ["C10", "C11", "R6", "R7", "R16"],
+        "max_dist_mm": 14.0,
+        "weight": 2.0
+      },
+      {
+        "anchor": "U3",
+        "members": ["C16", "D4", "R11", "JP1"],
+        "max_dist_mm": 16.0,
+        "weight": 2.5
+      },
+      {
+        "anchor": "U4",
+        "members": ["C17", "C18", "R12", "D5", "R13", "JP2"],
+        "max_dist_mm": 16.0,
+        "weight": 2.5
+      },
+      {
+        "anchor": "U5",
+        "members": ["C19", "C20", "R14", "D6", "R15", "JP3"],
+        "max_dist_mm": 16.0,
+        "weight": 2.5
+      }
+    ]
+  },
+  "routing": {
+    "strategy": "auto",
+    "polish_45deg": true,
+    "chamfer_mm": 0.4,
+    "via": {
+      "size_mm": 0.5,
+      "drill_mm": 0.25
+    },
+    "astar": {
+      "max_expansions": 80000
+    }
+  },
+  "routes": [
+    {
+      "net": "VBUS",
+      "layer": "F.Cu",
+      "width_mm": 0.35,
+      "points_mm": [
+        [7.8, 43.5],
+        [9.0, 43.5],
+        [11.5, 46.0],
+        [11.5, 48.5],
+        [14.0, 51.0]
+      ]
+    }
+  ],
+  "components": [
+    {
+      "ref": "U1",
+      "value": "STM32G474CBTx",
+      "lib_id": "MCU_ST_STM32G4:STM32G474CBTx",
+      "footprint": "Package_QFP:LQFP-48_7x7mm_P0.5mm",
+      "x_mm": 43.0,
+      "y_mm": 34.0,
+      "rot_deg": 180.0,
+      "locked": true,
+      "nc": ["2", "3", "4", "8", "12", "15", "16", "17", "18", "22", "30", "32", "41"],
+      "pins": {
+        "1": "+3V3",
+        "5": "HSE_IN",
+        "6": "HSE_OUT",
+        "7": "NRST",
+        "9": "RS485_DE",
+        "10": "RS485_TX",
+        "11": "RS485_RX",
+        "13": "LED_STAT_MCU",
+        "14": "LED_ERR_MCU",
+        "19": "GND",
+        "20": "+3V3",
+        "21": "+3V3",
+        "23": "GND",
+        "24": "+3V3",
+        "25": "SD_CD",
+        "26": "SD_CS",
+        "27": "SD_SCK",
+        "28": "SD_MISO",
+        "29": "SD_MOSI",
+        "31": "PA9_DBDIS",
+        "33": "USB_D_N",
+        "34": "USB_D_P",
+        "35": "GND",
+        "36": "+3V3",
+        "37": "SWDIO",
+        "38": "SWCLK",
+        "39": "CAN2_TX",
+        "40": "CAN2_RX",
+        "42": "CAN1_RX",
+        "43": "CAN1_TX",
+        "44": "CAN1_STBY",
+        "45": "BOOT0",
+        "46": "CAN2_STBY",
+        "47": "GND",
+        "48": "+3V3"
+      }
+    },
+    {
+      "ref": "C1",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 49.5,
+      "y_mm": 39.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C2",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 40.0,
+      "y_mm": 27.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C3",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 36.5,
+      "y_mm": 38.5,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C4",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 45.5,
+      "y_mm": 41.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C5",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "x_mm": 43.0,
+      "y_mm": 27.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C6",
+      "value": "4.7uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C19666",
+      "x_mm": 46.0,
+      "y_mm": 27.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "Y1",
+      "value": "24MHz",
+      "lib_id": "Device:Crystal_GND24",
+      "footprint": "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
+      "x_mm": 52.5,
+      "y_mm": 34.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "HSE_IN", "2": "GND", "3": "HSE_OUT", "4": "GND" }
+    },
+    {
+      "ref": "C7",
+      "value": "18pF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 51.5,
+      "y_mm": 38.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "HSE_IN", "2": "GND" }
+    },
+    {
+      "ref": "C8",
+      "value": "18pF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 53.6,
+      "y_mm": 31.2,
+      "rot_deg": 270.0,
+      "locked": true,
+      "pins": { "1": "HSE_OUT", "2": "GND" }
+    },
+    {
+      "ref": "R3",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 49.5,
+      "y_mm": 28.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "NRST" }
+    },
+    {
+      "ref": "C9",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 49.5,
+      "y_mm": 26.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "NRST", "2": "GND" }
+    },
+    {
+      "ref": "SW1",
+      "value": "RESET",
+      "lib_id": "Switch:SW_Push",
+      "footprint": "Button_Switch_SMD:SW_SPST_PTS810",
+      "lcsc": "C318884",
+      "x_mm": 55.5,
+      "y_mm": 47.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "NRST", "2": "GND" }
+    },
+    {
+      "ref": "R4",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 44.5,
+      "y_mm": 44.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "BOOT0", "2": "GND" }
+    },
+    {
+      "ref": "SW2",
+      "value": "BOOT",
+      "lib_id": "Switch:SW_Push",
+      "footprint": "Button_Switch_SMD:SW_SPST_PTS810",
+      "lcsc": "C318884",
+      "x_mm": 44.5,
+      "y_mm": 49.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "BOOT0", "2": "+3V3" }
+    },
+    {
+      "ref": "R5",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 32.5,
+      "y_mm": 35.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "PA9_DBDIS", "2": "GND" }
+    },
+    {
+      "ref": "J4",
+      "value": "SWD_5P",
+      "lib_id": "Connector_Generic:Conn_01x05",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x05_P2.54mm_Vertical",
+      "x_mm": 52.5,
+      "y_mm": 61.5,
+      "rot_deg": 270.0,
+      "locked": true,
+      "pins": {
+        "1": "+3V3",
+        "2": "SWDIO",
+        "3": "GND",
+        "4": "SWCLK",
+        "5": "NRST"
+      }
+    },
+    {
+      "ref": "R8",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C21190",
+      "x_mm": 28.0,
+      "y_mm": 8.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "LED_PWR_A" }
+    },
+    {
+      "ref": "LED1",
+      "value": "LED_Green",
+      "lib_id": "Device:LED",
+      "footprint": "LED_SMD:LED_0603_1608Metric",
+      "lcsc": "C72043",
+      "x_mm": 28.0,
+      "y_mm": 5.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "LED_PWR_A" }
+    },
+    {
+      "ref": "R9",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C21190",
+      "x_mm": 35.0,
+      "y_mm": 8.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "LED_STAT_MCU", "2": "LED_STAT_A" }
+    },
+    {
+      "ref": "LED2",
+      "value": "LED_Green",
+      "lib_id": "Device:LED",
+      "footprint": "LED_SMD:LED_0603_1608Metric",
+      "lcsc": "C72043",
+      "x_mm": 35.0,
+      "y_mm": 5.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "LED_STAT_A" }
+    },
+    {
+      "ref": "R10",
+      "value": "1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C21190",
+      "x_mm": 42.0,
+      "y_mm": 8.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "LED_ERR_MCU", "2": "LED_ERR_A" }
+    },
+    {
+      "ref": "LED3",
+      "value": "LED_Red",
+      "lib_id": "Device:LED",
+      "footprint": "LED_SMD:LED_0603_1608Metric",
+      "x_mm": 42.0,
+      "y_mm": 5.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "LED_ERR_A" }
+    },
+    {
+      "ref": "J1",
+      "value": "DM3AT-SF-PEJM5",
+      "lib_id": "Connector:Micro_SD_Card_Det_Hirose_DM3AT",
+      "footprint": "Connector_Card:microSD_HC_Hirose_DM3AT-SF-PEJM5",
+      "x_mm": 9.175,
+      "y_mm": 20.125,
+      "rot_deg": -90.0,
+      "locked": true,
+      "nc": ["1", "8"],
+      "pins": {
+        "2": "SD_CS",
+        "3": "SD_MOSI",
+        "4": "+3V3",
+        "5": "SD_SCK",
+        "6": "GND",
+        "7": "SD_MISO",
+        "9": "SD_CD",
+        "10": "GND",
+        "SH": "SD_SHIELD"
+      }
+    },
+    {
+      "ref": "R16",
+      "value": "0R",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C21189",
+      "x_mm": 15.0,
+      "y_mm": 10.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "SD_SHIELD", "2": "GND" }
+    },
+    {
+      "ref": "C10",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C15850",
+      "x_mm": 21.5,
+      "y_mm": 29.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C11",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 25.0,
+      "y_mm": 12.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "R6",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 21.5,
+      "y_mm": 26.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "SD_CS" }
+    },
+    {
+      "ref": "R7",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 21.5,
+      "y_mm": 10.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "SD_CD" }
+    },
+    {
+      "ref": "J2",
+      "value": "USB_C_Receptacle_USB2.0_16P",
+      "lib_id": "Connector:USB_C_Receptacle_USB2.0_16P",
+      "footprint": "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
+      "lcsc": "C165948",
+      "x_mm": 3.755,
+      "y_mm": 41.05,
+      "rot_deg": -90.0,
+      "locked": true,
+      "nc": ["A8", "B8"],
+      "pins": {
+        "A1": "GND",
+        "A12": "GND",
+        "B1": "GND",
+        "B12": "GND",
+        "SH": "GND",
+        "A4": "VBUS",
+        "A9": "VBUS",
+        "B4": "VBUS",
+        "B9": "VBUS",
+        "A5": "USB_CC1",
+        "B5": "USB_CC2",
+        "A6": "USB_D_P",
+        "B6": "USB_D_P",
+        "A7": "USB_D_N",
+        "B7": "USB_D_N"
+      }
+    },
+    {
+      "ref": "R1",
+      "value": "5.1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23186",
+      "x_mm": 15.0,
+      "y_mm": 35.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "USB_CC1", "2": "GND" }
+    },
+    {
+      "ref": "R2",
+      "value": "5.1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C23186",
+      "x_mm": 15.0,
+      "y_mm": 46.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "USB_CC2", "2": "GND" }
+    },
+    {
+      "ref": "D1",
+      "value": "SRV05-4",
+      "lib_id": "Power_Protection:SRV05-4",
+      "footprint": "Package_TO_SOT_SMD:SOT-23-6",
+      "lcsc": "C85364",
+      "x_mm": 15.0,
+      "y_mm": 41.0,
+      "rot_deg": 180.0,
+      "locked": true,
+      "pins": {
+        "1": "USB_D_P",
+        "2": "GND",
+        "3": "USB_D_N",
+        "4": "USB_CC1",
+        "5": "VBUS",
+        "6": "USB_CC2"
+      }
+    },
+    {
+      "ref": "J3",
+      "value": "EXT_5V_IN",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 10.5,
+      "y_mm": 56.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "EXT_5V", "2": "GND" }
+    },
+    {
+      "ref": "D2",
+      "value": "SS34",
+      "lib_id": "Device:D_Schottky",
+      "footprint": "Diode_SMD:D_SMA",
+      "lcsc": "C8678",
+      "x_mm": 16.0,
+      "y_mm": 51.0,
+      "rot_deg": 180.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "VBUS" }
+    },
+    {
+      "ref": "D3",
+      "value": "SS34",
+      "lib_id": "Device:D_Schottky",
+      "footprint": "Diode_SMD:D_SMA",
+      "lcsc": "C8678",
+      "x_mm": 16.0,
+      "y_mm": 61.5,
+      "rot_deg": 180.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "EXT_5V" }
+    },
+    {
+      "ref": "U2",
+      "value": "AMS1117-3.3",
+      "lib_id": "Regulator_Linear:AMS1117-3.3",
+      "footprint": "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+      "lcsc": "C6186",
+      "x_mm": 27.5,
+      "y_mm": 54.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "+3V3", "3": "+5V" }
+    },
+    {
+      "ref": "C12",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C15850",
+      "x_mm": 21.5,
+      "y_mm": 61.5,
+      "rot_deg": 270.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "GND" }
+    },
+    {
+      "ref": "C13",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 21.5,
+      "y_mm": 57.0,
+      "rot_deg": 270.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "GND" }
+    },
+    {
+      "ref": "C14",
+      "value": "22uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "lcsc": "C45783",
+      "x_mm": 34.0,
+      "y_mm": 57.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "C15",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 34.0,
+      "y_mm": 52.5,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "U3",
+      "value": "MAX3485ESA",
+      "lib_id": "Interface_UART:MAX3485",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "x_mm": 68.0,
+      "y_mm": 16.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": {
+        "1": "RS485_RX",
+        "2": "RS485_DE",
+        "3": "RS485_DE",
+        "4": "RS485_TX",
+        "5": "GND",
+        "6": "RS485_P",
+        "7": "RS485_N",
+        "8": "+3V3"
+      }
+    },
+    {
+      "ref": "C16",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 72.5,
+      "y_mm": 13.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "D4",
+      "value": "NUP2105L",
+      "lib_id": "Power_Protection:NUP2105L",
+      "footprint": "Package_TO_SOT_SMD:SOT-23",
+      "x_mm": 76.5,
+      "y_mm": 16.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "RS485_N", "2": "RS485_P", "3": "GND" }
+    },
+    {
+      "ref": "R11",
+      "value": "120",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 79.5,
+      "y_mm": 12.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "RS485_N", "2": "RS485_TERM_N" }
+    },
+    {
+      "ref": "JP1",
+      "value": "TERM_485",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 83.5,
+      "y_mm": 13.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "RS485_TERM_N", "2": "RS485_P" }
+    },
+    {
+      "ref": "J5",
+      "value": "RS485_BUS",
+      "lib_id": "Connector:Screw_Terminal_01x03",
+      "footprint": "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1-3-3.81_1x03_P3.81mm_Horizontal",
+      "x_mm": 90.0,
+      "y_mm": 20.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "RS485_P", "3": "RS485_N" }
+    },
+    {
+      "ref": "U4",
+      "value": "MCP2562FD-E/SN",
+      "lib_id": "Interface_CAN_LIN:MCP2562-E-SN",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "x_mm": 68.0,
+      "y_mm": 34.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": {
+        "1": "CAN1_TX",
+        "2": "GND",
+        "3": "+5V",
+        "4": "CAN1_RX",
+        "5": "+3V3",
+        "6": "CAN1_N",
+        "7": "CAN1_P",
+        "8": "CAN1_STBY"
+      }
+    },
+    {
+      "ref": "R12",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 63.5,
+      "y_mm": 29.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN1_STBY", "2": "GND" }
+    },
+    {
+      "ref": "C17",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 63.5,
+      "y_mm": 39.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "GND" }
+    },
+    {
+      "ref": "C18",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 72.5,
+      "y_mm": 39.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "D5",
+      "value": "NUP2105L",
+      "lib_id": "Power_Protection:NUP2105L",
+      "footprint": "Package_TO_SOT_SMD:SOT-23",
+      "x_mm": 76.5,
+      "y_mm": 34.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN1_P", "2": "CAN1_N", "3": "GND" }
+    },
+    {
+      "ref": "R13",
+      "value": "120",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 79.5,
+      "y_mm": 29.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN1_P", "2": "CAN1_TERM_N" }
+    },
+    {
+      "ref": "JP2",
+      "value": "TERM_CAN1",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 83.5,
+      "y_mm": 31.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN1_TERM_N", "2": "CAN1_N" }
+    },
+    {
+      "ref": "J6",
+      "value": "CAN1_BUS",
+      "lib_id": "Connector:Screw_Terminal_01x03",
+      "footprint": "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1-3-3.81_1x03_P3.81mm_Horizontal",
+      "x_mm": 90.0,
+      "y_mm": 37.5,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "CAN1_N", "3": "CAN1_P" }
+    },
+    {
+      "ref": "U5",
+      "value": "MCP2562FD-E/SN",
+      "lib_id": "Interface_CAN_LIN:MCP2562-E-SN",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "x_mm": 68.0,
+      "y_mm": 51.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": {
+        "1": "CAN2_TX",
+        "2": "GND",
+        "3": "+5V",
+        "4": "CAN2_RX",
+        "5": "+3V3",
+        "6": "CAN2_N",
+        "7": "CAN2_P",
+        "8": "CAN2_STBY"
+      }
+    },
+    {
+      "ref": "R14",
+      "value": "10k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C25804",
+      "x_mm": 63.5,
+      "y_mm": 46.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN2_STBY", "2": "GND" }
+    },
+    {
+      "ref": "C19",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 63.5,
+      "y_mm": 56.5,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+5V", "2": "GND" }
+    },
+    {
+      "ref": "C20",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "x_mm": 72.5,
+      "y_mm": 56.5,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "+3V3", "2": "GND" }
+    },
+    {
+      "ref": "D6",
+      "value": "NUP2105L",
+      "lib_id": "Power_Protection:NUP2105L",
+      "footprint": "Package_TO_SOT_SMD:SOT-23",
+      "x_mm": 76.5,
+      "y_mm": 51.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN2_P", "2": "CAN2_N", "3": "GND" }
+    },
+    {
+      "ref": "R15",
+      "value": "120",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 79.5,
+      "y_mm": 47.0,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN2_P", "2": "CAN2_TERM_N" }
+    },
+    {
+      "ref": "JP3",
+      "value": "TERM_CAN2",
+      "lib_id": "Connector_Generic:Conn_01x02",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x_mm": 83.5,
+      "y_mm": 48.5,
+      "rot_deg": 0.0,
+      "locked": true,
+      "pins": { "1": "CAN2_TERM_N", "2": "CAN2_N" }
+    },
+    {
+      "ref": "J7",
+      "value": "CAN2_BUS",
+      "lib_id": "Connector:Screw_Terminal_01x03",
+      "footprint": "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1-3-3.81_1x03_P3.81mm_Horizontal",
+      "x_mm": 90.0,
+      "y_mm": 55.0,
+      "rot_deg": 90.0,
+      "locked": true,
+      "pins": { "1": "GND", "2": "CAN2_N", "3": "CAN2_P" }
+    }
+  ]
+}

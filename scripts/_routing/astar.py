@@ -49,6 +49,22 @@ def _rf(val: float) -> float:
     return round(float(val), 4)
 
 
+_NON_ROUTABLE_NET_NAMES = frozenset({"", "<no net>", "no net", "(no net)", "unconnected"})
+
+
+def _is_routable_net(net_name: Any) -> bool:
+    s = str(net_name or "").strip()
+    return bool(s) and s.lower() not in _NON_ROUTABLE_NET_NAMES
+
+
+def _is_routable_pad(pad: dict[str, Any]) -> bool:
+    if pad.get("is_npth"):
+        return False
+    if str(pad.get("type") or pad.get("ptype") or "").lower() == "np_thru_hole":
+        return False
+    return _is_routable_net(pad.get("net"))
+
+
 _MIN_MEANDER_AMP_MM = 0.40
 
 
@@ -522,10 +538,10 @@ def deduplicate_close_pads(
     by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     passthrough: list[dict[str, Any]] = []
     for p in pads:
-        if p.get("is_npth") or not p.get("net"):
+        if not _is_routable_pad(p):
             passthrough.append(p)
             continue
-        by_key[(str(p.get("ref") or ""), str(p["net"]))].append(p)
+        by_key[(str(p.get("ref") or ""), str(p["net"]).strip())].append(p)
 
     primary_pads: list[dict[str, Any]] = list(passthrough)
     clusters: list[dict[str, Any]] = []
@@ -755,7 +771,7 @@ class BoardRouter:
         for _, pour_meta in extract_pcb_pours(pcb_root, self.id_to_name):
             p_net = str(pour_meta.get("net") or "").strip()
             p_layer = str(pour_meta.get("layer") or "").strip()
-            if p_net and p_layer in self.layers:
+            if _is_routable_net(p_net) and p_layer in self.layers:
                 self.pours_by_net[p_net].append(pour_meta)
                 if p_layer not in ("F.Cu", "B.Cu"):
                     self.plane_layers.add(p_layer)
@@ -857,7 +873,9 @@ class BoardRouter:
             self.grid_mm = min(self.grid_mm, 0.20)
 
         # Net classifications, diff pairs & high-speed sets
-        all_net_names = set(self.name_to_id.keys()) | {p["net"] for p in self.pads if p.get("net")}
+        all_net_names = {n for n in self.name_to_id.keys() if _is_routable_net(n)} | {
+            str(p["net"]).strip() for p in self.pads if _is_routable_pad(p)
+        }
         all_net_names.discard("")
         self.all_nets = sorted(all_net_names)
 
@@ -894,8 +912,8 @@ class BoardRouter:
         # Active net_pads (populated after close-pad deduplication or direct init)
         self.net_pads: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for p in self.pads:
-            if p.get("net"):
-                self.net_pads[p["net"]].append(p)
+            if _is_routable_pad(p):
+                self.net_pads[str(p["net"]).strip()].append(p)
 
         # Spatial hashes (2mm x 2mm buckets)
         self.pad_grid: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
@@ -920,6 +938,7 @@ class BoardRouter:
         self.plane_nets_via_only: set[str] = set()
         self.fanout_vias: list[dict[str, Any]] = []
         self.belly_vias: list[dict[str, Any]] = []
+        self.locked_pad_nets: set[tuple[str, str]] = set()
         self.adjacent_shared_bridges: int = 0
         self.failed_connections: list[dict[str, Any]] = []
         self._preloaded_seg_ids: set[int] = set()
@@ -1965,7 +1984,7 @@ class BoardRouter:
         role: str = "signal",
         skip_checks_for_bridge: bool = False,
     ) -> None:
-        if len(pts) < 2 and not vias:
+        if (not _is_routable_net(net)) or (len(pts) < 2 and not vias):
             return
         hw = width * 0.5
         locked = self._should_lock(net, role)
@@ -2190,10 +2209,12 @@ class BoardRouter:
         role: str = "plane_via",
     ) -> list[dict[str, Any]]:
         """Bridge consecutive same-side pads (`<= 1.2 * pitch`) so each run shares 1 via."""
+        if not _is_routable_net(net):
+            return []
         grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
         passthrough: list[dict[str, Any]] = []
         for p in smd_pads:
-            if id(p) in self.ep_pad_ids or not p["layers"]:
+            if (not _is_routable_pad(p)) or id(p) in self.ep_pad_ids or not p["layers"]:
                 passthrough.append(p)
                 continue
             ref = str(p.get("ref") or "")
@@ -2283,11 +2304,13 @@ class BoardRouter:
         self.close_pad_clusters = clusters
         self.net_pads.clear()
         for p in primary_pads:
-            if p.get("net"):
-                self.net_pads[p["net"]].append(p)
+            if _is_routable_pad(p):
+                self.net_pads[str(p["net"]).strip()].append(p)
 
         for cl in clusters:
-            net = cl["net"]
+            net = str(cl.get("net") or "").strip()
+            if not _is_routable_net(net):
+                continue
             layer = cl["bridge_layer"]
             if layer not in self.layers:
                 layer = self.layers[0]
@@ -2485,17 +2508,142 @@ class BoardRouter:
         self.belly_pad_ids.add(id(p))
         return vnode
 
+    def _via_reaches_layer(
+        self,
+        via_layers: list[str] | tuple[str, ...] | None,
+        target_layer: str | None,
+    ) -> bool:
+        """Return True if a via spanning `via_layers` connects to `target_layer` (or >=2 layers if None)."""
+        vset = {str(ly).strip() for ly in (via_layers or ()) if str(ly).strip()}
+        if not vset:
+            vset = set(self._through_via_layers)
+        if target_layer is None:
+            if "*.Cu" in vset or ("F.Cu" in vset and "B.Cu" in vset):
+                return len(self.board_copper_layers) >= 2
+            return len([ly for ly in vset if ly in self.board_layer_index]) >= 2
+        if "*.Cu" in vset or target_layer in vset:
+            return True
+        if target_layer not in self.board_layer_index:
+            return False
+        idxs = [self.board_layer_index[ly] for ly in vset if ly in self.board_layer_index]
+        if len(idxs) < 2:
+            return False
+        t_idx = self.board_layer_index[target_layer]
+        return min(idxs) <= t_idx <= max(idxs)
+
+    def _locked_pad_plane_vias(
+        self,
+        net: str,
+        pads: list[dict[str, Any]],
+        *,
+        target_layer: str | None = None,
+    ) -> tuple[set[tuple[str, str]], dict[int, dict[str, Any]]]:
+        """Detect pads already connected via preloaded locked copper to a locked via reaching `target_layer`."""
+        locked_keys: set[tuple[str, str]] = set()
+        locked_vnodes: dict[int, dict[str, Any]] = {}
+        if (not pads) or (not _is_routable_net(net)):
+            return locked_keys, locked_vnodes
+
+        lvias = [
+            (ventry, self.via_layers_by_id.get(id(ventry), self._through_via_layers))
+            for ventry in self.vias
+            if ventry[0] == net and id(ventry) in self._preloaded_via_ids
+        ]
+        if not any(self._via_reaches_layer(vlayers, target_layer) for _, vlayers in lvias):
+            return locked_keys, locked_vnodes
+
+        lsegs = [
+            (ly, seg[1], seg[2], seg[3], seg[4])
+            for ly in self.layers
+            for seg in self.segs[ly]
+            if seg[0] == net and id(seg) in self._preloaded_seg_ids
+        ]
+        n_p, n_s, n_v = len(pads), len(lsegs), len(lvias)
+        uf = _UnionFind(n_p + n_s + n_v)
+        off_s = n_p
+        off_v = n_p + n_s
+        tol = 0.05
+
+        for pi, pad in enumerate(pads):
+            plys = pad.get("layers") or ()
+            for si, (ly, x1, y1, x2, y2) in enumerate(lsegs):
+                if ly in plys and _segment_to_pad_edge_dist((x1, y1), (x2, y2), pad) <= tol:
+                    uf.union(pi, off_s + si)
+            for vi, (ventry, vlayers) in enumerate(lvias):
+                _, vx, vy, vrad = ventry
+                if any(self._via_reaches_layer(vlayers, ly) for ly in plys) and (
+                    _segment_to_pad_edge_dist((vx, vy), (vx, vy), pad) <= tol + vrad
+                ):
+                    uf.union(pi, off_v + vi)
+
+        for i in range(n_s):
+            ly, a1x, a1y, a2x, a2y = lsegs[i]
+            for j in range(i + 1, n_s):
+                if lsegs[j][0] != ly:
+                    continue
+                _, b1x, b1y, b2x, b2y = lsegs[j]
+                if segment_to_segment_dist((a1x, a1y), (a2x, a2y), (b1x, b1y), (b2x, b2y)) <= tol:
+                    uf.union(off_s + i, off_s + j)
+
+        for vi, (ventry, vlayers) in enumerate(lvias):
+            _, vx, vy, vrad = ventry
+            for si, (ly, x1, y1, x2, y2) in enumerate(lsegs):
+                if self._via_reaches_layer(vlayers, ly) and point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) <= tol + vrad:
+                    uf.union(off_v + vi, off_s + si)
+            for vj in range(vi + 1, n_v):
+                oventry, ovlayers = lvias[vj]
+                _, ovx, ovy, ovrad = oventry
+                if math.hypot(vx - ovx, vy - ovy) <= tol + vrad + ovrad and any(
+                    self._via_reaches_layer(vlayers, ly) and self._via_reaches_layer(ovlayers, ly)
+                    for ly in self.layers
+                ):
+                    uf.union(off_v + vi, off_v + vj)
+
+        qual_by_root: dict[int, list[tuple[tuple[str, float, float, float], list[str]]]] = defaultdict(list)
+        for vi, (ventry, vlayers) in enumerate(lvias):
+            if self._via_reaches_layer(vlayers, target_layer):
+                qual_by_root[uf.find(off_v + vi)].append((ventry, vlayers))
+        if not qual_by_root:
+            return locked_keys, locked_vnodes
+
+        for pi, pad in enumerate(pads):
+            cands = qual_by_root.get(uf.find(pi))
+            if not cands:
+                continue
+            ventry, vlayers = min(cands, key=lambda item: math.hypot(item[0][1] - pad["x"], item[0][2] - pad["y"]))
+            _, vx, vy, vrad = ventry
+            ref_s = str(pad.get("ref") or "")
+            pnum_s = str(pad.get("pnum") or "")
+            locked_keys.add((ref_s, pnum_s))
+            reach_layers = [ly for ly in self.layers if self._via_reaches_layer(vlayers, ly)] or list(self.layers)
+            locked_vnodes[id(pad)] = {
+                "ref": f"{ref_s}_{pnum_s}_LV",
+                "pnum": "1",
+                "ptype": "thru_hole",
+                "layers": reach_layers,
+                "net": net,
+                "x_mm": vx,
+                "y_mm": vy,
+                "x": vx,
+                "y": vy,
+                "hw": vrad,
+                "hh": vrad,
+            }
+        return locked_keys, locked_vnodes
+
     def drop_plane_vias(self) -> dict[str, list[dict[str, Any]]]:
         """Drop vias from SMD pads directly to inner copper pour planes before signal routing."""
         if not self.allow_vias or not self.pours_by_net:
             return {}
         plane_nodes_by_net: dict[str, list[dict[str, Any]]] = {}
         for net, pours in sorted(self.pours_by_net.items()):
+            if not _is_routable_net(net):
+                continue
             inner_pours = [pr for pr in pours if pr.get("layer") in self.plane_layers]
             if not inner_pours:
                 continue
             target_layer = str(inner_pours[0]["layer"])
-            pads = list(self.net_pads.get(net) or [])
+            pads = [p for p in (self.net_pads.get(net) or []) if _is_routable_pad(p)]
             if not pads:
                 continue
             dru_min_w = self.rules._dru_constraint_max("track_width", net) or 0.0
@@ -2508,11 +2656,22 @@ class BoardRouter:
                 w_fp_stub = self.power_neckdown_width
             hw_fp_stub = 0.5 * w_fp_stub
 
+            locked_pad_keys, locked_vnodes = self._locked_pad_plane_vias(net, pads, target_layer=target_layer)
+            if locked_pad_keys:
+                self.locked_pad_nets.update(locked_pad_keys)
+
             plane_nodes: list[dict[str, Any]] = []
+            seen_locked_vxy: set[tuple[float, float]] = set()
             smd_remaining: list[dict[str, Any]] = []
             for p in pads:
                 if target_layer in p["layers"]:
                     plane_nodes.append(p)
+                elif id(p) in locked_vnodes:
+                    lvnode = locked_vnodes[id(p)]
+                    vxy = (_rf(lvnode["x"]), _rf(lvnode["y"]))
+                    if vxy not in seen_locked_vxy:
+                        seen_locked_vxy.add(vxy)
+                        plane_nodes.append(lvnode)
                 else:
                     smd_remaining.append(p)
             smd_remaining = self._bridge_adjacent_same_side_pads(net, smd_remaining, w_stub, hw_stub, role="plane_via")
@@ -2520,6 +2679,9 @@ class BoardRouter:
 
             updated_net_pads: list[dict[str, Any]] = list(plane_nodes)
             for p in smd_remaining:
+                if (str(p.get("ref") or ""), str(p.get("pnum") or "")) in self.locked_pad_nets:
+                    updated_net_pads.append(p)
+                    continue
                 is_ep = id(p) in self.ep_pad_ids
                 pad_layer = p["layers"][0] if p["layers"] else "F.Cu"
                 # 0. On EP packages with a same-net EP pad, bridge peripheral pads inward first to keep outer exits open
@@ -2695,18 +2857,30 @@ class BoardRouter:
             return 0
         placed = 0
         for net in sorted(self.net_pads.keys()):
-            if net in self.plane_nets_via_only:
+            if (not _is_routable_net(net)) or net in self.plane_nets_via_only:
                 continue
             ncs = {c.upper() for c in self.rules.net_classes(net)}
             if (not is_gnd_name(net)) and ("POWER" not in ncs):
                 continue
-            pads = list(self.net_pads.get(net) or [])
+            pads = [p for p in (self.net_pads.get(net) or []) if _is_routable_pad(p)]
             if len(pads) < 2:
                 continue
 
+            locked_pad_keys, locked_vnodes = self._locked_pad_plane_vias(net, pads)
+            if locked_pad_keys:
+                self.locked_pad_nets.update(locked_pad_keys)
+
             belly_smd: list[dict[str, Any]] = []
             other_pads: list[dict[str, Any]] = []
+            seen_locked_vxy: set[tuple[float, float]] = set()
             for p in pads:
+                if id(p) in locked_vnodes:
+                    lvnode = locked_vnodes[id(p)]
+                    vxy = (_rf(lvnode["x"]), _rf(lvnode["y"]))
+                    if vxy not in seen_locked_vxy:
+                        seen_locked_vxy.add(vxy)
+                        other_pads.append(lvnode)
+                    continue
                 ref = str(p.get("ref") or "")
                 ep_info = self.fp_ep_info.get(ref) or {}
                 if (
@@ -2719,6 +2893,8 @@ class BoardRouter:
                 else:
                     other_pads.append(p)
             if not belly_smd:
+                if locked_vnodes:
+                    self.net_pads[net] = other_pads
                 continue
 
             dru_min_w = self.rules._dru_constraint_max("track_width", net) or 0.0
@@ -5614,6 +5790,8 @@ class BoardRouter:
         seg_count = 0
         via_count = 0
         for s in self.new_segments:
+            if not _is_routable_net(s.get("net")):
+                continue
             nid = self.name_to_id.get(s["net"], 0)
             self.pcb_root.append(
                 make_segment_node(
@@ -5627,6 +5805,8 @@ class BoardRouter:
             )
             seg_count += 1
         for v in self.new_vias:
+            if not _is_routable_net(v.get("net")):
+                continue
             nid = self.name_to_id.get(v["net"], 0)
             self.pcb_root.append(
                 make_via_node(

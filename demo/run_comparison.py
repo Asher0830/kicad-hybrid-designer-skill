@@ -45,7 +45,7 @@ from scripts._routing.common import write_utf8_no_bom  # noqa: E402
 from scripts._scaffold import scaffold_from_contract  # noqa: E402
 from scripts._sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, is_gnd_name, parse_sexp  # noqa: E402
 
-DEFAULT_SPEC = DEMO_DIR / "reference_esp32_diy.json"
+DEFAULT_SPEC = REPO_ROOT / "tests" / "fixtures" / "reference_esp32_diy.json"
 
 
 def _planar_bcu_route_and_measure(

@@ -69,6 +69,7 @@ def run_deep_validation(
     """Run Pin-to-Pad consistency, geometry bounds, and beginner subcircuit sanity checks."""
     errors: list[dict[str, Any]] = []
     raw_warnings: list[dict[str, Any]] = []
+    raw_infos: list[dict[str, Any]] = []
 
     fp_dirs = [] if no_kicad_lib else (footprints_dirs if footprints_dirs is not None else find_footprint_dirs())
     sym_dirs = [] if no_kicad_lib else (symbols_dirs if symbols_dirs is not None else find_symbol_dirs())
@@ -89,6 +90,8 @@ def run_deep_validation(
         schema_res["resolved_comp_nc"],
         schema_res["min_smd_pitch_by_ref"],
         raw_warnings,
+        sym_pin_names_by_ref=schema_res.get("sym_pin_names_by_ref"),
+        raw_infos=raw_infos,
     )
 
     waivers = _load_contract_waivers(contract)
@@ -107,9 +110,11 @@ def run_deep_validation(
         "errors": errors,
         "warnings": active_warnings,
         "waived_warnings": waived_warnings,
+        "infos": raw_infos,
         "error_count": len(errors),
         "warning_count": len(active_warnings),
         "waived_count": len(waived_warnings),
+        "info_count": len(raw_infos),
         "symbol_resolution": schema_res["symbol_resolution"],
         "footprint_resolution": schema_res["footprint_resolution"],
     }
