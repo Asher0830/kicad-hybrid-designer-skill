@@ -4,6 +4,19 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-13
+
+### Added
+- **Multi-Unit FPGA Symbol Importer & Bank Placement (`scripts/import_pkg_pinout.py`, `scripts/_scaffold/symbols.py`, `scripts/_scaffold/generators.py`)**: Added AMD/Xilinx package pinout CSV/XDC importer producing bank-split multi-unit `.kicad_sym` libraries and clean schematic placement (`kicad-cli sch erc` 0 errors).
+- **Calibrated Design Rules, Reference Demos & Regression Coverage (`references/`, `demo/`, `docs/acceptance.md`, `tests/test_demo_specs.py`, `tests/test_v041_release.py`)**: Calibrated JLCPCB SMT and IPC/high-speed EMC rulebooks, added `reference_2l_blocks_demo.json`, `reference_4l_highspeed_eth.json`, `sample_ldo_board.kicad_sch`, updated `README.md` / `README.zh-TW.md` / `SKILL.md` / `docs/images/*`, and added the `v0.4.1` release acceptance suite (`336 passed, 1 skipped, 0 failed`).
+
+### Changed
+- **G4 Validation Modularization (`scripts/_scaffold/deep_validate.py`, `_validate_schema.py`, `_validate_geometry.py`, `_validate_circuits.py`)**: Split `deep_validate.py` into schema, geometry, and circuit validation modules with every function bounded at `<= 120` lines.
+- **100% Octilinear A\* Routing & Uniform Trombone Meanders (`scripts/_routing/astar.py`)**: Enforced `0°/45°/90°` octilinear geometry across stubs, belly fanouts, plane vias, and off-grid pad entries (`480/480` segments verified octilinear on the 4-layer ETH benchmark), along with uniform-amplitude (`>= 0.40 mm`), uniform-pitch 45° trombone meanders (`ETH_RX = 0.000 mm`, `ETH_TX = 0.211 mm`, `USB_D = 0.176 mm`).
+
+### Fixed
+- **Differential-Pair Escape, Intra-Pair Clearance & Plane Via Stalls (`scripts/_routing/astar.py`)**: Fixed `req_clearance()` intra-pair lookups from hitting 3W crosstalk rules (`max(gap, 0.12) + 0.002`), ordered Phase A SMD pad escapes far-first with odd stagger parity, removed premature stitch via flushing in `route_diff_pair_coupled`, and softened opposite-row power via penalties (`opp_pwr_rays`) in `drop_plane_vias()`.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
