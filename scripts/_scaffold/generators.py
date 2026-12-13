@@ -389,14 +389,227 @@ def _is_vertical_2pin_symbol(pin_records: list[dict[str, Any]]) -> bool:
 
 
 def _select_schematic_paper(max_x: float, max_y: float, *, has_right_bottom_content: bool = True) -> str:
-    """Pick the smallest KiCad landscape sheet (A4->A3->A2->A1) fitting content + border + title block."""
+    """Pick the smallest KiCad landscape sheet (A4->A3->A2->A1->A0) fitting content + border + title block."""
     # KiCad drawing frame margin is ~10mm on each edge; bottom-right title block is ~115mm x 35mm.
     margin_r = 18.0
     margin_b = 42.0 if has_right_bottom_content else 18.0
     for name, pw, ph in SHEET_SIZES_MM:
         if max_x <= pw - margin_r and max_y <= ph - margin_b:
             return name
+    if max_x <= 1189.0 - margin_r and max_y <= 841.0 - margin_b:
+        return "A0"
     return "A1"
+
+
+def _resolve_unit_props_pose(
+    sx: float,
+    sy: float,
+    r_top: float,
+    r_bot: float,
+    prop_poses: dict[str, tuple[float, float, int, bool]] | None,
+    is_vert_2pin: bool,
+) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+    if is_vert_2pin:
+        ref_pose = [_rf(sx + 3.81), _rf(sy - 1.27), 0]
+        val_pose = [_rf(sx + 3.81), _rf(sy + 1.27), 0]
+    else:
+        if prop_poses and "Reference" in prop_poses and prop_poses["Reference"][1] >= r_top - 0.1:
+            rx, ry, rrot, _ = prop_poses["Reference"]
+            ref_pose = [_rf(sx + rx), _rf(sy - ry), rrot]
+        else:
+            ref_pose = [sx, _rf(sy - (r_top + 2.54)), 0]
+        if prop_poses and "Value" in prop_poses and prop_poses["Value"][1] <= r_bot + 0.1:
+            vx, vy, vrot, _ = prop_poses["Value"]
+            val_pose = [_rf(sx + vx), _rf(sy - vy), vrot]
+        else:
+            val_pose = [sx, _rf(sy - (r_bot - 2.54)), 0]
+
+    ref_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
+    val_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
+    if is_vert_2pin:
+        ref_effects.append(["justify", "left"])
+        val_effects.append(["justify", "left"])
+    return ref_pose, val_pose, ref_effects, val_effects
+
+
+def _emit_sch_unit_instance(
+    comp: dict[str, Any],
+    unit_idx: int,
+    unit_uuid: str,
+    sx: float,
+    sy: float,
+    pin_records: list[dict[str, Any]],
+    mapped_pins: dict[str, str],
+    nc_set: set[str],
+    prop_poses: dict[str, tuple[float, float, int, bool]] | None,
+    r_top: float,
+    r_bot: float,
+    project: str,
+    root_uuid: str,
+    wires_and_labels: list[list],
+    power_in_nets: set[str],
+    power_out_nets: set[str],
+) -> tuple[list[Any], float, float]:
+    """Build one schematic symbol instance (for single-unit or one unit of a multi-unit component)."""
+    is_vert_2pin = _is_vertical_2pin_symbol(pin_records)
+    ref_pose, val_pose, ref_effects, val_effects = _resolve_unit_props_pose(
+        sx, sy, r_top, r_bot, prop_poses, is_vert_2pin
+    )
+    sym_inst: list[Any] = [
+        "symbol",
+        ["lib_id", QuotedStr(comp["lib_id"])],
+        ["at", sx, sy, 0],
+        ["unit", unit_idx],
+        ["exclude_from_sim", "no"],
+        ["in_bom", "yes"],
+        ["on_board", "yes"],
+        ["dnp", "yes" if comp["dnp"] else "no"],
+        ["uuid", QuotedStr(unit_uuid)],
+        ["property", QuotedStr("Reference"), QuotedStr(comp["ref"]), ["at", *ref_pose], ref_effects],
+        ["property", QuotedStr("Value"), QuotedStr(comp["value"]), ["at", *val_pose], val_effects],
+        [
+            "property",
+            QuotedStr("Footprint"),
+            QuotedStr(comp["footprint"]),
+            ["at", sx, sy, 0],
+            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+        ],
+        [
+            "property",
+            QuotedStr("Datasheet"),
+            QuotedStr(comp.get("datasheet", "")),
+            ["at", sx, sy, 0],
+            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+        ],
+    ]
+    if comp.get("lcsc"):
+        sym_inst.append(
+            [
+                "property",
+                QuotedStr("LCSC"),
+                QuotedStr(comp["lcsc"]),
+                ["at", sx, sy, 0],
+                ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+            ]
+        )
+    if comp.get("mpn"):
+        sym_inst.append(
+            [
+                "property",
+                QuotedStr("MPN"),
+                QuotedStr(comp["mpn"]),
+                ["at", sx, sy, 0],
+                ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
+            ]
+        )
+
+    max_x = sx
+    max_y = sy + max(abs(r_top), abs(r_bot)) + 10.0
+    for prec in pin_records:
+        pnum = str(prec["number"])
+        sym_inst.append(["pin", QuotedStr(pnum), ["uuid", new_uuid()]])
+        tip_x = _rf(sx + prec["x"])
+        tip_y = _rf(sy - prec["y"])
+        max_x = max(max_x, tip_x + 22.0)
+        max_y = max(max_y, tip_y + 10.0)
+        elec = str(prec.get("elec_type", "passive"))
+        net_name = "" if pnum in nc_set else mapped_pins.get(pnum, "")
+        if net_name:
+            if elec == "power_in":
+                power_in_nets.add(net_name)
+            elif elec == "power_out":
+                power_out_nets.add(net_name)
+            wires_and_labels.extend(
+                _wire_and_label_for_pin(
+                    tip_x,
+                    tip_y,
+                    int(prec["rot"]),
+                    net_name,
+                    force_horizontal_left=is_vert_2pin,
+                )
+            )
+        elif elec != "no_connect":
+            wires_and_labels.append(["no_connect", ["at", tip_x, tip_y], ["uuid", new_uuid()]])
+
+    sym_inst.append(
+        [
+            "instances",
+            [
+                "project",
+                QuotedStr(project),
+                [
+                    "path",
+                    QuotedStr(f"/{root_uuid}"),
+                    ["reference", QuotedStr(comp["ref"])],
+                    ["unit", unit_idx],
+                ],
+            ],
+        ]
+    )
+    return sym_inst, max_x, max_y
+
+
+def _expand_placement_units(
+    components: list[dict[str, Any]],
+    official_syms: dict[str, dict[str, Any]],
+    lib_layouts: dict[str, tuple[list[tuple[str, float, float, int]], float, float, float]],
+    resolved_pins_by_ref: dict[str, dict[str, str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Expand components (including multi-unit ICs) into major vs passive placement items."""
+    major_items: list[dict[str, Any]] = []
+    passive_items: list[dict[str, Any]] = []
+    for comp in components:
+        lid = comp["lib_id"]
+        sym_info = official_syms.get(lid)
+        if sym_info is not None:
+            mapped_pins, mapped_nc, _ = resolve_component_pins_with_symbol(
+                comp["pins"], comp.get("nc", []), sym_info
+            )
+            resolved_pins_by_ref[comp["ref"]] = mapped_pins
+            total_pins = len(sym_info["pins"])
+            prop_poses = sym_info["prop_poses"]
+            unit_items = [
+                {
+                    "comp": comp,
+                    "unit_idx": u_idx,
+                    "pin_records": u_info["pins"],
+                    "r_top": u_info["rect_top"],
+                    "r_bot": u_info["rect_bottom"],
+                    "r_left": u_info.get("rect_left", -5.08),
+                    "r_right": u_info.get("rect_right", 5.08),
+                    "prop_poses": prop_poses,
+                    "mapped_pins": mapped_pins,
+                    "nc_set": set(mapped_nc),
+                }
+                for u_idx, u_info in sorted(sym_info["units"].items())
+            ]
+        else:
+            pin_placements, body_hw, r_top, r_bot = lib_layouts[lid]
+            mapped_pins = dict(comp["pins"])
+            mapped_nc = list(comp.get("nc", []))
+            resolved_pins_by_ref[comp["ref"]] = mapped_pins
+            total_pins = len(pin_placements)
+            pin_records = [
+                {"number": pnum, "elec_type": "passive", "x": px, "y": py, "rot": prot}
+                for pnum, px, py, prot in pin_placements
+            ]
+            unit_items = [
+                {
+                    "comp": comp,
+                    "unit_idx": 1,
+                    "pin_records": pin_records,
+                    "r_top": r_top,
+                    "r_bot": r_bot,
+                    "r_left": -(body_hw + 2.54),
+                    "r_right": body_hw + 2.54,
+                    "prop_poses": None,
+                    "mapped_pins": mapped_pins,
+                    "nc_set": set(mapped_nc),
+                }
+            ]
+        target = passive_items if (total_pins <= 2 and len(unit_items) == 1) else major_items
+        target.extend(unit_items)
+    return major_items, passive_items
 
 
 def _build_kicad_sch_with_meta(
@@ -461,56 +674,17 @@ def _build_kicad_sch_with_meta(
             ["exclude_from_sim", "no"],
             ["in_bom", "yes"],
             ["on_board", "yes"],
-            [
-                "property",
-                QuotedStr("Reference"),
-                QuotedStr(ref_prefix),
-                ["at", 0, _rf(rect_top + 2.54), 0],
-                ["effects", ["font", ["size", 1.27, 1.27]]],
-            ],
-            [
-                "property",
-                QuotedStr("Value"),
-                QuotedStr(part_name),
-                ["at", 0, _rf(rect_bottom - 2.54), 0],
-                ["effects", ["font", ["size", 1.27, 1.27]]],
-            ],
-            [
-                "property",
-                QuotedStr("Footprint"),
-                QuotedStr(""),
-                ["at", 0, 0, 0],
-                ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-            ],
-            [
-                "property",
-                QuotedStr("Datasheet"),
-                QuotedStr(""),
-                ["at", 0, 0, 0],
-                ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-            ],
-            [
-                "symbol",
-                QuotedStr(f"{part_name}_0_1"),
-                [
-                    "rectangle",
-                    ["start", -body_hw, rect_top],
-                    ["end", body_hw, rect_bottom],
-                    ["stroke", ["width", 0.254], ["type", "default"]],
-                    ["fill", ["type", "background"]],
-                ],
-            ],
+            ["property", QuotedStr("Reference"), QuotedStr(ref_prefix), ["at", 0, _rf(rect_top + 2.54), 0], ["effects", ["font", ["size", 1.27, 1.27]]]],
+            ["property", QuotedStr("Value"), QuotedStr(part_name), ["at", 0, _rf(rect_bottom - 2.54), 0], ["effects", ["font", ["size", 1.27, 1.27]]]],
+            ["property", QuotedStr("Footprint"), QuotedStr(""), ["at", 0, 0, 0], ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]]],
+            ["property", QuotedStr("Datasheet"), QuotedStr(""), ["at", 0, 0, 0], ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]]],
+            ["symbol", QuotedStr(f"{part_name}_0_1"), ["rectangle", ["start", -body_hw, rect_top], ["end", body_hw, rect_bottom], ["stroke", ["width", 0.254], ["type", "default"]], ["fill", ["type", "background"]]]],
         ]
-
         unit_graphics: list[Any] = ["symbol", QuotedStr(f"{part_name}_1_1")]
         for pnum, px, py, prot in pin_placements:
             unit_graphics.append(
                 [
-                    "pin",
-                    "passive",
-                    "line",
-                    ["at", px, py, prot],
-                    ["length", 2.54],
+                    "pin", "passive", "line", ["at", px, py, prot], ["length", 2.54],
                     ["name", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
                     ["number", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
                 ]
@@ -538,212 +712,58 @@ def _build_kicad_sch_with_meta(
     power_in_nets: set[str] = set()
     power_out_nets: set[str] = set()
 
-    def _comp_pin_count(comp: dict[str, Any]) -> int:
-        lid = comp["lib_id"]
-        if lid in official_syms:
-            return len(official_syms[lid]["pins"])
-        return len(lib_layouts[lid][0])
-
-    # Partition into major ICs/connectors (>= 3 pins) on top wide columns and 2-pin passives below in a compact grid.
-    major_comps: list[dict[str, Any]] = []
-    passive_comps: list[dict[str, Any]] = []
-    for comp in components:
-        if _comp_pin_count(comp) <= 2:
-            passive_comps.append(comp)
-        else:
-            major_comps.append(comp)
-
+    major_items, passive_items = _expand_placement_units(
+        components, official_syms, lib_layouts, resolved_pins_by_ref
+    )
     zones: list[tuple[list[dict[str, Any]], int, float]] = []
-    if major_comps:
-        major_cols = 4 if len(major_comps) <= 8 else 5
-        zones.append((major_comps, major_cols, 76.2))
-    if passive_comps:
-        passive_cols = 6 if len(passive_comps) <= 18 else (8 if len(passive_comps) <= 40 else 10)
-        zones.append((passive_comps, passive_cols, 38.1))
+    if major_items:
+        max_x_span = max((it["r_right"] - it["r_left"]) for it in major_items)
+        if max_x_span > 30.0:
+            col_step = max(76.2, math.ceil((max_x_span + 45.72) / 2.54) * 2.54)
+            major_cols = 2 if col_step > 140.0 else 3
+        else:
+            col_step = 76.2
+            major_cols = 4 if len(major_items) <= 8 else 5
+        zones.append((major_items, major_cols, _rf(col_step)))
+    if passive_items:
+        passive_cols = 6 if len(passive_items) <= 18 else (8 if len(passive_items) <= 40 else 10)
+        zones.append((passive_items, passive_cols, 38.1))
 
     max_content_x = x_origin_mm + 40.0
     max_content_y = cur_y_mm + 20.0
 
-    for zone_comps, cols, col_step_mm in zones:
-        for row_start in range(0, len(zone_comps), cols):
-            row_comps = zone_comps[row_start : row_start + cols]
-            max_span = 0.0
-            for comp in row_comps:
-                lid = comp["lib_id"]
-                if lid in official_syms:
-                    sinfo = official_syms[lid]
-                    r_top, r_bot = sinfo["rect_top"], sinfo["rect_bottom"]
-                else:
-                    _, _, r_top, r_bot = lib_layouts[lid]
-                max_span = max(max_span, r_top - r_bot)
-            row_center_y = _rf(cur_y_mm + math.ceil((max_span * 0.5) / 2.54) * 2.54)
+    for zone_items, cols, col_step_mm in zones:
+        row_x_start = x_origin_mm
+        if col_step_mm > 80.0:
+            row_x_start = _rf(max(x_origin_mm, math.ceil((max(it["r_right"] - it["r_left"] for it in zone_items) * 0.5 + 30.48) / 2.54) * 2.54))
+        for row_start in range(0, len(zone_items), cols):
+            row_items = zone_items[row_start : row_start + cols]
+            max_top = max(float(it["r_top"]) for it in row_items)
+            max_down = max(-float(it["r_bot"]) for it in row_items)
+            row_center_y = _rf(cur_y_mm + math.ceil(max_top / 2.54) * 2.54)
 
-            for col_idx, comp in enumerate(row_comps):
-                sx = _rf(x_origin_mm + col_idx * col_step_mm)
+            for col_idx, item in enumerate(row_items):
+                comp = item["comp"]
+                u_idx = int(item["unit_idx"])
+                sx = _rf(row_x_start + col_idx * col_step_mm)
                 sy = row_center_y
-                sym_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4()))
-                lid = comp["lib_id"]
-                sym_info = official_syms.get(lid)
-
-                if sym_info is not None:
-                    rect_top = sym_info["rect_top"]
-                    rect_bottom = sym_info["rect_bottom"]
-                    prop_poses = sym_info["prop_poses"]
-                    if "Reference" in prop_poses:
-                        rx, ry, rrot, _ = prop_poses["Reference"]
-                        ref_pose = [_rf(sx + rx), _rf(sy - ry), rrot]
-                    else:
-                        ref_pose = [sx, _rf(sy - (rect_top + 2.54)), 0]
-                    if "Value" in prop_poses:
-                        vx, vy, vrot, _ = prop_poses["Value"]
-                        val_pose = [_rf(sx + vx), _rf(sy - vy), vrot]
-                    else:
-                        val_pose = [sx, _rf(sy - (rect_bottom - 2.54)), 0]
-                    mapped_pins, mapped_nc, _ = resolve_component_pins_with_symbol(
-                        comp["pins"], comp.get("nc", []), sym_info
-                    )
-                    resolved_pins_by_ref[comp["ref"]] = mapped_pins
-                    pin_records = sym_info["pins"]
+                if u_idx == 1:
+                    unit_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4()))
                 else:
-                    pin_placements, _, rect_top, rect_bottom = lib_layouts[lid]
-                    ref_pose = [sx, _rf(sy - (rect_top + 2.54)), 0]
-                    val_pose = [sx, _rf(sy - (rect_bottom - 2.54)), 0]
-                    mapped_pins = dict(comp["pins"])
-                    mapped_nc = list(comp.get("nc", []))
-                    resolved_pins_by_ref[comp["ref"]] = mapped_pins
-                    pin_records = [
-                        {
-                            "number": pnum,
-                            "elec_type": "passive",
-                            "x": px,
-                            "y": py,
-                            "rot": prot,
-                        }
-                        for pnum, px, py, prot in pin_placements
-                    ]
-
-                is_vert_2pin = _is_vertical_2pin_symbol(pin_records)
-                if is_vert_2pin:
-                    # Place Reference/Value cleanly on the right side (left-aligned) so left-side horizontal labels never overlap.
-                    ref_pose = [_rf(sx + 3.81), _rf(sy - 1.27), 0]
-                    val_pose = [_rf(sx + 3.81), _rf(sy + 1.27), 0]
-
-                ref_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
-                val_effects: list[Any] = ["effects", ["font", ["size", 1.27, 1.27]]]
-                if is_vert_2pin:
-                    ref_effects.append(["justify", "left"])
-                    val_effects.append(["justify", "left"])
-
-                sym_inst: list[Any] = [
-                    "symbol",
-                    ["lib_id", QuotedStr(lid)],
-                    ["at", sx, sy, 0],
-                    ["unit", 1],
-                    ["exclude_from_sim", "no"],
-                    ["in_bom", "yes"],
-                    ["on_board", "yes"],
-                    ["dnp", "yes" if comp["dnp"] else "no"],
-                    ["uuid", QuotedStr(sym_uuid)],
-                    [
-                        "property",
-                        QuotedStr("Reference"),
-                        QuotedStr(comp["ref"]),
-                        ["at", *ref_pose],
-                        ref_effects,
-                    ],
-                    [
-                        "property",
-                        QuotedStr("Value"),
-                        QuotedStr(comp["value"]),
-                        ["at", *val_pose],
-                        val_effects,
-                    ],
-                    [
-                        "property",
-                        QuotedStr("Footprint"),
-                        QuotedStr(comp["footprint"]),
-                        ["at", sx, sy, 0],
-                        ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                    ],
-                    [
-                        "property",
-                        QuotedStr("Datasheet"),
-                        QuotedStr(comp.get("datasheet", "")),
-                        ["at", sx, sy, 0],
-                        ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                    ],
-                ]
-                if comp.get("lcsc"):
-                    sym_inst.append(
-                        [
-                            "property",
-                            QuotedStr("LCSC"),
-                            QuotedStr(comp["lcsc"]),
-                            ["at", sx, sy, 0],
-                            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                        ]
-                    )
-                if comp.get("mpn"):
-                    sym_inst.append(
-                        [
-                            "property",
-                            QuotedStr("MPN"),
-                            QuotedStr(comp["mpn"]),
-                            ["at", sx, sy, 0],
-                            ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
-                        ]
-                    )
-
-                nc_set = set(mapped_nc)
-                for prec in pin_records:
-                    pnum = str(prec["number"])
-                    sym_inst.append(["pin", QuotedStr(pnum), ["uuid", new_uuid()]])
-                    tip_x = _rf(sx + prec["x"])
-                    tip_y = _rf(sy - prec["y"])
-                    max_content_x = max(max_content_x, tip_x + 22.0)
-                    max_content_y = max(max_content_y, tip_y + 10.0)
-                    net_name = "" if pnum in nc_set else mapped_pins.get(pnum, "")
-                    if net_name:
-                        elec = str(prec.get("elec_type", "passive"))
-                        if elec == "power_in":
-                            power_in_nets.add(net_name)
-                        elif elec == "power_out":
-                            power_out_nets.add(net_name)
-                        wires_and_labels.extend(
-                            _wire_and_label_for_pin(
-                                tip_x,
-                                tip_y,
-                                int(prec["rot"]),
-                                net_name,
-                                force_horizontal_left=is_vert_2pin,
-                            )
-                        )
-                    else:
-                        wires_and_labels.append(["no_connect", ["at", tip_x, tip_y], ["uuid", new_uuid()]])
-
-                max_content_x = max(max_content_x, sx + col_step_mm * 0.45)
-                max_content_y = max(max_content_y, sy + max(abs(rect_top), abs(rect_bottom)) + 10.0)
-
-                sym_inst.append(
-                    [
-                        "instances",
-                        [
-                            "project",
-                            QuotedStr(project),
-                            [
-                                "path",
-                                QuotedStr(f"/{root_uuid}"),
-                                ["reference", QuotedStr(comp["ref"])],
-                                ["unit", 1],
-                            ],
-                        ],
-                    ]
+                    unit_uuid = str(uuid.uuid4())
+                sym_inst, item_mx, item_my = _emit_sch_unit_instance(
+                    comp, u_idx, unit_uuid, sx, sy,
+                    item["pin_records"], item["mapped_pins"], item["nc_set"],
+                    item["prop_poses"], item["r_top"], item["r_bot"],
+                    project, root_uuid, wires_and_labels, power_in_nets, power_out_nets,
                 )
                 sch.append(sym_inst)
+                max_content_x = max(max_content_x, item_mx, sx + col_step_mm * 0.45)
+                max_content_y = max(max_content_y, item_my)
 
             row_pad = 12.7 if col_step_mm <= 40.0 else 20.32
             min_row = 20.32 if col_step_mm <= 40.0 else 30.48
-            row_step = math.ceil((max_span + row_pad) / 2.54) * 2.54
+            row_step = math.ceil((max_top + max_down + row_pad) / 2.54) * 2.54
             cur_y_mm = _rf(cur_y_mm + max(row_step, min_row))
 
     # Automatically insert power:PWR_FLAG for power_in nets that lack a power_out driver.

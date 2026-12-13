@@ -1,4 +1,4 @@
-"""Official KiCad .kicad_sym single-unit symbol discovery, (extends ...) resolution, and PWR_FLAG helpers."""
+"""Official KiCad .kicad_sym single-unit and multi-unit symbol discovery, (extends ...) resolution, and PWR_FLAG helpers."""
 
 from __future__ import annotations
 
@@ -246,13 +246,97 @@ def _clean_symbol_ast_for_embed(sym_ast: list, lib_id: str) -> list:
     return out
 
 
-def _extract_symbol_pins_and_bounds(
-    sym_ast: list,
-) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float, int, bool]], float, float]:
-    """Extract all pins, Reference/Value property poses, and vertical bounds (Y-UP symbol space)."""
+def _extract_subsymbol_elements(
+    sub_ast: list,
+    unit_idx: int,
+) -> tuple[list[dict[str, Any]], list[float], list[float]]:
     pins: list[dict[str, Any]] = []
-    prop_poses: dict[str, tuple[float, float, int, bool]] = {}
+    xs: list[float] = []
     ys: list[float] = []
+    for g in sub_ast[2:]:
+        if not isinstance(g, list) or not g:
+            continue
+        gtag = g[0]
+        if gtag == "pin":
+            elec_type = str(g[1]) if len(g) >= 2 else "passive"
+            at_sub = find_sub(g, "at")
+            if not at_sub or len(at_sub) < 3:
+                continue
+            try:
+                px = float(at_sub[1])
+                py = float(at_sub[2])
+                prot = int(round(float(at_sub[3]))) % 360 if len(at_sub) >= 4 else 0
+            except (TypeError, ValueError):
+                continue
+            name_sub = find_sub(g, "name")
+            num_sub = find_sub(g, "number")
+            pname = str(name_sub[1]) if name_sub and len(name_sub) >= 2 else ""
+            pnum = str(num_sub[1]) if num_sub and len(num_sub) >= 2 else ""
+            if pnum:
+                pins.append(
+                    {
+                        "number": pnum,
+                        "name": pname,
+                        "elec_type": elec_type,
+                        "x": _rf(px),
+                        "y": _rf(py),
+                        "rot": prot,
+                        "unit": unit_idx,
+                    }
+                )
+                xs.append(px)
+                ys.append(py)
+        elif gtag == "rectangle":
+            for pt_tag in ("start", "end"):
+                pt = find_sub(g, pt_tag)
+                if pt and len(pt) >= 3:
+                    try:
+                        xs.append(float(pt[1]))
+                        ys.append(float(pt[2]))
+                    except (TypeError, ValueError):
+                        pass
+        elif gtag == "polyline":
+            pts_sub = find_sub(g, "pts")
+            if pts_sub:
+                for xy in pts_sub[1:]:
+                    if isinstance(xy, list) and len(xy) >= 3 and xy[0] == "xy":
+                        try:
+                            xs.append(float(xy[1]))
+                            ys.append(float(xy[2]))
+                        except (TypeError, ValueError):
+                            pass
+        elif gtag == "circle":
+            center = find_sub(g, "center")
+            rad = find_sub(g, "radius")
+            if center and len(center) >= 3 and rad and len(rad) >= 2:
+                try:
+                    cx, cy = float(center[1]), float(center[2])
+                    r = float(rad[1])
+                    xs.extend([cx - r, cx + r])
+                    ys.extend([cy - r, cy + r])
+                except (TypeError, ValueError):
+                    pass
+    return pins, xs, ys
+
+
+def _extract_symbol_units_and_bounds(
+    sym_ast: list,
+    base_sym_name: str | None = None,
+) -> tuple[
+    dict[int, dict[str, Any]],
+    dict[str, tuple[float, float, int, bool]],
+    list[dict[str, Any]],
+    float,
+    float,
+    float,
+    float,
+]:
+    """Extract per-unit pins, Reference/Value poses, and bounding boxes (Y-UP symbol space)."""
+    prop_poses: dict[str, tuple[float, float, int, bool]] = {}
+    unit_buckets: dict[int, dict[str, Any]] = {}
+    raw_name = str(sym_ast[1]) if len(sym_ast) >= 2 else ""
+    fallback_base = raw_name.split(":", 1)[-1]
+    base_candidates = [b for b in (base_sym_name, fallback_base, raw_name) if b]
 
     for child in sym_ast[2:]:
         if not isinstance(child, list) or not child:
@@ -273,69 +357,75 @@ def _extract_symbol_pins_and_bounds(
             hide_sub = find_sub(child, "hide")
             hidden = bool(hide_sub and (len(hide_sub) == 1 or str(hide_sub[1]).lower() == "yes"))
             prop_poses[pname] = (px, py, prot, hidden)
-        elif tag == "symbol":
-            for g in child[2:]:
-                if not isinstance(g, list) or not g:
-                    continue
-                gtag = g[0]
-                if gtag == "pin":
-                    elec_type = str(g[1]) if len(g) >= 2 else "passive"
-                    at_sub = find_sub(g, "at")
-                    if not at_sub or len(at_sub) < 3:
-                        continue
-                    try:
-                        px = float(at_sub[1])
-                        py = float(at_sub[2])
-                        prot = int(round(float(at_sub[3]))) % 360 if len(at_sub) >= 4 else 0
-                    except (TypeError, ValueError):
-                        continue
-                    name_sub = find_sub(g, "name")
-                    num_sub = find_sub(g, "number")
-                    pname = str(name_sub[1]) if name_sub and len(name_sub) >= 2 else ""
-                    pnum = str(num_sub[1]) if num_sub and len(num_sub) >= 2 else ""
-                    if pnum:
-                        pins.append(
-                            {
-                                "number": pnum,
-                                "name": pname,
-                                "elec_type": elec_type,
-                                "x": _rf(px),
-                                "y": _rf(py),
-                                "rot": prot,
-                            }
-                        )
-                        ys.append(py)
-                elif gtag == "rectangle":
-                    for pt_tag in ("start", "end"):
-                        pt = find_sub(g, pt_tag)
-                        if pt and len(pt) >= 3:
-                            try:
-                                ys.append(float(pt[2]))
-                            except (TypeError, ValueError):
-                                pass
-                elif gtag == "polyline":
-                    pts_sub = find_sub(g, "pts")
-                    if pts_sub:
-                        for xy in pts_sub[1:]:
-                            if isinstance(xy, list) and len(xy) >= 3 and xy[0] == "xy":
-                                try:
-                                    ys.append(float(xy[2]))
-                                except (TypeError, ValueError):
-                                    pass
-                elif gtag == "circle":
-                    center = find_sub(g, "center")
-                    rad = find_sub(g, "radius")
-                    if center and len(center) >= 3 and rad and len(rad) >= 2:
-                        try:
-                            cy = float(center[2])
-                            r = float(rad[1])
-                            ys.extend([cy - r, cy + r])
-                        except (TypeError, ValueError):
-                            pass
+        elif tag == "symbol" and len(child) >= 2:
+            sub_name = str(child[1])
+            u_idx: int | None = None
+            for bname in base_candidates:
+                u_idx = _sub_symbol_unit_index(sub_name, bname)
+                if u_idx is not None:
+                    break
+            if u_idx is None:
+                u_idx = 1
+            sub_pins, sub_xs, sub_ys = _extract_subsymbol_elements(child, u_idx)
+            bucket = unit_buckets.setdefault(u_idx, {"pins": [], "xs": [], "ys": []})
+            bucket["pins"].extend(sub_pins)
+            bucket["xs"].extend(sub_xs)
+            bucket["ys"].extend(sub_ys)
 
-    rect_top = _rf(max(ys)) if ys else 5.08
-    rect_bottom = _rf(min(ys)) if ys else -5.08
-    return pins, prop_poses, rect_top, rect_bottom
+    shared = unit_buckets.get(0, {"pins": [], "xs": [], "ys": []})
+    active_ids = sorted(u for u in unit_buckets if u >= 1)
+    if not active_ids and 0 in unit_buckets:
+        active_ids = [1]
+
+    units_map: dict[int, dict[str, Any]] = {}
+    all_pins: list[dict[str, Any]] = []
+    all_xs: list[float] = []
+    all_ys: list[float] = []
+    for pos, u_idx in enumerate(active_ids):
+        bkt = unit_buckets.get(u_idx, {"pins": [], "xs": [], "ys": []})
+        if u_idx == 1 and 1 not in unit_buckets and 0 in unit_buckets:
+            bkt = shared
+            u_pins = [{**p, "unit": 1} for p in bkt["pins"]]
+            u_xs = list(bkt["xs"])
+            u_ys = list(bkt["ys"])
+        else:
+            u_pins = list(bkt["pins"])
+            if pos == 0 and shared["pins"]:
+                u_pins = [{**p, "unit": u_idx} for p in shared["pins"]] + u_pins
+            u_xs = [*shared["xs"], *bkt["xs"]]
+            u_ys = [*shared["ys"], *bkt["ys"]]
+        r_top = _rf(max(u_ys)) if u_ys else 5.08
+        r_bot = _rf(min(u_ys)) if u_ys else -5.08
+        r_left = _rf(min(u_xs)) if u_xs else -5.08
+        r_right = _rf(max(u_xs)) if u_xs else 5.08
+        units_map[u_idx] = {
+            "unit": u_idx,
+            "pins": u_pins,
+            "rect_top": r_top,
+            "rect_bottom": r_bot,
+            "rect_left": r_left,
+            "rect_right": r_right,
+        }
+        all_pins.extend(u_pins)
+        all_xs.extend(u_xs)
+        all_ys.extend(u_ys)
+
+    overall_top = _rf(max(all_ys)) if all_ys else 5.08
+    overall_bot = _rf(min(all_ys)) if all_ys else -5.08
+    overall_left = _rf(min(all_xs)) if all_xs else -5.08
+    overall_right = _rf(max(all_xs)) if all_xs else 5.08
+    return units_map, prop_poses, all_pins, overall_top, overall_bot, overall_left, overall_right
+
+
+def _extract_symbol_pins_and_bounds(
+    sym_ast: list,
+    base_sym_name: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float, int, bool]], float, float]:
+    """Extract all pins, Reference/Value property poses, and vertical bounds (Y-UP symbol space)."""
+    _, prop_poses, all_pins, rect_top, rect_bottom, _, _ = _extract_symbol_units_and_bounds(
+        sym_ast, base_sym_name=base_sym_name
+    )
+    return all_pins, prop_poses, rect_top, rect_bottom
 
 
 def load_library_symbol(
@@ -343,7 +433,7 @@ def load_library_symbol(
     search_dirs: list[Path],
     file_cache: dict[Path, dict[str, list]] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Load a single-unit KiCad library symbol (resolving `(extends ...)`); return (info, fallback_reason)."""
+    """Load a single-unit or multi-unit KiCad library symbol (resolving `(extends ...)`); return (info, fallback_reason)."""
     spec = lib_id.strip()
     if ":" not in spec:
         return None, f"lib_id '{lib_id}' has no library prefix"
@@ -364,15 +454,10 @@ def load_library_symbol(
     if flattened is None:
         return None, ext_err
 
-    # Detect multi-unit symbols (unit > 1) and degrade gracefully.
-    for child in flattened[2:]:
-        if isinstance(child, list) and child and child[0] == "symbol" and len(child) >= 2:
-            unit_idx = _sub_symbol_unit_index(str(child[1]), sym_name)
-            if unit_idx is not None and unit_idx > 1:
-                return None, f"multi-unit symbol '{lib_id}' (unit {unit_idx} > 1) fallback to generic box"
-
     embed_ast = _clean_symbol_ast_for_embed(flattened, spec)
-    pins, prop_poses, rect_top, rect_bottom = _extract_symbol_pins_and_bounds(embed_ast)
+    units_map, prop_poses, pins, rect_top, rect_bottom, rect_left, rect_right = _extract_symbol_units_and_bounds(
+        embed_ast, base_sym_name=sym_name
+    )
     if not pins:
         return None, f"symbol '{lib_id}' contains no pins"
 
@@ -382,9 +467,13 @@ def load_library_symbol(
             "lib_id": spec,
             "ast": embed_ast,
             "pins": pins,
+            "units": units_map,
+            "unit_count": len(units_map),
             "prop_poses": prop_poses,
             "rect_top": rect_top,
             "rect_bottom": rect_bottom,
+            "rect_left": rect_left,
+            "rect_right": rect_right,
             "is_power": is_power,
         },
         None,
