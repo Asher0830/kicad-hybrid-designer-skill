@@ -242,6 +242,25 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                 0,
                 "KiCad 8.0 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
             )
+
+            def _find_pin_list_hide(node: object) -> list[list]:
+                if not isinstance(node, list) or not node:
+                    return []
+                bad = (
+                    [node]
+                    if node[0] in ("pin_numbers", "pin_names")
+                    and any(isinstance(c, list) and c and c[0] == "hide" for c in node[1:])
+                    else []
+                )
+                for child in node[1:]:
+                    bad.extend(_find_pin_list_hide(child))
+                return bad
+
+            self.assertEqual(
+                _find_pin_list_hide(sch_ast),
+                [],
+                "KiCad 8.0 compatibility requires bare `hide` rather than `(hide yes)` inside `pin_numbers`/`pin_names`",
+            )
             u1_units: list[int] = []
             u1_uuids: set[str] = set()
             for sym in _sexp.find_all_sub(sch_ast, "symbol"):

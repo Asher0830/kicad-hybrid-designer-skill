@@ -104,6 +104,25 @@ class TestDemoSpecs(unittest.TestCase):
             "KiCad 8/9 compatibility requires no-argument (power) rather than KiCad 10 (power global)",
         )
 
+        def _find_pin_list_hide(node: object) -> list[list]:
+            if not isinstance(node, list) or not node:
+                return []
+            bad = (
+                [node]
+                if node[0] in ("pin_numbers", "pin_names")
+                and any(isinstance(c, list) and c and c[0] == "hide" for c in node[1:])
+                else []
+            )
+            for child in node[1:]:
+                bad.extend(_find_pin_list_hide(child))
+            return bad
+
+        self.assertEqual(
+            _find_pin_list_hide(ast),
+            [],
+            "KiCad 8.0 compatibility requires bare `hide` rather than `(hide yes)` inside `pin_numbers`/`pin_names`",
+        )
+
         kicad_cli = _kicad_env.find_kicad_cli()
         if kicad_cli:
             with tempfile.TemporaryDirectory() as tmp:

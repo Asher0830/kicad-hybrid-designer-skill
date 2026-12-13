@@ -11,7 +11,7 @@
     (symbol "Connector_Generic:Conn_01x02"
       (pin_names
         (offset 1.016)
-        (hide yes)
+        hide
       )
       (exclude_from_sim no)
       (in_bom yes)
@@ -286,9 +286,7 @@
       )
     )
     (symbol "Device:C"
-      (pin_numbers
-        (hide yes)
-      )
+      (pin_numbers hide)
       (pin_names
         (offset 0.254)
       )
@@ -426,9 +424,7 @@
       )
     )
     (symbol "Device:R"
-      (pin_numbers
-        (hide yes)
-      )
+      (pin_numbers hide)
       (pin_names
         (offset 0)
       )
@@ -549,12 +545,10 @@
       )
     )
     (symbol "Device:LED"
-      (pin_numbers
-        (hide yes)
-      )
+      (pin_numbers hide)
       (pin_names
         (offset 1.016)
-        (hide yes)
+        hide
       )
       (exclude_from_sim no)
       (in_bom yes)
@@ -745,12 +739,10 @@
     )
     (symbol "power:PWR_FLAG"
       (power)
-      (pin_numbers
-        (hide yes)
-      )
+      (pin_numbers hide)
       (pin_names
         (offset 0)
-        (hide yes)
+        hide
       )
       (exclude_from_sim no)
       (in_bom yes)
