@@ -160,7 +160,20 @@ class TestStdlibOnlyAndDualImport(unittest.TestCase):
             "scripts",
             "__future__",
         }
-        allowed_rel = {"_sexp", "_kicad_env", "_scaffold", "contract", "footprints", "generators", "symbols", "deep_validate", "calc_impedance"}
+        allowed_rel = {
+            "_sexp",
+            "_kicad_env",
+            "_scaffold",
+            "contract",
+            "footprints",
+            "generators",
+            "symbols",
+            "deep_validate",
+            "_validate_schema",
+            "_validate_geometry",
+            "_validate_circuits",
+            "calc_impedance",
+        }
         for fpath in files:
             src = fpath.read_text(encoding="utf-8")
             tree = ast.parse(src)

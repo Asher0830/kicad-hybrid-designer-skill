@@ -1,0 +1,378 @@
+"""Electrical sanity and subcircuit checks (VAL-CKT-001..007 & VAL-POUR-001, stdlib only)."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any
+
+from _sexp import is_gnd_name
+
+_PWR_KEYWORDS = (
+    "3V3",
+    "3.3V",
+    "5V",
+    "12V",
+    "24V",
+    "1V8",
+    "1.8V",
+    "2V5",
+    "VCC",
+    "VDD",
+    "VIN",
+    "VBUS",
+    "VBAT",
+    "VM",
+    "AVCC",
+    "DVCC",
+    "PVCC",
+    "VSYS",
+)
+_DIY_FINE_PITCH_TOKENS = (
+    "0201",
+    "0402",
+    "0603",
+    "QFN",
+    "DFN",
+    "BGA",
+    "WLCSP",
+    "LGA",
+    "TSSOP",
+    "MSOP",
+    "SSOP",
+    "LQFP",
+    "TQFP",
+    "P0.4MM",
+    "P0.5MM",
+    "P0.65MM",
+)
+_I2C_NET_RE = re.compile(r"(?:^|_)(?:SDA|SCL)(?:$|_?\d+$)|^I2C\d*_(?:SDA|SCL)$", re.IGNORECASE)
+_ACTIVE_OSC_RE = re.compile(r"(?:OSC|MEMS|TCXO|VCXO|CLOCK|CLK_OSC)", re.IGNORECASE)
+_USBC_CC_RE = re.compile(r"^(?:USB_?|TYPEC_?)?CC[12]$", re.IGNORECASE)
+_RKM_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)([pnuµμm])(\d+)(?:f)?(?![A-Za-z0-9.])", re.IGNORECASE)
+_SI_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d*)?|\.\d+)\s*([pnuµμm]f?|f)(?![A-Za-z0-9.])", re.IGNORECASE)
+_CAP_UNIT_SCALE_UF = {"p": 1e-6, "n": 1e-3, "u": 1.0, "µ": 1.0, "μ": 1.0, "m": 1e3, "f": 1e6}
+_FINE_PITCH_FP_RE = re.compile(r"(?:QFN|LQFP|TQFP|DFN|BGA|WLCSP|LGA|P0\.[345]MM)", re.IGNORECASE)
+
+
+def _parse_cap_uf(value: str | None) -> float | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    m_si = _SI_CAP_RE.search(text)
+    if m_si:
+        scale = _CAP_UNIT_SCALE_UF.get(m_si.group(2)[0].lower())
+        if scale is not None:
+            return float(m_si.group(1)) * scale
+    m_rkm = _RKM_CAP_RE.search(text)
+    if m_rkm:
+        scale = _CAP_UNIT_SCALE_UF.get(m_rkm.group(2).lower())
+        if scale is not None:
+            return float(f"{m_rkm.group(1)}.{m_rkm.group(3)}") * scale
+    return None
+
+
+def _is_power_net(net_name: str, net_to_class: dict[str, str]) -> bool:
+    if not net_name or is_gnd_name(net_name):
+        return False
+    if net_to_class.get(net_name) == "POWER":
+        return True
+    upper = net_name.upper()
+    return any(tok in upper for tok in _PWR_KEYWORDS)
+
+
+def _collect_net_endpoints_and_passives(
+    contract: dict[str, Any],
+    resolved_comp_pins: dict[str, dict[str, str]],
+    resolved_comp_nc: dict[str, set[str]],
+    net_to_class: dict[str, str],
+) -> dict[str, Any]:
+    net_endpoints: dict[str, list[str]] = defaultdict(list)
+    decoupling_pwr_nets: set[str] = set()
+    resistor_pullups: set[str] = set()
+    gnd_shunt_cap_nets: set[str] = set()
+    cc_gnd_resistor_nets: set[str] = set()
+
+    for comp in contract["components"]:
+        if comp["dnp"]:
+            continue
+        ref = comp["ref"]
+        nc_set = resolved_comp_nc[ref]
+        for pnum, net_name in resolved_comp_pins[ref].items():
+            if net_name and pnum not in nc_set:
+                net_endpoints[net_name].append(f"{ref}.{pnum}")
+        active_nets = {n for p, n in resolved_comp_pins[ref].items() if n and p not in nc_set}
+        has_gnd = any(is_gnd_name(n) for n in active_nets)
+        pwr_nets = {n for n in active_nets if _is_power_net(n, net_to_class)}
+
+        if re.match(r"^C\d+", ref, re.IGNORECASE) and has_gnd:
+            for n in active_nets:
+                if not is_gnd_name(n):
+                    gnd_shunt_cap_nets.add(n)
+            cap_uf = _parse_cap_uf(comp.get("value", ""))
+            if cap_uf is None or cap_uf < 4.7:
+                decoupling_pwr_nets.update(pwr_nets)
+        elif re.match(r"^R\d+", ref, re.IGNORECASE):
+            if pwr_nets:
+                for n in active_nets:
+                    if not _is_power_net(n, net_to_class) and not is_gnd_name(n):
+                        resistor_pullups.add(n)
+            if has_gnd:
+                for n in active_nets:
+                    if _USBC_CC_RE.match(n):
+                        cc_gnd_resistor_nets.add(n)
+
+    for hole in contract["mounting_holes"]:
+        if hole["net"]:
+            net_endpoints[hole["net"]].append(f"{hole['ref']}.1")
+    for pour in contract.get("pours", []):
+        if pour["net"]:
+            net_endpoints[pour["net"]].append(f"POUR:{pour['layer']}")
+
+    return {
+        "net_endpoints": net_endpoints,
+        "decoupling_pwr_nets": decoupling_pwr_nets,
+        "resistor_pullups": resistor_pullups,
+        "gnd_shunt_cap_nets": gnd_shunt_cap_nets,
+        "cc_gnd_resistor_nets": cc_gnd_resistor_nets,
+    }
+
+
+def _check_dangling_nets(net_endpoints: dict[str, list[str]], raw_warnings: list[dict[str, Any]]) -> None:
+    for net_name, eps in sorted(net_endpoints.items()):
+        if len(eps) != 1:
+            continue
+        up = net_name.upper()
+        ep = eps[0]
+        ep_ref = ep.split(".", 1)[0]
+        if up.startswith(("TP", "TEST", "NC", "N/C")) or ep_ref.upper().startswith(("TP", "FID")):
+            continue
+        raw_warnings.append(
+            {
+                "rule_id": "VAL-CKT-001",
+                "severity": "warning",
+                "net": net_name,
+                "ref": ep_ref,
+                "target": net_name,
+                "message": f"Dangling single-pin net '{net_name}' connected only at {ep} (possible typo or missing connection)",
+            }
+        )
+
+
+def _check_ic_power_and_decoupling(
+    contract: dict[str, Any],
+    resolved_comp_pins: dict[str, dict[str, str]],
+    resolved_comp_nc: dict[str, set[str]],
+    net_to_class: dict[str, str],
+    decoupling_pwr_nets: set[str],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    for comp in contract["components"]:
+        if comp["dnp"]:
+            continue
+        ref = comp["ref"]
+        if not re.match(r"^(?:U|IC)\d+", ref, re.IGNORECASE):
+            continue
+        pins_map = resolved_comp_pins[ref]
+        if len(pins_map) < 4:
+            continue
+        nc_set = resolved_comp_nc[ref]
+        active_nets = {n for p, n in pins_map.items() if n and p not in nc_set}
+        has_gnd = any(is_gnd_name(n) for n in active_nets)
+        ic_pwr_nets = {n for n in active_nets if _is_power_net(n, net_to_class)}
+        if not has_gnd or not ic_pwr_nets:
+            missing = []
+            if not ic_pwr_nets:
+                missing.append("power rail")
+            if not has_gnd:
+                missing.append("GND")
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-002",
+                    "severity": "warning",
+                    "ref": ref,
+                    "target": ref,
+                    "message": f"IC '{ref}' appears to be missing {' and '.join(missing)} pin connection(s)",
+                }
+            )
+        elif not any(pn in decoupling_pwr_nets for pn in ic_pwr_nets):
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-003",
+                    "severity": "warning",
+                    "ref": ref,
+                    "target": ref,
+                    "message": (
+                        f"IC '{ref}' power rail(s) ({', '.join(sorted(ic_pwr_nets))}) lack a decoupling capacitor "
+                        "(< 4.7 uF) between rail and GND"
+                    ),
+                }
+            )
+
+
+def _check_i2c_pullups(
+    net_endpoints: dict[str, list[str]],
+    resistor_pullups: set[str],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    for net_name in sorted(net_endpoints):
+        if _I2C_NET_RE.match(net_name) and net_name not in resistor_pullups:
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-004",
+                    "severity": "warning",
+                    "net": net_name,
+                    "target": net_name,
+                    "message": f"I2C bus net '{net_name}' has no pull-up resistor to a power rail",
+                }
+            )
+
+
+def _check_crystal_load_caps(
+    contract: dict[str, Any],
+    resolved_comp_pins: dict[str, dict[str, str]],
+    resolved_comp_nc: dict[str, set[str]],
+    gnd_shunt_cap_nets: set[str],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    for comp in contract["components"]:
+        if comp["dnp"]:
+            continue
+        ref = comp["ref"]
+        if not re.match(r"^(?:Y|X)\d+", ref, re.IGNORECASE) or _ACTIVE_OSC_RE.search(comp.get("value", "")):
+            continue
+        nc_set = resolved_comp_nc[ref]
+        xtal_nets = sorted({n for p, n in resolved_comp_pins[ref].items() if n and p not in nc_set and not is_gnd_name(n)})
+        missing_load = [xn for xn in xtal_nets if xn not in gnd_shunt_cap_nets]
+        if xtal_nets and missing_load:
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-005",
+                    "severity": "warning",
+                    "ref": ref,
+                    "target": ref,
+                    "message": f"Passive crystal '{ref}' net(s) ({', '.join(missing_load)}) lack load capacitor(s) to GND",
+                }
+            )
+
+
+def _check_diy_fine_pitch(
+    contract: dict[str, Any],
+    min_smd_pitch_by_ref: dict[str, float],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    fab = contract.get("fab") or {}
+    if not (contract["board"]["layers"] == 1 or fab.get("mode") == "diy-water-wash"):
+        return
+    for comp in contract["components"]:
+        if comp["dnp"]:
+            continue
+        ref = comp["ref"]
+        fp_upper = comp["footprint"].upper()
+        matched_tok = next((tok for tok in _DIY_FINE_PITCH_TOKENS if tok in fp_upper), None)
+        min_pitch = min_smd_pitch_by_ref.get(ref)
+        pitch_too_fine = min_pitch is not None and min_pitch < 1.27 - 1e-6
+        if matched_tok or pitch_too_fine:
+            reason_parts: list[str] = []
+            if matched_tok:
+                reason_parts.append(matched_tok)
+            if pitch_too_fine:
+                reason_parts.append(f"pitch={min_pitch:.2f} mm < 1.27 mm")
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-006",
+                    "severity": "warning",
+                    "ref": ref,
+                    "target": ref,
+                    "message": (
+                        f"DIY single-sided water-wash board uses fine-pitch footprint '{comp['footprint']}' "
+                        f"({', '.join(reason_parts)}) on '{ref}'; switch fab mode to jlcpcb-2l or jlcpcb-4l-highspeed, "
+                        "or use 0805/1206/DIP packages"
+                    ),
+                }
+            )
+
+
+def _check_usbc_cc_resistors(
+    net_endpoints: dict[str, list[str]],
+    cc_gnd_resistor_nets: set[str],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    """Warn if an active USB-C CC1/CC2 net lacks a 5.1k pull-down resistor to GND (VAL-CKT-007)."""
+    for net_name in sorted(net_endpoints):
+        if _USBC_CC_RE.match(net_name) and net_name not in cc_gnd_resistor_nets:
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-CKT-007",
+                    "severity": "warning",
+                    "net": net_name,
+                    "target": net_name,
+                    "message": f"USB-C CC net '{net_name}' lacks a pull-down resistor (e.g. 5.1k) to GND",
+                }
+            )
+
+
+def _check_fine_pitch_fcu_pours(
+    contract: dict[str, Any],
+    min_smd_pitch_by_ref: dict[str, float],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    board = contract.get("board") or {}
+    fab_mode = str((contract.get("fab") or {}).get("mode") or "").lower()
+    if int(board.get("layers", 2) or 2) < 4 or fab_mode != "jlcpcb-4l-highspeed":
+        return
+    has_fine = any(p <= 0.50 + 1e-6 for p in min_smd_pitch_by_ref.values()) or any(
+        (not comp["dnp"]) and (comp["ref"] not in min_smd_pitch_by_ref) and _FINE_PITCH_FP_RE.search(comp.get("footprint", ""))
+        for comp in contract.get("components", [])
+    )
+    if not has_fine:
+        return
+    for pour in contract.get("pours", []):
+        if pour.get("layer") == "F.Cu" and not bool(pour.get("force", False)):
+            raw_warnings.append(
+                {
+                    "rule_id": "VAL-POUR-001",
+                    "severity": "warning",
+                    "net": str(pour.get("net") or ""),
+                    "target": f"F.Cu:{pour.get('net')}",
+                    "message": (
+                        "F.Cu copper pour on fine-pitch 4-layer jlcpcb-4l-highspeed board will be omitted "
+                        "by default to keep surface escape channels clear (set force=true to override)"
+                    ),
+                }
+            )
+
+
+def validate_circuits(
+    contract: dict[str, Any],
+    resolved_comp_pins: dict[str, dict[str, str]],
+    resolved_comp_nc: dict[str, set[str]],
+    min_smd_pitch_by_ref: dict[str, float],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    """Run all VAL-CKT-001..007 and VAL-POUR-001 subcircuit sanity checks."""
+    net_to_class: dict[str, str] = contract.get("net_to_class", {})
+    collected = _collect_net_endpoints_and_passives(
+        contract, resolved_comp_pins, resolved_comp_nc, net_to_class
+    )
+    net_endpoints = collected["net_endpoints"]
+    _check_dangling_nets(net_endpoints, raw_warnings)
+    _check_ic_power_and_decoupling(
+        contract,
+        resolved_comp_pins,
+        resolved_comp_nc,
+        net_to_class,
+        collected["decoupling_pwr_nets"],
+        raw_warnings,
+    )
+    _check_i2c_pullups(net_endpoints, collected["resistor_pullups"], raw_warnings)
+    _check_crystal_load_caps(
+        contract,
+        resolved_comp_pins,
+        resolved_comp_nc,
+        collected["gnd_shunt_cap_nets"],
+        raw_warnings,
+    )
+    _check_diy_fine_pitch(contract, min_smd_pitch_by_ref, raw_warnings)
+    _check_usbc_cc_resistors(net_endpoints, collected["cc_gnd_resistor_nets"], raw_warnings)
+    _check_fine_pitch_fcu_pours(contract, min_smd_pitch_by_ref, raw_warnings)
