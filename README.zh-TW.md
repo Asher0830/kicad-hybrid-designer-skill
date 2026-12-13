@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/badge/version-v0.4.3-green.svg)](./CHANGELOG.md)
 
-[English README](./README.md)
+[English README](./README.md) · [開發路線圖 (`ROADMAP.md`)](./ROADMAP.md) · [版本紀錄 (`CHANGELOG.md`)](./CHANGELOG.md) · [驗收基準](./docs/acceptance.md) · [Agent Skill (`SKILL.md`)](./SKILL.md) · [設計規則 (`references/`)](./references/)
 
 > 第一次公開發布 GitHub，只是做來玩玩的，還在努力學習中！有任何問題或建議都歡迎開 Issue，請各位大佬鞭小力點 🙏
 
@@ -163,9 +163,9 @@ python ./scripts/run_pipeline.py \
 | `power-motor-emc` | 2 或 4 層（星狀接地） | 強制 `1.5–1.85 mm` 大電流主幹與 `1.0 mm` 切換節點間距防呆（亦相容通用 `jlcpcb` 模式） |
 
 **可重用子電路積木（`resources/blocks/`，可在 `design.json` 中透過 `includes` 組合）**：
-- `usb_c_5v_cc.json` — USB-C 5V 受電端含 `5.1 kΩ` CC1/CC2 下拉與 ESD 保護
+- `usb_c_5v_cc.json` — USB-C 16 腳 5V 受電端含雙 `5.1 kΩ` CC1/CC2 下拉電阻
 - `ldo_3v3_ams1117.json` — AMS1117-3.3 線性穩壓與輸入／輸出儲能及退耦電容
-- `esp32_min_sys.json` — ESP32 最小啟動／復位 RC 電路、Strapping 電阻與退耦網路
+- `esp32_min_sys.json` — ESP32-WROOM-32E 最小系統（`EN` RC 復位延遲、退耦電容與 `RF_ANT_KEEPOUT` 天線禁區）
 - `i2c_pullups.json` — 3.3 V `4.7 kΩ` I2C SDA/SCL 上拉網路
 - `diy_5v_check_header.json` — 單面 DIY 上電分段測試專用 `JP_5V_CHECK` 隔離排針
 
@@ -179,7 +179,7 @@ python ./scripts/run_pipeline.py \
 | :--- | :--- | :--- |
 | `run_pipeline.py` | 端到端閉環總控管線 | 深度前置檢核、首次建板／ECO、擺件、佈線、鋪銅重填、4 大鐵律、`--preserve-sch` 與製造包／預覽圖 |
 | `import_schematic.py` | Scenario B 電路圖匯入器 | 解析 `.kicad_sch`（經 `kicad-cli` 或 `--net`）轉為 Contract v2（`source_of_truth: "schematic"`） |
-| `import_pkg_pinout.py` | FPGA 封裝腳位匯入器 | 解析 AMD/Xilinx `*pkg.txt` 腳位表，自動生成分 Bank 多單元 `.kicad_sym` 符號庫與起始規格 |
+| `import_pkg_pinout.py` | FPGA 封裝腳位匯入器 | 解析 AMD/Xilinx `*pkg.txt` 腳位表，自動生成分 Bank 多單元 `.kicad_sym` 符號庫 |
 | `scaffold_kicad.py` | 規格驗證與 KiCad 建構器 | `--validate --deep` 腳位與新手子電路防呆、`--search-lib` 模糊搜尋庫元件、產生 `.kicad_sch`/`.kicad_pcb` |
 | `calc_impedance.py` | 閉式阻抗與設計規則產生器 | 微帶線 / CBCPWG 計算（`jlc-2l`、`jlc-4l-3313`、`jlc-6l-3313`）、IPC-2152 載流線寬、輸出 `.kicad_dru`/`.kicad_pro` |
 | `optimize_placement.py` | 約束感知擺件引擎 | 力導引 + 模擬退火／基因演算法，含禁區迴避、呼吸間距與 0 重疊合法化 |
@@ -217,6 +217,9 @@ python ./scripts/sync_eco.py --direction reverse --spec ./design.json --pcb ./bo
 # 6. 獨立執行 SI/EMC 審計與即時 KiCad 閘門出圖
 python ./scripts/audit_si_emc.py --pcb ./board.kicad_pcb --pro ./board.kicad_pro --waive ./waivers.json --json-out ./si_report.json
 python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb --mode jlcpcb-4l-highspeed --fab-pack ./fab_out
+
+# 7. 將 AMD/Xilinx *pkg.txt 腳位表轉為分 Bank 多單元 .kicad_sym 符號庫
+python ./scripts/import_pkg_pinout.py --pkg ./demo/demo3_artix7_fpga_carrier/xc7a35tftg256pkg.txt --out ./FPGA_Artix7.kicad_sym --symbol-name XC7A35T-FTG256 --footprint Package_BGA:Xilinx_FTG256
 ```
 
 </details>
@@ -303,5 +306,5 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ## 授權與致謝
 
 - **程式碼（`scripts/`、`tests/`、`demo/`）**：[MIT License](./LICENSE)
-- **設計規則與參考文件（`resources/*.kicad_dru`, `references/`）**：[CC-BY-SA-4.0](./LICENSE-DOCS)
+- **設計規則與參考文件（`resources/*.kicad_dru`, `references/`）**：[CC-BY-SA-4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 - 由 **Antigravity / Gemini** 協助建構開發，並參考致敬 **KiCad**、**FreeRouting** 與 **JLCPCB** 開源硬體生態流程。

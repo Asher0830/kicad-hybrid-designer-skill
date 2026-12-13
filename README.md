@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/badge/version-v0.4.3-green.svg)](./CHANGELOG.md)
 
-[繁體中文版 README](./README.zh-TW.md)
+[繁體中文版 README](./README.zh-TW.md) · [Roadmap](./ROADMAP.md) · [Changelog](./CHANGELOG.md) · [Acceptance](./docs/acceptance.md) · [Agent Skill (`SKILL.md`)](./SKILL.md) · [Design Rules (`references/`)](./references/)
 
 > This is my first public GitHub release—built just for fun while learning! If you spot any bugs or have suggestions, feel free to open an Issue (please go easy on me 🙏).
 
@@ -163,9 +163,9 @@ python ./scripts/run_pipeline.py \
 | `power-motor-emc` | 2- or 4-Layer (Star Ground) | `1.5–1.85 mm` high-current trunk enforcement & `1.0 mm` switching-node clearance (`jlcpcb` generic also supported) |
 
 **Reusable Subcircuit Blocks (`resources/blocks/`, composable via `includes` in `design.json`)**:
-- `usb_c_5v_cc.json` — USB-C power sink with `5.1 kΩ` CC1/CC2 pull-downs & ESD protection
+- `usb_c_5v_cc.json` — USB-C 16-pin 5V power receptacle with dual `5.1 kΩ` CC1/CC2 pull-down resistors
 - `ldo_3v3_ams1117.json` — AMS1117-3.3 LDO regulator with input/output bulk + decoupling caps
-- `esp32_min_sys.json` — ESP32 minimum boot/reset RC + strap resistors + decoupling
+- `esp32_min_sys.json` — ESP32-WROOM-32E minimum system with `EN` RC reset delay, decoupling caps, and `RF_ANT_KEEPOUT`
 - `i2c_pullups.json` — 3.3 V `4.7 kΩ` SDA/SCL pull-up network
 - `diy_5v_check_header.json` — `JP_5V_CHECK` isolation header for single-sided DIY current/rail bring-up
 
@@ -179,7 +179,7 @@ Every script in `scripts/` runs standalone in Pure Python stdlib (`python ./scri
 | :--- | :--- | :--- |
 | `run_pipeline.py` | End-to-End Closed-Loop Orchestrator | Pre-flight deep check, scaffold/ECO, placement, routing, zone refill, 4 Iron Laws, `--preserve-sch`, fab pack & previews |
 | `import_schematic.py` | Scenario B Schematic Importer | Parses `.kicad_sch` (via `kicad-cli` or `--net`) into Contract v2 (`source_of_truth: "schematic"`) |
-| `import_pkg_pinout.py` | FPGA Package Pinout Importer | Converts AMD/Xilinx `*pkg.txt` pinout tables into bank-split multi-unit `.kicad_sym` libraries and starter specs |
+| `import_pkg_pinout.py` | FPGA Package Pinout Importer | Converts AMD/Xilinx `*pkg.txt` pinout tables into bank-split multi-unit `.kicad_sym` libraries |
 | `scaffold_kicad.py` | Contract Validator & KiCad Generator | `--validate --deep` pin-to-pad & beginner checks, `--search-lib` fuzzy KiCad lib lookup, `.kicad_sch`/`.kicad_pcb` synthesis |
 | `calc_impedance.py` | Closed-Form Impedance & Rule Emitter | Microstrip / CBCPWG Z0/Zdiff (`jlc-2l`, `jlc-4l-3313`, `jlc-6l-3313`), IPC-2152 trace width, emits `.kicad_dru` & `.kicad_pro` |
 | `optimize_placement.py` | Constraint-Aware Placement Engine | Force-directed + simulated annealing / GA with keepout guardrails, breathing gap & 0-overlap legalization |
@@ -217,6 +217,9 @@ python ./scripts/sync_eco.py --direction reverse --spec ./design.json --pcb ./bo
 # 6. Standalone SI/EMC audit & live KiCad gate with JLCPCB/DIY fab pack export
 python ./scripts/audit_si_emc.py --pcb ./board.kicad_pcb --pro ./board.kicad_pro --waive ./waivers.json --json-out ./si_report.json
 python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb --mode jlcpcb-4l-highspeed --fab-pack ./fab_out
+
+# 7. Convert AMD/Xilinx *pkg.txt pinout table into a bank-split multi-unit .kicad_sym
+python ./scripts/import_pkg_pinout.py --pkg ./demo/demo3_artix7_fpga_carrier/xc7a35tftg256pkg.txt --out ./FPGA_Artix7.kicad_sym --symbol-name XC7A35T-FTG256 --footprint Package_BGA:Xilinx_FTG256
 ```
 
 </details>
@@ -303,5 +306,5 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ## License & Acknowledgements
 
 - **Code (`scripts/`, `tests/`, `demo/`)**: [MIT License](./LICENSE)
-- **Templates & Reference Rules (`resources/*.kicad_dru`, `references/`)**: [CC-BY-SA-4.0](./LICENSE-DOCS)
+- **Templates & Reference Rules (`resources/*.kicad_dru`, `references/`)**: [CC-BY-SA-4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 - Built with assistance from **Antigravity / Gemini**, inspired by the open-source hardware workflows of **KiCad**, **FreeRouting**, and **JLCPCB**.
