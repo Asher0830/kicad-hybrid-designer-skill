@@ -226,6 +226,22 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
             )
             sch_path = Path(scaffold_res["sch"])
             sch_ast = _sexp.parse_sexp(sch_path.read_text(encoding="utf-8"))
+
+            def _count_prop_level_hide(node: object) -> int:
+                if not isinstance(node, list) or not node:
+                    return 0
+                count = 0
+                if node[0] == "property":
+                    count += sum(1 for c in node[1:] if isinstance(c, list) and c and c[0] == "hide")
+                for child in node[1:]:
+                    count += _count_prop_level_hide(child)
+                return count
+
+            self.assertEqual(
+                _count_prop_level_hide(sch_ast),
+                0,
+                "KiCad 8.0 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
+            )
             u1_units: list[int] = []
             u1_uuids: set[str] = set()
             for sym in _sexp.find_all_sub(sch_ast, "symbol"):

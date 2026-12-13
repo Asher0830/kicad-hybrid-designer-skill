@@ -744,7 +744,7 @@
       )
     )
     (symbol "power:PWR_FLAG"
-      (power global)
+      (power)
       (pin_numbers
         (hide yes)
       )

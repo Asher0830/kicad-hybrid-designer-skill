@@ -90,6 +90,20 @@ class TestDemoSpecs(unittest.TestCase):
             "KiCad 8/9 compatibility requires (hide yes) inside (effects ...) rather than directly under (property ...)",
         )
 
+        def _find_power_with_args(node: object) -> list[list]:
+            if not isinstance(node, list) or not node:
+                return []
+            bad = [node] if node[0] == "power" and len(node) != 1 else []
+            for child in node[1:]:
+                bad.extend(_find_power_with_args(child))
+            return bad
+
+        self.assertEqual(
+            _find_power_with_args(ast),
+            [],
+            "KiCad 8/9 compatibility requires no-argument (power) rather than KiCad 10 (power global)",
+        )
+
         kicad_cli = _kicad_env.find_kicad_cli()
         if kicad_cli:
             with tempfile.TemporaryDirectory() as tmp:
