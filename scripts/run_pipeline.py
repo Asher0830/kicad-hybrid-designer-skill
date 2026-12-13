@@ -1240,6 +1240,7 @@ def run_pipeline(
         deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
         connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
         fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
+        routing_stage=stages["routing"], contract=eff_contract,
     )
     stages["verification"] = {
         "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],

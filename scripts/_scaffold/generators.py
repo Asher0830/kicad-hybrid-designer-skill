@@ -825,8 +825,13 @@ def build_kicad_pro(
         else calc_impedance.get_board_design_rules(inferred_mode)
     )
 
-    classes: list[dict[str, Any]] = [{"name": "Default"}]
     nc_settings = fab_rules.get("netclass_settings", {}) if fab_rules else {}
+    default_entry: dict[str, Any] = {"name": "Default"}
+    if "DEFAULT" in nc_settings:
+        for field in ("track_width", "clearance"):
+            if field in nc_settings["DEFAULT"]:
+                default_entry[field] = nc_settings["DEFAULT"][field]
+    classes: list[dict[str, Any]] = [default_entry]
     for nc in CANONICAL_NETCLASSES:
         entry: dict[str, Any] = {"name": nc}
         if nc in nc_settings:

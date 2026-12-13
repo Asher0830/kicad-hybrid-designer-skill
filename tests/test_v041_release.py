@@ -31,6 +31,9 @@ from _scaffold.symbols import find_symbol_dirs  # noqa: E402
 from _scaffold._validate_circuits import validate_circuits  # noqa: E402
 from _scaffold._validate_geometry import validate_geometry  # noqa: E402
 from _scaffold._validate_schema import check_ref_identifiers  # noqa: E402
+from _scaffold.generators import build_kicad_pro  # noqa: E402
+from _pipeline.diagnostics import build_repair_suggestions  # noqa: E402
+import calc_impedance  # noqa: E402
 import import_pkg_pinout  # noqa: E402
 
 
@@ -255,11 +258,26 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                     encoding="utf-8",
                 )
                 erc_json = out_dir / "erc.json"
-                subprocess.run(
-                    [kicad_cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(erc_json), str(sch_path)],
+                proc = subprocess.run(
+                    [
+                        kicad_cli,
+                        "sch",
+                        "erc",
+                        "--format",
+                        "json",
+                        "--severity-error",
+                        "--severity-warning",
+                        "-o",
+                        str(erc_json),
+                        str(sch_path),
+                    ],
                     check=False,
                     capture_output=True,
                     text=True,
+                )
+                self.assertTrue(
+                    erc_json.is_file(),
+                    msg=f"kicad-cli sch erc failed (exit {proc.returncode}): {proc.stderr or proc.stdout}",
                 )
                 erc_data = json.loads(erc_json.read_text(encoding="utf-8"))
                 violations = [
@@ -570,6 +588,169 @@ class TestTrackDDocsCalibration(unittest.TestCase):
         self.assertIn("multi-unit `.kicad_sym`", skill_md)
         self.assertIn("1.0 mm", skill_md)
         self.assertIn("1.5 mm", skill_md)
+
+
+class TestCiCompatAndReplacementAdvisory(unittest.TestCase):
+    def test_kicad_pro_default_netclass_inherits_fab_clearance(self) -> None:
+        for mode, expected_clr, expected_w in (("jlcpcb-2l", 0.15, 0.2), ("diy-water-wash", 0.6, 0.8)):
+            spec = {
+                "project": f"def_clr_{mode}",
+                "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 1 if mode == "diy-water-wash" else 2},
+                "fab": {"mode": mode},
+                "components": [
+                    {"ref": "R1", "value": "10k", "footprint": "Resistor_SMD:R_0805_2012Metric", "pins": {"1": "SIG1", "2": "GND"}},
+                    {"ref": "R2", "value": "10k", "footprint": "Resistor_SMD:R_0805_2012Metric", "pins": {"1": "SIG1", "2": "GND"}},
+                ],
+            }
+            norm = validate_and_normalize_contract(spec)
+            fab_rules = calc_impedance.compute_fab_rules(norm)
+
+            pro_built = build_kicad_pro(norm, fab_rules=fab_rules)
+            by_name_built = {c["name"]: c for c in pro_built["net_settings"]["classes"]}
+            self.assertAlmostEqual(float(by_name_built["Default"]["clearance"]), expected_clr, places=4)
+            self.assertAlmostEqual(float(by_name_built["Default"]["track_width"]), expected_w, places=4)
+            self.assertAlmostEqual(float(by_name_built["DEFAULT"]["clearance"]), expected_clr, places=4)
+
+            pro_updated = calc_impedance.update_kicad_pro_netclasses(
+                {"net_settings": {"classes": [{"name": "Default"}]}},
+                fab_rules["netclass_settings"],
+            )
+            by_name_upd = {c["name"]: c for c in pro_updated["net_settings"]["classes"]}
+            self.assertAlmostEqual(float(by_name_upd["Default"]["clearance"]), expected_clr, places=4)
+            self.assertAlmostEqual(float(by_name_upd["Default"]["track_width"]), expected_w, places=4)
+
+    @staticmethod
+    def _empty_reports() -> tuple[dict, dict]:
+        return (
+            {"present": True, "cli_failed": False, "error_count": 0, "warning_count": 0, "violations": []},
+            {"present": True, "cli_failed": False, "error_count": 0, "warning_count": 0, "unconnected_count": 0, "violations": [], "unconnected_items": []},
+        )
+
+    def test_replacement_advisory_mass_stall_with_unlocked_refs(self) -> None:
+        erc, drc = self._empty_reports()
+        contract = {
+            "net_to_class": {f"SIG_{i}": "LOGIC" for i in range(1, 6)},
+            "components": [
+                {"ref": "U1", "locked": False, "pins": {str(i): f"SIG_{i}" for i in range(1, 6)}},
+                {"ref": "R1", "locked": False, "pins": {"1": "SIG_1", "2": "SIG_2"}},
+                {"ref": "J1", "locked": True, "pins": {"1": "SIG_3"}},
+            ],
+        }
+        conn = {
+            "incomplete_nets": [
+                {"net": f"SIG_{i}", "islands_count": 2, "min_gap_mm": 3.0, "islands": [{"anchor_mm": [10.0, 10.0]}]}
+                for i in range(1, 6)
+            ],
+            "unfilled_pour_zones": [],
+            "same_layer_shorts": [],
+        }
+        sugs = build_repair_suggestions(
+            deep_validation=None, erc_report=erc, drc_report=drc, connectivity=conn,
+            diy_errors=[], si_report=None, fab_mode="jlcpcb-4l-highspeed",
+            routing_stage={"astar": {"failed_connections": [], "diff_pairs": []}}, contract=contract,
+        )
+        rep_sugs = [s for s in sugs if s.get("code") == "REOPTIMIZE_PLACEMENT"]
+        self.assertEqual(len(rep_sugs), 1, msg=sugs)
+        self.assertIn("U1", rep_sugs[0]["target"])
+        self.assertIn("--reoptimize-placement", rep_sugs[0]["suggested_action"])
+
+    def test_replacement_advisory_diff_pair_failure(self) -> None:
+        erc, drc = self._empty_reports()
+        contract = {
+            "net_to_class": {"ETH_RX_P": "ETH_DIFF", "ETH_RX_N": "ETH_DIFF"},
+            "components": [
+                {"ref": "U_PHY", "locked": False, "pins": {"1": "ETH_RX_P", "2": "ETH_RX_N"}},
+                {"ref": "J_RJ45", "locked": True, "pins": {"1": "ETH_RX_P", "2": "ETH_RX_N"}},
+            ],
+        }
+        conn = {
+            "incomplete_nets": [
+                {"net": "ETH_RX_P", "islands_count": 2, "min_gap_mm": 5.0, "islands": [{"anchor_mm": [20.0, 20.0]}]},
+            ],
+            "unfilled_pour_zones": [],
+            "same_layer_shorts": [],
+        }
+        sugs = build_repair_suggestions(
+            deep_validation=None, erc_report=erc, drc_report=drc, connectivity=conn,
+            diy_errors=[], si_report=None, fab_mode="jlcpcb-4l-highspeed",
+            routing_stage={"astar": {"failed_connections": [{"net": "ETH_RX_P"}], "diff_pairs": [{"pair": "ETH_RX", "p_net": "ETH_RX_P", "n_net": "ETH_RX_N", "routed": False}]}},
+            contract=contract,
+        )
+        rep_sugs = [s for s in sugs if s.get("code") == "REOPTIMIZE_PLACEMENT"]
+        self.assertEqual(len(rep_sugs), 1, msg=sugs)
+        self.assertIn("U_PHY", rep_sugs[0]["target"])
+
+    def test_replacement_advisory_all_locked_emits_locked_congestion(self) -> None:
+        erc, drc = self._empty_reports()
+        contract = {
+            "net_to_class": {f"N_{i}": "LOGIC" for i in range(1, 6)},
+            "components": [
+                {"ref": "U1", "locked": True, "pins": {str(i): f"N_{i}" for i in range(1, 6)}},
+                {"ref": "J1", "locked": True, "pins": {"1": "N_1"}},
+            ],
+        }
+        conn = {
+            "incomplete_nets": [
+                {"net": f"N_{i}", "islands_count": 2, "min_gap_mm": 4.0, "islands": [{"anchor_mm": [15.0, 15.0]}]}
+                for i in range(1, 6)
+            ],
+            "unfilled_pour_zones": [],
+            "same_layer_shorts": [],
+        }
+        sugs = build_repair_suggestions(
+            deep_validation=None, erc_report=erc, drc_report=drc, connectivity=conn,
+            diy_errors=[], si_report=None, fab_mode="jlcpcb-4l-highspeed",
+            routing_stage={"astar": {"failed_connections": [], "diff_pairs": []}}, contract=contract,
+        )
+        locked_sugs = [s for s in sugs if s.get("code") == "PLACEMENT_LOCKED_CONGESTION"]
+        self.assertEqual(len(locked_sugs), 1, msg=sugs)
+        self.assertEqual([s for s in sugs if s.get("code") == "REOPTIMIZE_PLACEMENT"], [])
+        self.assertIn("U1", locked_sugs[0]["target"])
+
+    def test_replacement_advisory_not_triggered_on_small_stall_or_unfilled_pour(self) -> None:
+        erc, drc = self._empty_reports()
+        contract = {
+            "net_to_class": {f"N_{i}": "LOGIC" for i in range(1, 6)},
+            "components": [
+                {"ref": "U1", "locked": False, "pins": {str(i): f"N_{i}" for i in range(1, 6)}},
+            ],
+        }
+        small_conn = {
+            "incomplete_nets": [
+                {"net": f"N_{i}", "islands_count": 2, "min_gap_mm": 2.0, "islands": [{"anchor_mm": [10.0, 10.0]}]}
+                for i in range(1, 5)
+            ],
+            "unfilled_pour_zones": [],
+            "same_layer_shorts": [],
+        }
+        sugs_small = build_repair_suggestions(
+            deep_validation=None, erc_report=erc, drc_report=drc, connectivity=small_conn,
+            diy_errors=[], si_report=None, fab_mode="jlcpcb-2l",
+            routing_stage={"astar": {"failed_connections": [], "diff_pairs": []}}, contract=contract,
+        )
+        self.assertEqual(
+            [s for s in sugs_small if s.get("code") in ("REOPTIMIZE_PLACEMENT", "PLACEMENT_LOCKED_CONGESTION")],
+            [],
+        )
+
+        pour_conn = {
+            "incomplete_nets": [
+                {"net": f"N_{i}", "islands_count": 2, "min_gap_mm": 2.0, "islands": [{"anchor_mm": [10.0, 10.0]}]}
+                for i in range(1, 6)
+            ],
+            "unfilled_pour_zones": [{"net": f"N_{i}", "layer": "In1.Cu"} for i in range(1, 6)],
+            "same_layer_shorts": [],
+        }
+        sugs_pour = build_repair_suggestions(
+            deep_validation=None, erc_report=erc, drc_report=drc, connectivity=pour_conn,
+            diy_errors=[], si_report=None, fab_mode="jlcpcb-4l-highspeed",
+            routing_stage={"astar": {"failed_connections": [{"net": f"N_{i}"} for i in range(1, 6)], "diff_pairs": []}},
+            contract=contract,
+        )
+        self.assertEqual(
+            [s for s in sugs_pour if s.get("code") in ("REOPTIMIZE_PLACEMENT", "PLACEMENT_LOCKED_CONGESTION")],
+            [],
+        )
 
 
 if __name__ == "__main__":

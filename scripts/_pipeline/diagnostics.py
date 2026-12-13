@@ -259,6 +259,130 @@ def evaluate_iron_laws(
     }
 
 
+def _build_replacement_advisory_suggestion(
+    *,
+    connectivity: dict[str, Any],
+    routing_stage: dict[str, Any] | None,
+    contract: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Emit structured re-placement diagnostics when >=5 nets stall or diff-pairs fail."""
+    if not isinstance(contract, dict) or not (contract.get("components") or ()):
+        return None
+
+    unfilled_nets = {
+        str(z["net"])
+        for z in (connectivity.get("unfilled_pour_zones") or ())
+        if isinstance(z, dict) and z.get("net")
+    }
+    stalled_nets: set[str] = set()
+    for net_info in connectivity.get("incomplete_nets") or ():
+        net = str((net_info or {}).get("net") or "").strip()
+        if net and net not in unfilled_nets:
+            stalled_nets.add(net)
+
+    astar_meta = routing_stage.get("astar") if isinstance(routing_stage, dict) else None
+    if isinstance(astar_meta, dict):
+        for fc in astar_meta.get("failed_connections") or ():
+            net = str((fc or {}).get("net") or "").strip()
+            if net and net not in unfilled_nets:
+                stalled_nets.add(net)
+
+    diff_classes = {"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"}
+    net_to_class = dict(contract.get("net_to_class") or {})
+    if not net_to_class and isinstance(contract.get("netclasses"), dict):
+        for nc_name, nets in contract["netclasses"].items():
+            for n in nets or ():
+                net_to_class[str(n)] = str(nc_name)
+
+    failed_diff_nets: set[str] = {
+        n for n in stalled_nets if str(net_to_class.get(n) or "").upper() in diff_classes
+    }
+    if isinstance(astar_meta, dict):
+        for entry in astar_meta.get("diff_pairs") or ():
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "").lower()
+            if entry.get("routed") is False or status in ("failed", "partial"):
+                p_net = str(entry.get("p_net") or "").strip()
+                n_net = str(entry.get("n_net") or "").strip()
+                pair_name = str(entry.get("pair") or "").strip()
+                if p_net:
+                    failed_diff_nets.add(p_net)
+                if n_net:
+                    failed_diff_nets.add(n_net)
+                if not p_net and not n_net and pair_name:
+                    failed_diff_nets.add(pair_name)
+
+    if len(stalled_nets) < 5 and not failed_diff_nets:
+        return None
+
+    trigger_nets = stalled_nets | failed_diff_nets
+    unlocked_hits: list[tuple[int, str]] = []
+    locked_hits: list[tuple[int, str]] = []
+    for comp in contract.get("components") or ():
+        if not isinstance(comp, dict):
+            continue
+        ref = str(comp.get("ref") or "").strip()
+        if not ref:
+            continue
+        pins = comp.get("pins") or {}
+        hits = sum(1 for n in pins.values() if str(n or "").strip() in trigger_nets)
+        if hits <= 0:
+            continue
+        if bool(comp.get("locked", False)):
+            locked_hits.append((hits, ref))
+        else:
+            unlocked_hits.append((hits, ref))
+
+    if not unlocked_hits and not locked_hits:
+        return None
+
+    unlocked_refs = [ref for _, ref in sorted(unlocked_hits, key=lambda x: (-x[0], x[1]))]
+    locked_refs = [ref for _, ref in sorted(locked_hits, key=lambda x: (-x[0], x[1]))]
+
+    reasons: list[str] = []
+    if len(stalled_nets) >= 5:
+        reasons.append(f"{len(stalled_nets)} incomplete non-pour net(s)")
+    if failed_diff_nets:
+        reasons.append(f"failed differential-pair net(s) ({', '.join(sorted(failed_diff_nets)[:6])})")
+    trigger_summary = " and ".join(reasons)
+
+    if unlocked_refs:
+        locked_note = f" (adjacent locked refs: {', '.join(locked_refs[:6])})" if locked_refs else ""
+        return {
+            "priority": "high",
+            "source": "placement",
+            "code": "REOPTIMIZE_PLACEMENT",
+            "at_mm": None,
+            "target": ", ".join(unlocked_refs[:6]),
+            "message": (
+                f"Routing stalled with {trigger_summary}; congested unlocked component(s): "
+                f"{', '.join(unlocked_refs[:6])}{locked_note}."
+            ),
+            "suggested_action": (
+                "Inspect reports/preview_pcb_top.png, adjust IC orientation / placement.groups / component spacing "
+                f"around {', '.join(unlocked_refs[:6])}, and re-run run_pipeline.py with --reoptimize-placement "
+                "(or try a different --seed)."
+            ),
+        }
+
+    return {
+        "priority": "high",
+        "source": "placement",
+        "code": "PLACEMENT_LOCKED_CONGESTION",
+        "at_mm": None,
+        "target": ", ".join(locked_refs[:6]),
+        "message": (
+            f"Routing stalled with {trigger_summary}, and all congested component(s) "
+            f"({', '.join(locked_refs[:6])}) have locked=true."
+        ),
+        "suggested_action": (
+            "Inspect reports/preview_pcb_top.png, unlock/rotate/reposition those components in design.json, "
+            "enlarge the board outline, or pin-swap swappable GPIOs before re-running run_pipeline.py."
+        ),
+    }
+
+
 def build_repair_suggestions(
     *,
     deep_validation: dict[str, Any] | None,
@@ -270,6 +394,8 @@ def build_repair_suggestions(
     fab_mode: str,
     freerouting_skipped: bool = False,
     board_origin_mm: list[float] | tuple[float, float] | None = None,
+    routing_stage: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
     suggestions: list[dict[str, Any]] = []
@@ -509,6 +635,14 @@ def build_repair_suggestions(
                     "suggested_action": "Keep differential pair on a single reference layer or add a justified waiver.",
                 }
             )
+
+    replacement_sug = _build_replacement_advisory_suggestion(
+        connectivity=connectivity,
+        routing_stage=routing_stage,
+        contract=contract,
+    )
+    if replacement_sug is not None:
+        suggestions.append(replacement_sug)
 
     if board_origin_mm is not None and len(board_origin_mm) >= 2:
         try:

@@ -21,7 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from scripts import _sexp, calc_impedance, kicad_gate, route_freerouting, run_pipeline  # noqa: E402
+from scripts import _kicad_env, _sexp, calc_impedance, kicad_gate, route_freerouting, run_pipeline  # noqa: E402
 from scripts._eco.forward import run_forward_eco  # noqa: E402
 from scripts._pipeline.fab_pack import build_fab_pack, generate_jlcpcb_cpl  # noqa: E402
 from scripts._routing.common import extract_routing_context  # noqa: E402
@@ -80,7 +80,7 @@ class TestV030Step3HybridEcoFab(unittest.TestCase):
                 encoding="utf-8",
             )
             base_pcb = (
-                '(kicad_pcb (version 20241229) (generator "pcbnew") (generator_version "9.0")\n'
+                '(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")\n'
                 '  (general (thickness 1.6))\n'
                 '  (paper "A4")\n'
                 '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (39 "F.CrtYd" user))\n'
@@ -101,7 +101,8 @@ class TestV030Step3HybridEcoFab(unittest.TestCase):
                 pcb.write_text(base_pcb.format(SEG=seg_sexp), encoding="utf-8")
                 drc_json = tdir / "drc.json"
                 drc_json.unlink(missing_ok=True)
-                subprocess.run([cli, "pcb", "drc", "--format", "json", "-o", str(drc_json), str(pcb)], check=False, capture_output=True)
+                proc = subprocess.run([cli, "pcb", "drc", "--format", "json", "-o", str(drc_json), str(pcb)], check=False, capture_output=True, text=True)
+                self.assertTrue(drc_json.is_file(), msg=f"kicad-cli pcb drc failed (exit {proc.returncode}): {proc.stderr or proc.stdout}")
                 data = json.loads(drc_json.read_text(encoding="utf-8"))
                 viols = data.get("violations") or []
                 self.assertEqual([v for v in viols if "error" in str(v.get("type", "")).lower()], [])
@@ -360,11 +361,20 @@ class TestV030Step3HybridEcoFab(unittest.TestCase):
                 no_kicad_lib=True,
             )
             prev_on = rep_on["stages"]["preview"]
-            self.assertEqual(prev_on["status"], "passed", msg=json.dumps(prev_on, indent=2))
-            self.assertTrue(Path(prev_on["pcb_top_png"]).is_file())
-            self.assertTrue(Path(prev_on["pcb_bottom_png"]).is_file())
-            self.assertTrue(Path(prev_on["sch_svg"]).is_file())
-            self.assertEqual(rep_on["previews"]["pcb_top_png"], prev_on["pcb_top_png"])
+            kicad_ver = _kicad_env.detect_kicad_version(cli)
+            if kicad_ver is not None and kicad_ver[0] < 9:
+                # KiCad 8.0 kicad-cli lacks `pcb render`; schematic SVG preview still succeeds.
+                self.assertIn(prev_on["status"], ("passed", "partial"), msg=json.dumps(prev_on, indent=2))
+                self.assertTrue(Path(prev_on["sch_svg"]).is_file())
+                if prev_on["status"] == "passed":
+                    self.assertTrue(Path(prev_on["pcb_top_png"]).is_file())
+                    self.assertTrue(Path(prev_on["pcb_bottom_png"]).is_file())
+            else:
+                self.assertEqual(prev_on["status"], "passed", msg=json.dumps(prev_on, indent=2))
+                self.assertTrue(Path(prev_on["pcb_top_png"]).is_file())
+                self.assertTrue(Path(prev_on["pcb_bottom_png"]).is_file())
+                self.assertTrue(Path(prev_on["sch_svg"]).is_file())
+                self.assertEqual(rep_on["previews"]["pcb_top_png"], prev_on["pcb_top_png"])
 
             # With --skip-preview: skipped cleanly
             b_off = tdir / "build_off"

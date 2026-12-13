@@ -706,6 +706,11 @@ def update_kicad_pro_netclasses(
         default_entry: dict[str, Any] = {"name": "Default"}
         raw_classes.insert(0, default_entry)
         by_name["Default"] = default_entry
+    if "DEFAULT" in netclass_settings:
+        def_cfg = netclass_settings["DEFAULT"]
+        for field in ("track_width", "clearance"):
+            if field in def_cfg:
+                by_name["Default"][field] = round(float(def_cfg[field]), 4)
 
     for nc_name, cfg in netclass_settings.items():
         target = by_name.get(nc_name)

@@ -106,6 +106,7 @@ When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.jso
 - **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`).
 - **`repair_suggestions`**: Read exact `[x, y]` coordinates and suggested actions:
   - Adjust `placement.groups`, `locked`, `routes`, `buses` (`corridor_offset_mm`, `free_bridge_refs`), or `JMP*` in `design.json`.
+  - When `REOPTIMIZE_PLACEMENT` or `PLACEMENT_LOCKED_CONGESTION` appears (`>= 5` incomplete non-pour nets or failed differential pairs), inspect `reports/preview_pcb_top.png`, adjust component orientation/groups/spacing (or unlock/pin-swap locked parts), and re-run with `--reoptimize-placement`.
   - If `unfilled_pour_zones` blocks connectivity, ensure KiCad headless `pcbnew` refill succeeded (or ask user to press `B` in KiCad GUI).
   - Add justified waivers (`rule_id`, optional `target`, non-empty `reason`) in `design.json` `verification.waivers` when physically warranted.
 - Re-run `run_pipeline.py` — Forward ECO updates only the changed items without wiping existing layout or routing.
