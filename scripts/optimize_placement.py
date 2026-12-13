@@ -21,6 +21,7 @@ if __package__ == "scripts":
         MODE_WEIGHTS,
         IncrementalEvaluator,
         IncrementalPlacementEvaluator,
+        PlacementHyperParams,
         _DEFAULT_EMPTY_HALF_EXTENT_MM,
         _OUTLINE_CHAIN_TOL_MM,
         _PAD_FALLBACK_MARGIN_MM,
@@ -85,6 +86,7 @@ else:
         MODE_WEIGHTS,
         IncrementalEvaluator,
         IncrementalPlacementEvaluator,
+        PlacementHyperParams,
         _DEFAULT_EMPTY_HALF_EXTENT_MM,
         _OUTLINE_CHAIN_TOL_MM,
         _PAD_FALLBACK_MARGIN_MM,
@@ -411,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     if problem.get("unresolved_group_refs"):
         print(f"[INFO] Unresolved proximity group ref(s): {', '.join(problem['unresolved_group_refs'])}")
     if deltas:
-        print("Top suggested component moves/rotations (apply via KiCad MCP or Python generator):")
+        print("Top suggested component moves/rotations (apply via Python generator or KiCad GUI + reverse ECO):")
         for d in deltas[:10]:
             print(f"  - {d['ref']}: {d['from']} -> {d['to']} (shift {d['move_mm']} mm, dRot {d['rot_delta_deg']} deg)")
 

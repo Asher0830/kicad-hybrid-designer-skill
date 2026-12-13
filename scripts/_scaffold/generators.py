@@ -14,10 +14,10 @@ from typing import Any
 
 try:
     from .._kicad_env import kicad_format_profile
-    from .._sexp import QuotedStr, dump_sexp, parse_sexp
+    from .._sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp, parse_xy
 except ImportError:
     from _kicad_env import kicad_format_profile
-    from _sexp import QuotedStr, dump_sexp, parse_sexp
+    from _sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp, parse_xy
 
 from .contract import (
     CANONICAL_NETCLASSES,
@@ -49,6 +49,29 @@ def _build_pcb_setup_node(tenting_style: str) -> list[Any]:
     elif tenting_style == "k9":
         setup.append(["tenting", "front", "back"])
     return setup
+
+
+def _min_smd_pitch_from_fp_ast(fp_ast: list) -> float | None:
+    """Return minimum center-to-center distance between SMD pads in a footprint AST."""
+    pts: list[tuple[float, float]] = []
+    for pad in find_all_sub(fp_ast, "pad"):
+        ptype = str(pad[2]).strip().lower() if len(pad) >= 3 else ""
+        if ptype != "smd":
+            continue
+        xy = parse_xy(find_sub(pad, "at"))
+        if xy is not None:
+            pts.append(xy)
+    if len(pts) < 2:
+        return None
+    best = float("inf")
+    for i in range(len(pts)):
+        ax, ay = pts[i]
+        for j in range(i + 1, len(pts)):
+            bx, by = pts[j]
+            d = math.hypot(bx - ax, by - ay)
+            if d > 1e-4 and d < best:
+                best = d
+    return round(best, 4) if math.isfinite(best) else None
 
 
 def _build_layers_node(layer_count: int) -> list:
@@ -156,6 +179,7 @@ def build_kicad_pcb(
             ]
         )
 
+    min_board_smd_pitch: float | None = None
     for comp in contract["components"]:
         fp_spec = comp["footprint"]
         comp_pins = (
@@ -166,6 +190,9 @@ def build_kicad_pcb(
         base_ast = _load_lib_ast(fp_spec)
         if base_ast is None:
             base_ast = build_parametric_footprint_ast(fp_spec, comp_pins)
+        fp_pitch = _min_smd_pitch_from_fp_ast(base_ast)
+        if fp_pitch is not None and (min_board_smd_pitch is None or fp_pitch < min_board_smd_pitch):
+            min_board_smd_pitch = fp_pitch
         pcb.append(
             adapt_footprint_ast(
                 base_ast,
@@ -239,7 +266,16 @@ def build_kicad_pcb(
         ]
         pcb.append(zone_node)
 
+    fab_mode = str((contract.get("fab") or {}).get("mode") or "").lower()
+    is_fine_4l_hs = (
+        int(board.get("layers", 2)) >= 4
+        and fab_mode == "jlcpcb-4l-highspeed"
+        and min_board_smd_pitch is not None
+        and min_board_smd_pitch <= 0.50 + 1e-6
+    )
     for pour in contract.get("pours", []):
+        if is_fine_4l_hs and pour["layer"] == "F.Cu" and not bool(pour.get("force", False)):
+            continue
         pnet = pour["net"]
         pnet_id = net_to_id.get(pnet, 0)
         ppts: list[Any] = ["pts"]

@@ -1426,13 +1426,19 @@ def extract_pcb_pours(root: list, nets: dict[int, str]) -> list[tuple[int, dict[
             continue
         net_sub = find_sub(item, "net")
         net_id = 0
+        str_net_name = ""
         if net_sub and len(net_sub) >= 2:
             try:
                 net_id = int(net_sub[1])
             except (TypeError, ValueError):
+                str_net_name = str(net_sub[1]).strip()
                 net_id = 0
         net_name_sub = find_sub(item, "net_name")
-        net_name = str(net_name_sub[1]) if (net_name_sub and len(net_name_sub) >= 2) else nets.get(net_id, "")
+        net_name = (
+            str(net_name_sub[1])
+            if (net_name_sub and len(net_name_sub) >= 2)
+            else (str_net_name or nets.get(net_id, ""))
+        )
         layer_sub = find_sub(item, "layer")
         layer = str(layer_sub[1]) if (layer_sub and len(layer_sub) >= 2) else ""
         if not layer:

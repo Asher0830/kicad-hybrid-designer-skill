@@ -137,6 +137,7 @@
           "ref": {
             "type": "string",
             "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
             "description": "Unique reference designator (e.g., U1, R1)."
           },
           "value": {
@@ -321,7 +322,8 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
               },
               "value": {
                 "type": [
@@ -626,6 +628,11 @@
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 0.5
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Force-emit this pour even on fine-pitch 4-layer F.Cu boards."
           },
           "points_mm": {
             "type": [

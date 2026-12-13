@@ -23,7 +23,7 @@ A board reaches `"status": "passed"` (`"all_passed": true`) in `reports/pipeline
 
 `scaffold_kicad.py` automatically scans local KiCad `.kicad_sym` libraries to embed real single-unit symbols and insert `power:PWR_FLAG` on undriven `power_in` rails. However, when:
 - Local KiCad symbol libraries are absent (`--no-kicad-lib` or headless CI without KiCad installed), or
-- A symbol is multi-unit (`unit > 1`, e.g., dual op-amps or segmented MCUs, planned for `v0.3.0`),
+- A symbol is multi-unit (`unit > 1`, e.g., dual op-amps or segmented MCUs; use Scenario B `import_schematic.py --preserve-sch` for existing multi-unit schematics, or dedicated bank-splitting symbol importers planned for `v0.4.1`),
 
 `scaffold_kicad.py` gracefully falls back to generic rectangular box symbols whose pins are typed `passive`.
 - Any fallback is recorded in `pipeline_report.json` under `iron_laws.erc_zero_errors.symbol_fallbacks`.
@@ -63,6 +63,16 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `demo/reference_es
 - Compared to the 10-seed random median, `optimize_placement.py` reduced wirelength by **45.5%** (`1258.8 → 686.5 mm`), cut rat's-nest crossings from **33 → 1** (`-97.0%`), halved single-sided unroutable jumpers (`21 → 11`), and eliminated all `12` placement-induced DRC errors in **1.02 s**.
 - Compared to a careful human baseline (`692.6 mm`, `2` crossings), the optimizer slightly improved both HPWL and crossings while keeping `0` overlaps and `0` DRC errors. Note that the remaining `10–11` unrouted edges in the naive planar grid router reflect physical single-layer `+5V`/`GND` star congestion (where `1.85 mm` power traces + `0.65 mm` DIY clearance require explicit `free_bridge_refs`, `JMP*` jumpers, or a 2-layer board).
 
+### C. 4-Layer High-Speed Reference Board (`jlcpcb-4l-highspeed`, `v0.4.0`)
+
+Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer reference design (`43` components, `0.50 mm` fine-pitch QFN/LQFP packages, `3` impedance-controlled differential pairs) running **built-in Pure-Python A\* (`--routing-strategy astar`)** with zero external Java/FreeRouting or MCP dependencies on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`**:
+- **Total End-to-End Pipeline Runtime**: **`61.6 s`**
+- **Iron Law #1 (ERC)**: `0` errors
+- **Iron Law #2 (Routed)**: `drc_unconnected_count = 0`, `ast_incomplete_nets = 0`, `same_layer_shorts = 0`
+- **Iron Law #3 (DRC)**: `0` errors against `high_speed_4layer.kicad_dru`
+- **Iron Law #4 (SI/EMC)**: `0` errors, `0` warnings
+- **Differential Pairs & Topology**: `ETH_RX` skew `0.258 mm` (`<= 1.5 mm`), `ETH_TX` skew `0.165 mm` (`<= 1.5 mm`), `USB_D` skew `0.000 mm` (`<= 1.0 mm`) via alternate-layer `B.Cu` coupled routing with `9` GND return stitching vias (`399` segments, `109` vias)
+
 ---
 
 ## 4. Honest Failure Modes & `--lock` / Manual Intervention Cases
@@ -77,13 +87,13 @@ Automated scripts cannot solve every physical layout constraint silently. Below 
    - *Intervention*: Swap MCU GPIO pin assignments in `design.json` to match header order, route signals under `10.16 mm` axial resistors (`free_bridge_refs`), add explicit `JMP*` wire bridges, or switch `board.layers` to `2`.
 3. **Unfilled Declarative Copper Pours (`pours` vs `filled_polygon`)**
    - *Failure*: `scaffold_kicad.py` and `sync_eco.py` emit declarative `(zone ...)` pour boundaries without precomputing KiCad's thermal-spoke `filled_polygon` geometry. If a net (`GND`) relies solely on a copper pour for connectivity, `kicad-cli pcb drc` and `connectivity.py` will report `unconnected_items` until zones are filled.
-   - *Intervention*: Run KiCad MCP `refill_zones` (if connected) or open the board in KiCad PCB Editor and press **`B`** to refill copper zones before running `kicad_gate.py` / `run_pipeline.py` export.
+   - *Intervention*: Run `run_pipeline.py` (which executes headless `pcbnew.ZONE_FILLER` / `kicad-cli pcb drc --refill-all-zones` automatically) or open the board in KiCad PCB Editor and press **`B`** to refill copper zones before running `kicad_gate.py`.
 
 ---
 
-## 5. Scope Guardrails (`v0.2.3`)
+## 5. Scope Guardrails (`v0.4.0`)
 
-Out of scope for `v0.2.3`: SPICE simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA fanout, panelization (use KiKit / KiBot), and multi-unit `.kicad_sym` expansion (planned for `v0.3.0`).
+Out of scope for `v0.4.0`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (audit existing `.kicad_pcb` files only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and from-scratch multi-unit `.kicad_sym` generation (use Scenario B `import_schematic.py --preserve-sch` for existing schematics; dedicated multi-unit symbol bank splitting is planned for `v0.4.1`).
 
 ---
 

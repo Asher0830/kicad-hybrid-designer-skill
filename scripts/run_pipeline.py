@@ -34,13 +34,13 @@ if __package__ == "scripts":
         parse_drc_report,
         parse_erc_report,
     )
-    from ._routing.astar import route_pcb_astar
-    from ._routing.common import RoutingRules, is_item_locked
+    from ._routing.astar import detect_exposed_pad, route_pcb_astar
+    from ._routing.common import RoutingRules, extract_routing_context, is_item_locked
     from ._routing.corridor import route_corridors_on_ast
     from ._routing.polish import polish_pcb_ast
     from ._routing.specctra import export_pcb_to_dsn
     from ._scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
-    from ._sexp import dump_sexp, find_sub, parse_sexp
+    from ._sexp import dump_sexp, find_sub, is_gnd_name, parse_sexp
 else:
     import audit_si_emc
     import calc_impedance
@@ -57,13 +57,13 @@ else:
         parse_drc_report,
         parse_erc_report,
     )
-    from _routing.astar import route_pcb_astar
-    from _routing.common import RoutingRules, is_item_locked
+    from _routing.astar import detect_exposed_pad, route_pcb_astar
+    from _routing.common import RoutingRules, extract_routing_context, is_item_locked
     from _routing.corridor import route_corridors_on_ast
     from _routing.polish import polish_pcb_ast
     from _routing.specctra import export_pcb_to_dsn
     from _scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
-    from _sexp import dump_sexp, find_sub, parse_sexp
+    from _sexp import dump_sexp, find_sub, is_gnd_name, parse_sexp
 
 VALID_MODES = (
     "diy-water-wash",
@@ -99,6 +99,83 @@ def _effective_contract_for_fab(contract: dict[str, Any], fab_mode: str) -> dict
         out["fab"] = fab
     fab["mode"] = fab_mode
     return out
+
+
+def _resolve_auto_routing_strategy(
+    raw_strategy: str,
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    pcb_root: list,
+) -> tuple[str, bool]:
+    """Lock 'auto' strategy to built-in 'astar' on >=4-layer high-speed/fine-pitch/diff-pair boards."""
+    if raw_strategy != "auto":
+        return raw_strategy, False
+    board = eff_contract.get("board") if isinstance(eff_contract.get("board"), dict) else {}
+    if int(board.get("layers", 2) or 2) < 4:
+        return "auto", False
+    if fab_mode in ("jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed"):
+        return "astar", True
+    netclasses = eff_contract.get("netclasses") if isinstance(eff_contract.get("netclasses"), dict) else {}
+    if any(netclasses.get(k) for k in ("DIFF_PAIR", "USB_DIFF", "ETH_DIFF", "HS_CLK", "RF_50")):
+        return "astar", True
+    ctx = extract_routing_context(pcb_root)
+    pads_by_ref: dict[str, list[dict[str, Any]]] = {}
+    for p in ctx["pads"]:
+        pads_by_ref.setdefault(str(p.get("ref") or ""), []).append(p)
+    for fp in ctx["footprints"]:
+        fp_copy = dict(fp)
+        fp_copy["pads"] = pads_by_ref.get(str(fp.get("ref") or ""), [])
+        ep_res = detect_exposed_pad(fp_copy)
+        if ep_res.get("min_pitch_mm") is not None and float(ep_res["min_pitch_mm"]) <= 0.50 + 1e-6:
+            return "astar", True
+    return "auto", False
+
+
+def _compute_freerouting_advisory(
+    eff_contract: dict[str, Any],
+    routing_stage: dict[str, Any] | None,
+    connectivity: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Recommend FreeRouting only for dense low-speed boards (>=80 nets) or >=5 residual low-speed nets."""
+    crit_classes = frozenset({"POWER", "RF_50", "HS_CLK", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF", "SPI"})
+    net_to_class = eff_contract.get("net_to_class") or {}
+    net_pin_hits: dict[str, int] = {}
+    for comp in eff_contract.get("components") or ():
+        for n in (comp.get("pins") or {}).values():
+            nname = str(n or "").strip()
+            if nname:
+                net_pin_hits[nname] = net_pin_hits.get(nname, 0) + 1
+    low_speed_nets = {
+        n for n, cnt in net_pin_hits.items()
+        if cnt >= 2 and (not is_gnd_name(n)) and str(net_to_class.get(n) or "").upper() not in crit_classes
+    }
+    residual_nets: set[str] = set()
+    astar_meta = (routing_stage or {}).get("astar") if isinstance(routing_stage, dict) else None
+    if isinstance(astar_meta, dict):
+        for fc in astar_meta.get("failed_connections") or ():
+            fn = str(fc.get("net") or "").strip()
+            if fn and fn in low_speed_nets:
+                residual_nets.add(fn)
+    if isinstance(connectivity, dict):
+        for item in connectivity.get("incomplete_nets") or ():
+            fn = str(item.get("net") or "").strip()
+            if fn and fn in low_speed_nets:
+                residual_nets.add(fn)
+    ls_count = len(low_speed_nets)
+    res_count = len(residual_nets)
+    recommend = ls_count >= 80 or res_count >= 5
+    reasons: list[str] = []
+    if ls_count >= 80:
+        reasons.append(f"Low-speed multi-pin nets={ls_count} (>= 80 threshold)")
+    if res_count >= 5:
+        reasons.append(f"Residual incomplete low-speed nets={res_count} (>= 5 threshold)")
+    return {
+        "recommend_freerouting": recommend,
+        "ask_user_first": True,
+        "low_speed_net_count": ls_count,
+        "residual_low_speed_count": res_count,
+        "reason": "; ".join(reasons) if reasons else "A* threshold not exceeded; pure-Python A* is default.",
+    }
 
 
 def _sync_pro_and_dru(
@@ -432,7 +509,8 @@ def _stage_preflight(
     empty_drc = {"present": False, "error_count": 0, "warning_count": 0, "unconnected_count": 0, "violations": [], "unconnected_items": []}
     empty_conn = {"checked_nets": 0, "fully_connected_nets": 0, "incomplete_nets": [], "unfilled_pour_zones": [], "same_layer_shorts": [], "all_connected": False}
     suggestions = build_repair_suggestions(
-        deep_validation=deep_res, erc_report=empty_erc, drc_report=empty_drc, connectivity=empty_conn, diy_errors=[], si_report=None, fab_mode=fab_mode
+        deep_validation=deep_res, erc_report=empty_erc, drc_report=empty_drc, connectivity=empty_conn, diy_errors=[], si_report=None, fab_mode=fab_mode,
+        board_origin_mm=eff_contract["board"]["origin_mm"],
     )
     payload = {
         "schema_version": "1.0",
@@ -636,7 +714,7 @@ def _execute_freerouting_step(
     eff_max_passes = (
         raw_fr_max_passes
         if raw_fr_max_passes is not None
-        else (15 if eff_strategy == "hybrid" else int(fr_cfg.get("max_passes", 20)))
+        else (25 if eff_strategy == "hybrid" else int(fr_cfg.get("max_passes", 25)))
     )
     fr_timeout_sec = float(fr_cfg.get("timeout_sec", 300.0))
     fr_cli_profile = str(fr_cfg.get("cli_profile", "auto"))
@@ -777,6 +855,9 @@ def _stage_route(
         return routing_stage, freerouting_skipped
 
     pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    eff_strategy, resolved_from_auto = _resolve_auto_routing_strategy(eff_strategy, eff_contract, fab_mode, pcb_root)
+    routing_stage["strategy"] = eff_strategy
+    routing_stage["resolved_from_auto"] = resolved_from_auto
     rules = RoutingRules.from_sources(
         pcb_path, dru_path=dru_path if dru_path.is_file() else None, pro_path=pro_path if pro_path.is_file() else None, contract=eff_contract
     )
@@ -1029,6 +1110,7 @@ def _stage_export(
 def _finalize_pipeline_report(
     *,
     contract: dict[str, Any],
+    eff_contract: dict[str, Any] | None = None,
     fab_mode: str,
     spec_path: Path,
     out_dir: Path,
@@ -1049,6 +1131,9 @@ def _finalize_pipeline_report(
     skip_kicad_cli: bool,
     t0: float,
 ) -> tuple[int, dict[str, Any]]:
+    fr_adv = _compute_freerouting_advisory(eff_contract or contract, stages.get("routing"), v_res.get("connectivity"))
+    if isinstance(stages.get("routing"), dict):
+        stages["routing"]["freerouting_advisory"] = fr_adv
     payload: dict[str, Any] = {
         "schema_version": "1.0", "project": contract["project"], "project_stem": contract["project_stem"], "mode": fab_mode,
         "spec": str(spec_path), "out_dir": str(out_dir),
@@ -1059,6 +1144,7 @@ def _finalize_pipeline_report(
             "sch_svg": preview_stage.get("sch_svg"),
         },
         "stages": stages, "iron_laws": iron_laws,
+        "freerouting_advisory": fr_adv,
         "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
     }
@@ -1153,7 +1239,7 @@ def run_pipeline(
     repair_suggestions = build_repair_suggestions(
         deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
         connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
-        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped,
+        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
     )
     stages["verification"] = {
         "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],
@@ -1174,7 +1260,7 @@ def run_pipeline(
     )
     stages["preview"] = preview_stage
     return _finalize_pipeline_report(
-        contract=contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
+        contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
         pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, final_report_path=final_report_path,
         stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
         repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,

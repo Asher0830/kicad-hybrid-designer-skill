@@ -20,9 +20,6 @@ gerbers/
 *-backups/
 _tmp*/
 
-# Local MCP client config (keep .mcp.json.example tracked)
-.mcp.json
-
 # OS / Editor
 .DS_Store
 Thumbs.db

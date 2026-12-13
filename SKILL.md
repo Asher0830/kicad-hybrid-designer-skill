@@ -9,7 +9,7 @@ description: >-
 
 # Hybrid KiCad Designer (`kicad-hybrid-designer`)
 
-A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining **Python stdlib deterministic engines** + **Silently Detected Optional KiCad MCP (`mixelpixx/KiCAD-MCP-Server`)** + **`kicad-cli` + Static SI/EMC Audit**.
+A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining **Pure Python stdlib deterministic engines** + **`kicad-cli` & headless `pcbnew` + Static SI/EMC Audit**.
 
 > All `python ./scripts/...` commands below assume your working directory is the root of this `kicad-hybrid-designer` skill folder (or prefix with `<SKILL_DIR>/scripts/...`).
 
@@ -20,22 +20,26 @@ A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining *
 - **BGA / large FPGA (> 256-ball, e.g. 400+ pin 0.8 mm BGA) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; use KiCad GUI or commercial EDA for microvia/HDI fanout and tight matched-group DDR4/PCIe tuning. Best suited for 2–6 layer embedded/IoT boards with 1–3 fine-pitch QFNs/LQFPs and standard high-speed interfaces (USB 2.0, 100M/1G Ethernet, SPI, CAN, low-speed LVDS).
 - **Panelization or rigid-flex 3D mechanical bend envelopes** — use KiKit/KiBot for panelization; placement heuristics assume planar rigid PCBs.
 
-## Core Skill + Optional MCP Add-on (Silent Dispatch Matrix)
+## Built-In Pure Python Capabilities Matrix
 
-Do **not** interrupt the user with pre-flight MCP installation prompts. Silently detect whether the `kicad` MCP server is connected in your current tool environment and route tasks accordingly:
+All core design, routing, zone refill, and verification stages run **zero-dependency Pure Python stdlib** + local KiCad (`kicad-cli` / headless `pcbnew`) without external MCP servers:
 
-| Task Category | Primary Tool (Always Available) | Optional `kicad` MCP (Use Silently if Online) | Fallback When MCP Is Offline |
-| :--- | :--- | :--- | :--- |
-| **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | — | Pure Python stdlib |
-| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | — | Official `.kicad_sym`/`.kicad_mod` or parametric fallback |
-| **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Surgical `move_component` / `rotate_component` tweaks | Deterministic FD/SA/GA + 0-overlap legalization |
-| **Built-in A\* / Corridor / Hybrid Routing** | `scripts/route_astar.py` (default), `route_corridor.py`, `polish_routes.py`, `route_freerouting.py` (`--routing-strategy hybrid`) | Interactive manual trace nudges | Zero-Java A\* routing or `.dsn` export for KiCad GUI |
-| **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Live JLCPCB/LCSC stock & Basic-part lookup | Ask user or fill `lcsc` manually in `design.json` |
-| **Copper Pour Refill (`filled_polygon`)** | Declarative `pours` in `design.json` | `refill_zones` | Remind user to press `B` in KiCad PCB Editor before export |
-| **Closed-Loop Gate & Fab Packs** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py` | Live GUI inspection | Headless `kicad-cli` + AST connectivity + SI/EMC audit |
-| **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | — | Pure AST diff preserving poses & copper |
+| Task Category | Primary Engine | Implementation Notes |
+| :--- | :--- | :--- |
+| **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | Pure Python stdlib microstrip / CBCPWG closed-form + netclass rules |
+| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | Official `.kicad_sym`/`.kicad_mod` or parametric fallback |
+| **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Deterministic FD/SA/GA + breathing gap + 0-overlap legalization |
+| **Built-In A\* / Corridor / Polish Routing** | `scripts/route_astar.py` (`auto` default), `route_corridor.py`, `polish_routes.py` | Zero-Java A\* router (EP-safe fine-pitch fanout, alt-layer diff pairs, monotonic retry, 2-via escape) |
+| **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Fill `lcsc` in `design.json` or search catalog / ask user |
+| **Copper Pour Refill (`filled_polygon`)** | Headless `pcbnew.ZONE_FILLER` / `kicad-cli` | Automatic in `run_pipeline.py`; manual fallback: press `B` in KiCad PCB Editor |
+| **Closed-Loop Gate & Fab Packs** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` audit |
+| **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | Pure AST diff preserving unlocked poses & surviving copper |
 
-*(Only run `python ./scripts/setup_kicad_mcp.py --check` / `--install --dry-run` if the user explicitly asks to install or troubleshoot the optional KiCad MCP add-on.)*
+### Conditional FreeRouting Opt-In (Hidden Unless High-Count Threshold Met)
+
+Do **not** install, launch, or recommend FreeRouting / Java on standard boards—the built-in A\* router handles 2–6 layer boards directly. Only ask the user if they want to opt into `--routing-strategy hybrid` (external FreeRouting) when **either** condition is met:
+- Low-speed (`DEFAULT` / `LOGIC`) net count `>= 80`, **or**
+- Built-in A\* still leaves `>= 5` unconnected low-speed residual nets after retry (pipeline report emits `freerouting_advisory`).
 
 ## Scenario Router (Pick Mode Before Designing)
 
@@ -101,13 +105,13 @@ When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.jso
 - **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`).
 - **`repair_suggestions`**: Read exact `[x, y]` coordinates and suggested actions:
   - Adjust `placement.groups`, `locked`, `routes`, `buses` (`corridor_offset_mm`, `free_bridge_refs`), or `JMP*` in `design.json`.
-  - If `unfilled_pour_zones` blocks connectivity, invoke MCP `refill_zones` (or ask user to press `B` in KiCad GUI).
+  - If `unfilled_pour_zones` blocks connectivity, ensure KiCad headless `pcbnew` refill succeeded (or ask user to press `B` in KiCad GUI).
   - Add justified waivers (`rule_id`, optional `target`, non-empty `reason`) in `design.json` `verification.waivers` when physically warranted.
 - Re-run `run_pipeline.py` — Forward ECO updates only the changed items without wiping existing layout or routing.
 
 ### 3. Post-Design Bidirectional ECO
 
-- After the user or MCP adjusts components/outlines/keepouts in KiCad GUI, pull changes back into `design.json`:
+- After editing the board in KiCad GUI, pull component/outline/keepout changes back into `design.json`:
   ```bash
   python ./scripts/sync_eco.py --direction reverse --spec design.json --pcb path/to/board.kicad_pcb
   ```

@@ -183,6 +183,167 @@ def _load_contract_waivers(contract: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
+_VALID_REF_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_FINE_PITCH_FP_RE = re.compile(r"(?:QFN|LQFP|TQFP|DFN|BGA|WLCSP|LGA|P0\.[345]MM)", re.IGNORECASE)
+
+
+def _point_to_seg_dist_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-18:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _point_in_poly_2d(px: float, py: float, poly: list[list[float]]) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    for i in range(n):
+        ax, ay = float(poly[i][0]), float(poly[i][1])
+        bx, by = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        if _point_to_seg_dist_2d(px, py, ax, ay, bx, by) <= 1e-6:
+            return True
+        if ((ay > py) != (by > py)) and (px < (bx - ax) * (py - ay) / ((by - ay) or 1e-18) + ax):
+            inside = not inside
+    return inside
+
+
+def _min_dist_to_poly_edges_2d(px: float, py: float, poly: list[list[float]]) -> float:
+    n = len(poly)
+    if n < 2:
+        return 0.0
+    return min(
+        _point_to_seg_dist_2d(
+            px, py, float(poly[i][0]), float(poly[i][1]), float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        )
+        for i in range(n)
+    )
+
+
+def _check_v040_preflight_guardrails(
+    contract: dict[str, Any],
+    min_smd_pitch_by_ref: dict[str, float],
+    errors: list[dict[str, Any]],
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    """Validate identifier regex, board-local route bounds, mounting hole edge clearance, and fine-pitch F.Cu pours."""
+    for comp in contract.get("components", []):
+        ref = str(comp.get("ref") or "")
+        if not _VALID_REF_RE.match(ref):
+            errors.append(
+                {
+                    "rule_id": "VAL-REF-001",
+                    "severity": "error",
+                    "ref": ref,
+                    "target": ref,
+                    "message": f"Component reference '{ref}' must match ^[A-Za-z][A-Za-z0-9_]*$ (no spaces or special characters)",
+                }
+            )
+    for hole in contract.get("mounting_holes", []):
+        href = str(hole.get("ref") or "")
+        if not _VALID_REF_RE.match(href):
+            errors.append(
+                {
+                    "rule_id": "VAL-REF-001",
+                    "severity": "error",
+                    "ref": href,
+                    "target": href,
+                    "message": f"Mounting hole reference '{href}' must match ^[A-Za-z][A-Za-z0-9_]*$",
+                }
+            )
+
+    board = contract.get("board") or {}
+    ox, oy = float((board.get("origin_mm") or [0.0, 0.0])[0]), float((board.get("origin_mm") or [0.0, 0.0])[1])
+    bw, bh = float(board.get("width_mm") or 0.0), float(board.get("height_mm") or 0.0)
+    is_poly = board.get("outline") == "poly" and len(board.get("outline_points_mm") or ()) >= 3
+    poly_pts = board.get("outline_points_mm") or []
+
+    def _pt_in_board(px: float, py: float, tol: float = 0.05) -> bool:
+        if is_poly:
+            return _point_in_poly_2d(px, py, poly_pts) or _min_dist_to_poly_edges_2d(px, py, poly_pts) <= tol
+        return (ox - tol) <= px <= (ox + bw + tol) and (oy - tol) <= py <= (oy + bh + tol)
+
+    for r_idx, route in enumerate(contract.get("routes") or ()):
+        rnet = str(route.get("net") or f"routes[{r_idx}]")
+        for p_idx, pt in enumerate(route.get("points_mm") or ()):
+            px, py = float(pt[0]), float(pt[1])
+            if not _pt_in_board(px, py):
+                errors.append(
+                    {
+                        "rule_id": "VAL-COORD-001",
+                        "severity": "error",
+                        "net": rnet,
+                        "target": f"{rnet}.points_mm[{p_idx}]",
+                        "message": (
+                            f"Route '{rnet}' point [{px}, {py}] falls outside board bounds "
+                            f"[{ox}..{ox + bw}, {oy}..{oy + bh}] (check board-local coordinates before center_on_sheet)"
+                        ),
+                    }
+                )
+        for v_idx, via in enumerate(route.get("vias") or ()):
+            vx, vy = float(via["x_mm"]), float(via["y_mm"])
+            if not _pt_in_board(vx, vy):
+                errors.append(
+                    {
+                        "rule_id": "VAL-COORD-001",
+                        "severity": "error",
+                        "net": rnet,
+                        "target": f"{rnet}.vias[{v_idx}]",
+                        "message": f"Route '{rnet}' via [{vx}, {vy}] falls outside board bounds",
+                    }
+                )
+
+    for hole in contract.get("mounting_holes") or ():
+        href = str(hole.get("ref") or "H")
+        hx, hy = float(hole["x_mm"]), float(hole["y_mm"])
+        r_out = 0.5 * float(hole.get("pad_mm") or hole["drill_mm"])
+        edge_clr = 0.30
+        if is_poly:
+            inside = _point_in_poly_2d(hx, hy, poly_pts)
+            edge_dist = _min_dist_to_poly_edges_2d(hx, hy, poly_pts) if inside else -1.0
+        else:
+            edge_dist = min(hx - ox, (ox + bw) - hx, hy - oy, (oy + bh) - hy)
+            inside = edge_dist >= 0.0
+        if (not inside) or edge_dist < r_out + edge_clr - 1e-6:
+            errors.append(
+                {
+                    "rule_id": "VAL-MECH-001",
+                    "severity": "error",
+                    "ref": href,
+                    "target": href,
+                    "message": (
+                        f"Mounting hole '{href}' edge clearance {round(edge_dist, 3)} mm < required "
+                        f"{round(r_out + edge_clr, 3)} mm (outer radius {round(r_out, 3)} + 0.30 mm)"
+                    ),
+                }
+            )
+
+    fab_mode = str((contract.get("fab") or {}).get("mode") or "").lower()
+    if int(board.get("layers", 2) or 2) >= 4 and fab_mode == "jlcpcb-4l-highspeed":
+        has_fine = any(p <= 0.50 + 1e-6 for p in min_smd_pitch_by_ref.values()) or any(
+            (not comp["dnp"]) and (comp["ref"] not in min_smd_pitch_by_ref) and _FINE_PITCH_FP_RE.search(comp.get("footprint", ""))
+            for comp in contract.get("components", [])
+        )
+        if has_fine:
+            for pour in contract.get("pours", []):
+                if pour.get("layer") == "F.Cu" and not bool(pour.get("force", False)):
+                    raw_warnings.append(
+                        {
+                            "rule_id": "VAL-POUR-001",
+                            "severity": "warning",
+                            "net": str(pour.get("net") or ""),
+                            "target": f"F.Cu:{pour.get('net')}",
+                            "message": (
+                                f"F.Cu copper pour on fine-pitch 4-layer jlcpcb-4l-highspeed board will be omitted "
+                                f"by default to keep surface escape channels clear (set force=true to override)"
+                            ),
+                        }
+                    )
+
+
 def run_deep_validation(
     contract: dict[str, Any],
     *,
@@ -516,6 +677,8 @@ def run_deep_validation(
                         ),
                     }
                 )
+
+    _check_v040_preflight_guardrails(contract, min_smd_pitch_by_ref, errors, raw_warnings)
 
     # Apply contract verification.waivers to warnings (errors cannot be silently waived)
     waivers = _load_contract_waivers(contract)

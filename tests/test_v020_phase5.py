@@ -139,7 +139,8 @@ class TestPhysicalConnectivityChecker(unittest.TestCase):
         self.assertEqual(len(res["same_layer_shorts"]), 1)
         self.assertEqual(res["same_layer_shorts"][0]["layer"], "F.Cu")
         self.assertEqual(len(res["unfilled_pour_zones"]), 1)
-        self.assertIn("refill_zones", res["unfilled_pour_zones"][0]["hint"])
+        self.assertIn("zone refill", res["unfilled_pour_zones"][0]["hint"])
+        self.assertNotIn("refill_zones", res["unfilled_pour_zones"][0]["hint"])
 
 
 class TestLightweightFabPack(unittest.TestCase):
@@ -576,7 +577,9 @@ class TestPhase5DocsStdlibAndHygiene(unittest.TestCase):
 
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotIn("## Pre-flight — Optional KiCad MCP Detection", skill_text)
-        self.assertIn("Silent Dispatch Matrix", skill_text)
+        self.assertNotIn("Silent Dispatch Matrix", skill_text)
+        self.assertNotIn("setup_kicad_mcp", skill_text)
+        self.assertIn("Pure Python", skill_text)
         self.assertIn("run_pipeline.py", skill_text)
         self.assertIn("docs/acceptance.md", skill_text)
 

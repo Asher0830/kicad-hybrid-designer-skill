@@ -112,7 +112,7 @@ def _extract_copper_zones(
                 {
                     "net": net_name,
                     "layer": ",".join(zone_layers) if zone_layers else "unknown",
-                    "hint": "Pour zone has no filled_polygon; run KiCad MCP refill_zones or press 'B' in KiCad PCB Editor.",
+                    "hint": "Pour zone has no filled_polygon; run headless zone refill (pcbnew) or press 'B' in KiCad PCB Editor.",
                 }
             )
 

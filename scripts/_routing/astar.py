@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 if __package__ == "scripts._routing":
@@ -46,6 +47,17 @@ else:
 
 def _rf(val: float) -> float:
     return round(float(val), 4)
+
+
+@dataclass(frozen=True)
+class RoutingHyperParams:
+    """Tunable hyperparameters for the built-in 3-tuple A* PCB router (stdlib only)."""
+
+    turn_pen_45: float = 0.22
+    via_cost: float = 4.0
+    heuristic_weight: float = 1.38
+    corridor_penalty: float = 2.5
+    history_cost_step: float = 0.40
 
 
 def _dist_point_to_segment(
@@ -572,14 +584,17 @@ class BoardRouter:
         max_expansions: int | None = None,
         allowed_layers: list[str] | None = None,
         allow_vias: bool | None = None,
+        hparams: RoutingHyperParams | None = None,
     ) -> None:
         self.pcb_root = pcb_root
         self.rules = rules
         self.contract = contract or {}
+        self.hparams = hparams if hparams is not None else RoutingHyperParams()
         self.lock_mode = lock_mode if lock_mode in ("none", "critical", "all") else "none"
         self.forbid_diff_vias = bool(forbid_diff_vias)
         self.skip_plane_trunks = bool(skip_plane_trunks)
         self.max_expansions_override = max_expansions
+        self._explicit_grid_mm = float(grid_mm) if (grid_mm is not None and grid_mm > 0.0) else None
 
         self.ctx = extract_routing_context(pcb_root)
         self.id_to_name: dict[int, str] = dict(self.ctx["nets"]["id_to_name"])
@@ -761,7 +776,7 @@ class BoardRouter:
                 cx0, cy0, cx1, cy1 = float(cb[0]) + 0.03, float(cb[1]) + 0.03, float(cb[2]) - 0.03, float(cb[3]) - 0.03
                 if cx1 > cx0 and cy1 > cy0:
                     self.fp_courtyards.append((fp_ly, cx0, cy0, cx1, cy1))
-                    if is_smd_breakout_ref:
+                    if is_fp_ref:
                         self.fp_fine_pitch_courtyards.append((fp_ly, cx0, cy0, cx1, cy1))
             self.fp_info[ref] = {
                 "x_mm": float(fp["x_mm"]),
@@ -778,6 +793,18 @@ class BoardRouter:
                 self.ep_pad_ids.add(id(ep))
             if is_fp_ref:
                 self.fine_pitch_refs.add(ref)
+
+        pitches = [
+            float(info["min_pitch_mm"])
+            for info in self.fp_info.values()
+            if info.get("min_pitch_mm") is not None
+        ]
+        self.min_pitch_mm: float | None = min(pitches) if pitches else None
+        self.has_ultra_fine_pitch: bool = bool(
+            self.min_pitch_mm is not None and self.min_pitch_mm <= 0.50
+        )
+        if self.has_ultra_fine_pitch and self._explicit_grid_mm is None and not self.is_single_sided:
+            self.grid_mm = min(self.grid_mm, 0.20)
 
         # Net classifications, diff pairs & high-speed sets
         all_net_names = set(self.name_to_id.keys()) | {p["net"] for p in self.pads if p.get("net")}
@@ -852,6 +879,8 @@ class BoardRouter:
         self._removed_pcb_nodes: list[list] = []
         self.history_cost: dict[tuple[str, int, int], float] = {}
         self.fine_pitch_pad_escape_meta: dict[int, tuple[float, float, float, float, int]] = {}
+        self.belly_pad_ids: set[int] = set()
+        self._defer_trunk_locking: bool = False
 
         self._preload_existing_copper()
         self._init_fine_pitch_escapes()
@@ -949,9 +978,17 @@ class BoardRouter:
                     self.node_vecs[(net, ly, round(x1 * 100), round(y1 * 100))].append((ux, uy))
                     self.node_vecs[(net, ly, round(x2 * 100), round(y2 * 100))].append((-ux, -uy))
 
-    def _is_net_rippable(self, net: str, *, allow_preloaded_unlocked: bool = False) -> bool:
+    def _is_net_rippable(
+        self,
+        net: str,
+        *,
+        allow_preloaded_unlocked: bool = False,
+        allow_diff: bool = False,
+    ) -> bool:
         """Return True only if `net` has unlocked trunk copper safe to rip up."""
-        if not net or net in self.plane_nets_via_only or net in self.diff_net_to_pair or net in self.gnd_net_names:
+        if not net or net in self.plane_nets_via_only or net in self.gnd_net_names:
+            return False
+        if (not allow_diff) and net in self.diff_net_to_pair:
             return False
         protected_roles = {"fanout", "plane_via", "stitch", "belly"}
         has_removable = False
@@ -1079,13 +1116,20 @@ class BoardRouter:
             "segs": {ly: list(lst) for ly, lst in self.segs.items()},
             "vias": list(self.vias),
             "via_layers_by_id": {id(v): list(self.via_layers_by_id.get(id(v), self._through_via_layers)) for v in self.vias},
-            "new_segments": list(self.new_segments),
-            "new_vias": list(self.new_vias),
-            "routes_out": list(self.routes_out),
+            "new_segments": [dict(s) for s in self.new_segments],
+            "new_vias": [dict(v) for v in self.new_vias],
+            "routes_out": [
+                {**r, "points_mm": [list(pt) for pt in r["points_mm"]]} if "points_mm" in r else dict(r)
+                for r in self.routes_out
+            ],
             "failed_connections": list(self.failed_connections),
             "pending_stitch": list(self.pending_stitch),
             "stitch_vias": list(self.stitch_vias),
-            "net_pads_gnd": list(self.net_pads.get(self.primary_gnd_net) or []),
+            "net_pads": {k: list(v) for k, v in self.net_pads.items()},
+            "belly_pad_ids": set(self.belly_pad_ids),
+            "belly_vias": [dict(b) for b in self.belly_vias],
+            "fanout_vias": [dict(f) for f in self.fanout_vias],
+            "adjacent_shared_bridges": self.adjacent_shared_bridges,
             "removed_pcb_nodes": list(self._removed_pcb_nodes),
         }
 
@@ -1097,15 +1141,26 @@ class BoardRouter:
             id(v): list(snap_via_layers.get(id(v), self._through_via_layers))
             for v in self.vias
         }
-        self.new_segments = list(snap["new_segments"])
-        self.new_vias = list(snap["new_vias"])
-        self.routes_out = list(snap["routes_out"])
+        self.new_segments = [dict(s) for s in snap["new_segments"]]
+        self.new_vias = [dict(v) for v in snap["new_vias"]]
+        self.routes_out = [
+            {**r, "points_mm": [list(pt) for pt in r["points_mm"]]} if "points_mm" in r else dict(r)
+            for r in snap["routes_out"]
+        ]
         self.failed_connections = list(snap["failed_connections"])
         self.pending_stitch = list(snap["pending_stitch"])
         self.stitch_vias = list(snap["stitch_vias"])
         self._removed_pcb_nodes = list(snap.get("removed_pcb_nodes") or ())
-        if self.primary_gnd_net in self.net_pads:
-            self.net_pads[self.primary_gnd_net] = list(snap["net_pads_gnd"])
+        if "net_pads" in snap:
+            self.net_pads = defaultdict(list, {k: list(v) for k, v in snap["net_pads"].items()})
+        if "belly_pad_ids" in snap:
+            self.belly_pad_ids = set(snap["belly_pad_ids"])
+        if "belly_vias" in snap:
+            self.belly_vias = [dict(b) for b in snap["belly_vias"]]
+        if "fanout_vias" in snap:
+            self.fanout_vias = [dict(f) for f in snap["fanout_vias"]]
+        if "adjacent_shared_bridges" in snap:
+            self.adjacent_shared_bridges = int(snap["adjacent_shared_bridges"])
 
         self.seg_grid = {ly: defaultdict(list) for ly in self.layers}
         self.node_vecs = defaultdict(list)
@@ -1204,11 +1259,12 @@ class BoardRouter:
                 continue
             d = point_to_segment_dist((npx, npy), (ax, ay), (bx, by))
             clr = self.req_clearance(net, pnet)
+            base_corr = float(self.hparams.corridor_penalty)
             if clr > self.base_clearance + 0.05:
                 if d < 0.72:
-                    pen = max(pen, 2.5 * step_len)
+                    pen = max(pen, base_corr * step_len)
             elif d < 0.50:
-                pen = max(pen, 3.0 * step_len)
+                pen = max(pen, (base_corr * 1.2) * step_len)
         return pen
 
     def _fp_any_via_corridor_penalty(self, net: str, vx: float, vy: float) -> float:
@@ -1539,6 +1595,13 @@ class BoardRouter:
                     return False
                 continue
             if p["net"] == net:
+                if is_via and p["ptype"] == "thru_hole":
+                    d_th = _segment_to_pad_edge_dist((x, y), (x, y), p)
+                    if d_th < r_check + max(0.15, self.pad_fanout_clr or 0.15):
+                        return False
+                    p_drill = float(p.get("drill_mm") or 0.0)
+                    if p_drill > 0.0 and math.hypot(x - p["x"], y - p["y"]) < 0.5 * self.via_drill + 0.5 * p_drill + 0.26:
+                        return False
                 continue
             if not is_via and layer not in p["layers"]:
                 continue
@@ -1567,16 +1630,18 @@ class BoardRouter:
 
         chk_layers = self.layers if is_via else [layer]
         pt_in_cy = (
-            (not is_via)
+            stub_mode
+            and (not is_via)
+            and layer in ("F.Cu", "B.Cu")
             and self.pad_fanout_clr is not None
-            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=True)
+            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
         )
         for cl in chk_layers:
             for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(cl, x, y, x, y):
                 if sn == net:
                     continue
                 clr_s = self.req_clearance(net, sn)
-                if pt_in_cy and clr_s > self.pad_fanout_clr and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=True):
+                if pt_in_cy and clr_s > self.pad_fanout_clr and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                     clr_s = self.pad_fanout_clr
                 if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < shw + r_check + clr_s:
                     return False
@@ -1632,14 +1697,16 @@ class BoardRouter:
         seg_min_x, seg_max_x = min(x1, x2), max(x1, x2)
         seg_min_y, seg_max_y = min(y1, y2), max(y1, y2)
         seg_in_cy = (
-            self.pad_fanout_clr is not None
-            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=True)
+            stub_mode
+            and layer in ("F.Cu", "B.Cu")
+            and self.pad_fanout_clr is not None
+            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
         )
         for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(layer, x1, y1, x2, y2):
             if sn == net:
                 continue
             clr = self.req_clearance(net, sn)
-            if seg_in_cy and clr > self.pad_fanout_clr and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=True):
+            if seg_in_cy and clr > self.pad_fanout_clr and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                 clr = self.pad_fanout_clr
             reach = hw + shw + clr + 0.05
             if seg_max_x + reach < min(sx1, sx2) or seg_min_x - reach > max(sx1, sx2):
@@ -1665,10 +1732,28 @@ class BoardRouter:
         return True
 
     def _should_lock(self, net: str, role: str) -> bool:
+        if role == "prefanout_soft":
+            return False
+        if self._defer_trunk_locking:
+            if role in ("fanout", "plane_via", "stitch", "belly"):
+                return self.lock_mode in ("all", "critical")
+            return False
         if self.lock_mode == "all":
             return True
         if self.lock_mode == "critical":
             if role in ("fanout", "plane_via", "stitch", "diff", "hs"):
+                return True
+            if net in self.hs_nets or net in self.diff_net_to_pair:
+                return True
+        return False
+
+    def _final_lock_flag(self, net: str, role: str, cur_locked: bool) -> bool:
+        if role == "prefanout_soft":
+            return False
+        if cur_locked or self.lock_mode == "all":
+            return True
+        if self.lock_mode == "critical":
+            if role in ("fanout", "plane_via", "stitch", "belly", "diff", "hs"):
                 return True
             if net in self.hs_nets or net in self.diff_net_to_pair:
                 return True
@@ -1979,6 +2064,15 @@ class BoardRouter:
                     return False
             return True
 
+        # For inward fanout on fine-pitch elongated pads, anchor at inner pad tip (~0.08 mm inside pad edge)
+        # so opposite-side outward F.Cu stubs gain horizontal separation (`> 0.62 mm` edge gap at 0.5 mm pitch).
+        if inward and ref in self.fine_pitch_refs and ext >= 0.45:
+            tip_off = max(0.0, ext - 0.08)
+            tx = _rf(px + ux * tip_off)
+            ty = _rf(py + uy * tip_off)
+            if _clears(tx, ty):
+                return (tx, ty)
+
         if _clears(px, py):
             return (px, py)
 
@@ -2171,12 +2265,13 @@ class BoardRouter:
         *,
         role: str,
         existing_belly_vias: list[dict[str, Any]] | None = None,
+        force_inward: bool = False,
     ) -> dict[str, Any] | None:
         """Attempt inward belly via placement inside a no-EP package's interior clearance box."""
         ep_info = self.fp_ep_info.get(str(p.get("ref") or "")) or {}
         if not ep_info.get("has_belly_room") or ep_info.get("has_ep") or not p["layers"]:
             return None
-        if not self._side_wide_parity_inward(p, w_stub):
+        if (not force_inward) and (not self._side_wide_parity_inward(p, w_stub)):
             return None
         bbox = ep_info.get("belly_bbox")
         if not bbox:
@@ -2198,6 +2293,7 @@ class BoardRouter:
                 if math.hypot(vn["x"] - entry_in[0], vn["y"] - entry_in[1]) <= 1.85:
                     if self.seg_ok(net, pad_layer, entry_in[0], entry_in[1], vn["x"], vn["y"], hw_stub, stub_mode=True):
                         self.commit_polyline(net, pad_layer, [entry_in, (vn["x"], vn["y"])], w_stub, role=role)
+                        self.belly_pad_ids.add(id(p))
                         return vn
 
         esc1 = self.pad_escape(p, dist_out=0.65, inward=True)
@@ -2281,6 +2377,7 @@ class BoardRouter:
             "hh": self.via_radius,
         }
         self.belly_vias.append({"ref": str(p.get("ref") or ""), "pnum": str(p.get("pnum") or ""), "net": net, "at": [vx, vy]})
+        self.belly_pad_ids.add(id(p))
         return vnode
 
     def drop_plane_vias(self) -> dict[str, list[dict[str, Any]]]:
@@ -2339,12 +2436,14 @@ class BoardRouter:
                     continue
 
                 # 0b. On non-EP packages with interior belly room, drop plane vias inward into belly first
+                ref_p = str(p.get("ref") or "")
+                ep_p = self.fp_ep_info.get(ref_p) or {}
+                is_ic_pad = (ref_p in self.fine_pitch_refs) or (len(ep_p.get("periph_pads") or ()) >= 4)
+                w_p_stub = w_fp_stub if is_ic_pad else w_stub
+                hw_p_stub = hw_fp_stub if is_ic_pad else hw_stub
                 if not is_ep:
-                    is_fp_pad = str(p.get("ref") or "") in self.fine_pitch_refs
-                    b_w = w_fp_stub if is_fp_pad else w_stub
-                    b_hw = hw_fp_stub if is_fp_pad else hw_stub
                     belly_vnode = self._try_belly_inward_via(
-                        net, p, target_layer, b_w, b_hw, role="plane_via", existing_belly_vias=plane_nodes
+                        net, p, target_layer, w_p_stub, hw_p_stub, role="plane_via", existing_belly_vias=plane_nodes
                     )
                     if belly_vnode is not None:
                         if belly_vnode not in plane_nodes:
@@ -2353,17 +2452,17 @@ class BoardRouter:
                         continue
 
                 # 1. Try sharing a nearby PTH pad or already-dropped plane via on same layer
-                entry_out = (p["x"], p["y"]) if is_ep else self._pad_wide_entry_point(p, net, hw_stub, inward=False)
+                entry_out = (p["x"], p["y"]) if is_ep else self._pad_wide_entry_point(p, net, hw_p_stub, inward=False)
                 if not is_ep:
                     for pn in sorted(plane_nodes, key=lambda q: math.hypot(q["x"] - entry_out[0], q["y"] - entry_out[1])):
                         d = math.hypot(pn["x"] - entry_out[0], pn["y"] - entry_out[1])
                         if d <= 1.25 and p["layers"]:
                             link_layer = p["layers"][0]
                             if (
-                                self.seg_ok(net, link_layer, entry_out[0], entry_out[1], pn["x"], pn["y"], hw_stub, stub_mode=True)
+                                self.seg_ok(net, link_layer, entry_out[0], entry_out[1], pn["x"], pn["y"], hw_p_stub, stub_mode=True)
                                 and self.angle_ok(net, link_layer, pn["x"], pn["y"], entry_out[0] - pn["x"], entry_out[1] - pn["y"], 94.0)
                             ):
-                                self.commit_polyline(net, link_layer, [entry_out, (pn["x"], pn["y"])], w_stub, role="plane_via")
+                                self.commit_polyline(net, link_layer, [entry_out, (pn["x"], pn["y"])], w_p_stub, role="plane_via")
                                 linked = True
                                 break
                 if linked:
@@ -2395,11 +2494,11 @@ class BoardRouter:
                                 vx = _rf(round((bx + r * math.cos(ang)) / gstep) * gstep)
                                 vy = _rf(round((by + r * math.sin(ang)) / gstep) * gstep)
                                 if not self.point_ok(
-                                    net, target_layer, vx, vy, hw_stub, is_via=True, allow_ep_pad=p if is_ep else None
+                                    net, target_layer, vx, vy, hw_p_stub, is_via=True, allow_ep_pad=p if is_ep else None
                                 ):
                                     continue
                                 if math.hypot(vx - entry_out[0], vy - entry_out[1]) > 1e-4:
-                                    if not self.seg_ok(net, pad_layer, entry_out[0], entry_out[1], vx, vy, hw_stub, stub_mode=True):
+                                    if not self.seg_ok(net, pad_layer, entry_out[0], entry_out[1], vx, vy, hw_p_stub, stub_mode=True):
                                         continue
                                     if not self.angle_ok(net, pad_layer, vx, vy, entry_out[0] - vx, entry_out[1] - vy, 94.0):
                                         continue
@@ -2408,7 +2507,7 @@ class BoardRouter:
                                     dv = point_to_segment_dist((vx, vy), qa, qb)
                                     ds = segment_to_segment_dist(entry_out, (vx, vy), qa, qb)
                                     need_v = self.via_radius + req_c + (0.14 if is_hs else 0.10)
-                                    need_s = hw_stub + req_c + (0.10 if is_hs else 0.08)
+                                    need_s = hw_p_stub + req_c + (0.10 if is_hs else 0.08)
                                     w_v = (50.0, 20.0) if is_hs else (18.0, 10.0)
                                     w_s = (30.0, 15.0) if is_hs else (12.0, 8.0)
                                     if dv < need_v:
@@ -2428,9 +2527,9 @@ class BoardRouter:
                 if best_v is not None:
                     vx, vy = best_v
                     if math.hypot(vx - entry_out[0], vy - entry_out[1]) <= 1e-4:
-                        self.commit_polyline(net, pad_layer, [(vx, vy)], w_stub, vias=[(vx, vy)], role="plane_via")
+                        self.commit_polyline(net, pad_layer, [(vx, vy)], w_p_stub, vias=[(vx, vy)], role="plane_via")
                     else:
-                        self.commit_polyline(net, pad_layer, [entry_out, (vx, vy)], w_stub, vias=[(vx, vy)], role="plane_via")
+                        self.commit_polyline(net, pad_layer, [entry_out, (vx, vy)], w_p_stub, vias=[(vx, vy)], role="plane_via")
                     vnode = {
                         "ref": f"{p['ref']}_{p['pnum']}_PV",
                         "pnum": "1",
@@ -2520,6 +2619,214 @@ class BoardRouter:
                 else:
                     new_net_pads.append(p)
             self.net_pads[net] = new_net_pads
+        return placed
+
+    def _place_neckdown_breakout_via(
+        self,
+        net: str,
+        p: dict[str, Any],
+        pad_layer: str,
+        tgt_layer: str,
+        w_neck: float,
+        hw_neck: float,
+    ) -> dict[str, Any] | None:
+        """Escape a wide POWER pad via a short neckdown stub to a B.Cu breakout via."""
+        side, ux, uy, ext = self._pad_exit_dir(p, inward=False)
+        if not side:
+            return None
+        px, py = p["x"], p["y"]
+        tx, ty = -uy, ux
+        ref = str(p.get("ref") or "")
+        adj_pads = [
+            q for q in self._near_pads(px - 2.0, py - 2.0, px + 2.0, py + 2.0)
+            if str(q.get("ref") or "") == ref and str(q.get("net") or "") not in ("", net)
+            and id(q) not in self.ep_pad_ids and math.hypot(q["x"] - px, q["y"] - py) <= 2.0
+        ]
+        adj_rays = [
+            ((q["x"], q["y"]), self.pad_escape(q, dist_out=1.4, inward=False),
+             self.req_clearance(net, str(q.get("net") or "")), str(q.get("net") or "") in self.hs_nets)
+            for q in adj_pads
+        ]
+        dirs = [(ux, uy, ext, (0.0, -0.20, 0.20, -0.45, 0.45)),
+                (tx, ty, p["hh"] if abs(tx) < 0.5 else p["hw"], (0.0, -0.25, 0.25)),
+                (-tx, -ty, p["hh"] if abs(tx) < 0.5 else p["hw"], (0.0, -0.25, 0.25))]
+        best_v: tuple[float, float] | None = None
+        best_score = float("inf")
+        for dx, dy, d_ext, lats in dirs:
+            rx_t, ry_t = -dy, dx
+            for dist_edge in (0.38, 0.48, 0.62, 0.85):
+                for lat in lats:
+                    vx = _rf(round((px + dx * (d_ext + dist_edge) + rx_t * lat) * 20.0) / 20.0)
+                    vy = _rf(round((py + dy * (d_ext + dist_edge) + ry_t * lat) * 20.0) / 20.0)
+                    if not self.point_ok(net, tgt_layer, vx, vy, hw_neck, is_via=True, stub_mode=True):
+                        continue
+                    if not self.seg_ok(net, pad_layer, px, py, vx, vy, hw_neck, stub_mode=True):
+                        continue
+                    if not (self.angle_ok(net, pad_layer, px, py, vx - px, vy - py, 94.0)
+                            and self.angle_ok(net, pad_layer, vx, vy, px - vx, py - vy, 94.0)):
+                        continue
+                    score = math.hypot(vx - px, vy - py) + 0.4 * abs(lat) + self._fp_any_via_corridor_penalty(net, vx, vy)
+                    if self._seg_in_any_courtyard(pad_layer, vx, vy, vx, vy, fine_pitch_only=False):
+                        score -= 0.25
+                    for qa, qb, req_c, is_hs in adj_rays:
+                        dv = point_to_segment_dist((vx, vy), qa, qb)
+                        need = self.via_radius + req_c + (0.14 if is_hs else 0.08)
+                        if dv < need:
+                            score += (40.0 if is_hs else 15.0) + 12.0 * (need - dv)
+                    if score < best_score:
+                        best_score = score
+                        best_v = (vx, vy)
+            if best_v is not None:
+                break
+        if best_v is None:
+            return None
+        vx, vy = best_v
+        self.commit_polyline(net, pad_layer, [(px, py), (vx, vy)], w_neck, vias=[(vx, vy)], role="fanout")
+        return {
+            "ref": f"{ref}_{p['pnum']}_FV", "pnum": "1", "ptype": "thru_hole",
+            "layers": list(self.layers), "net": net,
+            "x_mm": vx, "y_mm": vy, "x": vx, "y": vy, "hw": self.via_radius, "hh": self.via_radius,
+        }
+
+    def fanout_fine_pitch_power_neckdown(self, *, only_nets: set[str] | None = None) -> int:
+        """Bridge same-side pins and drop B.Cu breakout vias for non-plane POWER pads on <= 1.05 mm packages."""
+        if not self.allow_vias or len(self.signal_layers) < 2:
+            return 0
+        placed = 0
+        cand_nets = sorted(only_nets) if only_nets is not None else sorted(self.net_pads.keys())
+        for net in cand_nets:
+            if net in self.plane_nets_via_only or is_gnd_name(net) or net in self.diff_net_to_pair:
+                continue
+            if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
+                continue
+            w_trunk = self.net_track_width(net)
+            if w_trunk < 0.40:
+                continue
+            w_neck = min(w_trunk, max(0.20, float(self.power_neckdown_width or 0.25)))
+            hw_neck = 0.5 * w_neck
+            pads = list(self.net_pads.get(net) or ())
+            if len(pads) < 2:
+                continue
+            fp_power: list[dict[str, Any]] = []
+            other_pads: list[dict[str, Any]] = []
+            for p in pads:
+                ep_info = self.fp_ep_info.get(str(p.get("ref") or "")) or {}
+                pitch = ep_info.get("min_pitch_mm")
+                smd_cnt = sum(1 for q in (ep_info.get("periph_pads") or ()) if q.get("ptype") == "smd")
+                if (
+                    p["ptype"] == "smd" and id(p) not in self.ep_pad_ids
+                    and pitch is not None and float(pitch) <= 1.05 and (smd_cnt >= 4 or float(pitch) <= 0.65)
+                ):
+                    fp_power.append(p)
+                else:
+                    other_pads.append(p)
+            if not fp_power:
+                continue
+
+            islands = self._net_connected_islands(net, pads)
+            isl_of = {id(m): isl for isl in islands for m in isl}
+
+            def _has_via(pad_obj: dict[str, Any]) -> bool:
+                for m in isl_of.get(id(pad_obj)) or (pad_obj,):
+                    if m.get("ptype") == "thru_hole":
+                        return True
+                    for vn, vx, vy, _ in self._near_vias(m["x"] - 1.2, m["y"] - 1.2, m["x"] + 1.2, m["y"] + 1.2):
+                        if vn == net and math.hypot(vx - m["x"], vy - m["y"]) <= 1.2:
+                            return True
+                return False
+
+            need_pads = [p for p in fp_power if not _has_via(p)]
+            keep_fp = [p for p in fp_power if _has_via(p)]
+            if not need_pads:
+                continue
+            reps = self._bridge_adjacent_same_side_pads(net, need_pads, w_neck, hw_neck, role="fanout")
+            updated = list(other_pads) + keep_fp
+            placed_xy: dict[tuple[int, int], dict[str, Any]] = {}
+            for p in reps:
+                if not p["layers"]:
+                    updated.append(p)
+                    continue
+                xy_key = (round(p["x"] * 100), round(p["y"] * 100))
+                if xy_key in placed_xy:
+                    continue
+                pad_layer = p["layers"][0]
+                tgt_layer = "B.Cu" if (pad_layer == "F.Cu" and "B.Cu" in self.signal_layers) else (
+                    self.signal_layers[0] if self.signal_layers[0] != pad_layer else self.signal_layers[-1]
+                )
+                if tgt_layer == pad_layer:
+                    updated.append(p)
+                    continue
+                vnode = self._try_belly_inward_via(net, p, tgt_layer, w_neck, hw_neck, role="fanout", force_inward=True)
+                if vnode is None:
+                    vnode = self._place_neckdown_breakout_via(net, p, pad_layer, tgt_layer, w_neck, hw_neck)
+                if vnode is not None:
+                    placed_xy[xy_key] = vnode
+                    updated.append(vnode)
+                    self.fanout_vias.append(
+                        {"ref": str(p.get("ref") or ""), "pnum": p["pnum"], "net": net, "at": [vnode["x"], vnode["y"]], "outward_only": True}
+                    )
+                    placed += 1
+                else:
+                    updated.append(p)
+            self.net_pads[net] = updated
+        return placed
+
+    def fanout_residual_fine_pitch_belly_pins(self, target_nets: set[str] | None = None) -> int:
+        """Drop inward B.Cu belly vias for unrouted fine-pitch (<= 0.65 mm) no-EP IC pins in fallback."""
+        if not self.allow_vias or len(self.signal_layers) < 2:
+            return 0
+        placed = 0
+        cand_nets = sorted(target_nets) if target_nets is not None else sorted(self.net_pads.keys())
+        for net in cand_nets:
+            if net in self.plane_nets_via_only or is_gnd_name(net) or net in self.diff_net_to_pair:
+                continue
+            ncs = {c.upper() for c in self.rules.net_classes(net)}
+            if "RF_50" in ncs:
+                continue
+            pads = list(self.net_pads.get(net) or ())
+            if len(pads) < 2:
+                continue
+            islands = self._net_connected_islands(net, pads)
+            if len(islands) <= 1:
+                continue
+            isl_of = {id(m): isl for isl in islands for m in isl}
+            dru_w = self.rules._dru_constraint_max("track_width", net) or 0.0
+            w_net = self.net_track_width(net)
+            w_stub = (
+                float(self.power_neckdown_width)
+                if ("POWER" in ncs and self.power_neckdown_width is not None and w_net > self.power_neckdown_width)
+                else max(dru_w, min(w_net, 0.25))
+            )
+            hw_stub = 0.5 * w_stub
+            new_pads: list[dict[str, Any]] = []
+            for p in pads:
+                ep_info = self.fp_ep_info.get(str(p.get("ref") or "")) or {}
+                pitch = ep_info.get("min_pitch_mm")
+                if (
+                    p["ptype"] == "smd" and p["layers"]
+                    and id(p) not in self.ep_pad_ids and id(p) not in self.belly_pad_ids
+                    and ep_info.get("has_belly_room") and (not ep_info.get("has_ep"))
+                    and pitch is not None and float(pitch) <= 0.65
+                ):
+                    has_via = any(
+                        m.get("ptype") == "thru_hole"
+                        or any(vn == net and math.hypot(vx - m["x"], vy - m["y"]) <= 1.2 for vn, vx, vy, _ in self._near_vias(m["x"] - 1.2, m["y"] - 1.2, m["x"] + 1.2, m["y"] + 1.2))
+                        for m in (isl_of.get(id(p)) or (p,))
+                    )
+                    pad_layer = p["layers"][0]
+                    tgt_layer = "B.Cu" if (pad_layer == "F.Cu" and "B.Cu" in self.signal_layers) else (
+                        self.signal_layers[0] if self.signal_layers[0] != pad_layer else self.signal_layers[-1]
+                    )
+                    if (not has_via) and tgt_layer != pad_layer:
+                        vnode = self._try_belly_inward_via(net, p, tgt_layer, w_stub, hw_stub, role="belly", force_inward=True)
+                        if vnode is not None:
+                            new_pads.append(vnode)
+                            placed += 1
+                            if net in self.hs_nets:
+                                self.pending_stitch.append((vnode["x"], vnode["y"]))
+                            continue
+                new_pads.append(p)
+            self.net_pads[net] = new_pads
         return placed
 
     def fanout_fine_pitch_pads(self, *, only_nets: set[str] | None = None) -> list[dict[str, Any]]:
@@ -2689,6 +2996,240 @@ class BoardRouter:
 
         return fanout_records
 
+    def _fanout_stub_clears_wires(
+        self,
+        net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        hw: float,
+    ) -> bool:
+        """Check strict wire-to-wire clearance (without courtyard relaxation) for FreeRouting compatibility."""
+        for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(layer, x1, y1, x2, y2):
+            if sn == net:
+                continue
+            clr = self.req_clearance(net, sn)
+            if segment_to_segment_dist((x1, y1), (x2, y2), (sx1, sy1), (sx2, sy2)) < shw + hw + clr:
+                return False
+        return True
+
+    def _pad_existing_escape_parity(self, p: dict[str, Any], ux: float, uy: float) -> int | None:
+        """Return 0 (outward F.Cu), 1 (inward/cross-layer via), or None if pad `p` has no escape copper yet."""
+        if id(p) in self.belly_pad_ids:
+            return 1
+        net = str(p.get("net") or "")
+        if not net or not p["layers"]:
+            return None
+        ly = p["layers"][0]
+        has_in = False
+        has_out = False
+        for sn, sx1, sy1, sx2, sy2, _ in self._near_segs(ly, p["x"] - 0.1, p["y"] - 0.1, p["x"] + 0.1, p["y"] + 0.1):
+            if sn != net or _segment_to_pad_edge_dist((sx1, sy1), (sx2, sy2), p) > 0.05:
+                continue
+            d1 = math.hypot(sx1 - p["x"], sy1 - p["y"])
+            d2 = math.hypot(sx2 - p["x"], sy2 - p["y"])
+            ox, oy = (sx2, sy2) if d2 >= d1 else (sx1, sy1)
+            dot = (ox - p["x"]) * ux + (oy - p["y"]) * uy
+            if dot > 0.15:
+                has_out = True
+            elif dot < -0.15:
+                has_in = True
+        for vn, vx, vy, _ in self._near_vias(p["x"] - 1.5, p["y"] - 1.5, p["x"] + 1.5, p["y"] + 1.5):
+            if vn == net and math.hypot(vx - p["x"], vy - p["y"]) <= 1.2:
+                return 1
+        if has_out:
+            return 0
+        if has_in:
+            return 1
+        return None
+
+    def _place_staggered_cross_layer_via(
+        self,
+        net: str,
+        p: dict[str, Any],
+        pad_layer: str,
+        tgt_layer: str,
+        w_stub: float,
+        hw_stub: float,
+        ux: float,
+        uy: float,
+        ext: float,
+        *,
+        allow_inward: bool,
+        adj_outward_pads: list[dict[str, Any]],
+        role: str = "fanout",
+    ) -> dict[str, Any] | None:
+        """Drop a cross-layer via (`tgt_layer`) without belly room, respecting strict wire/via clearance."""
+        px, py = p["x"], p["y"]
+        tx, ty = -uy, ux  # tangent along pad row
+        directions: list[tuple[bool, float, float]] = []
+        if allow_inward:
+            directions.append((True, -ux, -uy))
+        directions.append((False, ux, uy))
+        for is_in, dx, dy in directions:
+            entry = self._pad_wide_entry_point(p, net, hw_stub, inward=is_in)
+            ex, ey = entry
+            entry_pts: list[tuple[float, float]] = [entry]
+            if is_in and ext >= 0.45:
+                # Try both pad-axis inner tip and lateral inner corners inside pad copper for strict wire-wire clearance
+                lat_max = max(0.0, (p["hh"] if abs(ux) > 0.5 else p["hw"]) - 0.04)
+                for ls in (0.0, -lat_max, lat_max):
+                    cand_e = (_rf(px + dx * max(0.0, ext - 0.08) + tx * ls), _rf(py + dy * max(0.0, ext - 0.08) + ty * ls))
+                    if cand_e not in entry_pts:
+                        entry_pts.append(cand_e)
+            for ep_pt in entry_pts:
+                ex, ey = ep_pt
+                for dist in (0.65, 0.85, 1.05, 1.35, 1.70):
+                    for lat in (0.0, -0.25, 0.25, -0.50, 0.50, -0.75, 0.75):
+                        vx = _rf(round((px + dx * (ext + dist) + tx * lat) * 20.0) / 20.0)
+                        vy = _rf(round((py + dy * (ext + dist) + ty * lat) * 20.0) / 20.0)
+                        if not self.point_ok(net, tgt_layer, vx, vy, hw_stub, is_via=True, stub_mode=False):
+                            continue
+                        if not self.seg_ok(net, pad_layer, ex, ey, vx, vy, hw_stub, stub_mode=True):
+                            continue
+                        if not self._fanout_stub_clears_wires(net, pad_layer, ex, ey, vx, vy, hw_stub):
+                            continue
+                        if not self.angle_ok(net, pad_layer, vx, vy, ex - vx, ey - vy, 94.0):
+                            continue
+                        pinches = False
+                        for q in adj_outward_pads:
+                            qn = str(q.get("net") or "")
+                            if not qn or qn == net:
+                                continue
+                            qc = self.req_clearance(net, qn)
+                            q_far = (q["x"] + ux * (ext + 1.8), q["y"] + uy * (ext + 1.8))
+                            if point_to_segment_dist((vx, vy), (q["x"], q["y"]), q_far) < self.via_radius + qc + 0.05:
+                                pinches = True
+                                break
+                        if pinches:
+                            continue
+                        self.commit_polyline(net, pad_layer, [(ex, ey), (vx, vy)], w_stub, vias=[(vx, vy)], role=role)
+                        return {
+                            "ref": f"{p['ref']}_{p['pnum']}_FV",
+                            "pnum": "1",
+                            "ptype": "thru_hole",
+                            "layers": list(self.layers),
+                            "net": net,
+                            "x_mm": vx,
+                            "y_mm": vy,
+                            "x": vx,
+                            "y": vy,
+                            "hw": self.via_radius,
+                            "hh": self.via_radius,
+                        }
+        return None
+
+    def fanout_high_clearance_fine_pitch_pads(
+        self,
+        *,
+        only_nets: set[str] | None = None,
+        emit_outward_stubs: bool = False,
+        soft_lock: bool = False,
+    ) -> int:
+        """Odd-even alternating cross-layer pre-fanout for fine-pitch (`<= 0.65`) high-clearance SMD runs."""
+        if not self.allow_vias or len(self.signal_layers) < 2:
+            return 0
+        stub_role = "prefanout_soft" if soft_lock else "fanout"
+        placed = 0
+        for ref in sorted(self.fine_pitch_refs):
+            ep_info = self.fp_ep_info[ref]
+            pitch = float(ep_info.get("min_pitch_mm") or 0.5)
+            has_ep = bool(ep_info.get("has_ep"))
+            has_belly = bool(ep_info.get("has_belly_room")) and (not has_ep)
+            by_side: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+            for p in ep_info.get("periph_pads") or ():
+                if not p.get("layers"):
+                    continue
+                sname, _, _, _ = self._pad_exit_dir(p, inward=False)
+                if sname:
+                    by_side[(sname, p["layers"][0])].append(p)
+            for (sname, pad_layer), spades in sorted(by_side.items()):
+                spades.sort(key=lambda q: q["y"] if sname in ("left", "right") else q["x"])
+                runs: list[list[dict[str, Any]]] = [[spades[0]]]
+                for q in spades[1:]:
+                    prev = runs[-1][-1]
+                    if math.hypot(q["x"] - prev["x"], q["y"] - prev["y"]) <= 1.2 * pitch + 1e-4:
+                        runs[-1].append(q)
+                    else:
+                        runs.append([q])
+                tgt_layer = "B.Cu" if (pad_layer == "F.Cu" and "B.Cu" in self.signal_layers) else (
+                    self.signal_layers[0] if self.signal_layers[0] != pad_layer else self.signal_layers[-1]
+                )
+                for run in runs:
+                    if len(run) < 2:
+                        continue
+                    hc_idxs: set[int] = set()
+                    for idx in range(len(run) - 1):
+                        na, nb = str(run[idx].get("net") or ""), str(run[idx + 1].get("net") or "")
+                        if not na or not nb or na == nb:
+                            continue
+                        w_avg = 0.5 * (self.net_track_width(na) + self.net_track_width(nb))
+                        if self.req_clearance(na, nb) > pitch - w_avg + 0.02:
+                            hc_idxs.update((idx, idx + 1))
+                    if not hc_idxs:
+                        continue
+                    parities: dict[int, int] = {}
+                    for idx, q in enumerate(run):
+                        _, ux_q, uy_q, _ = self._pad_exit_dir(q, inward=False)
+                        par = self._pad_existing_escape_parity(q, ux_q, uy_q)
+                        if par is not None:
+                            parities[idx] = par
+                    for idx in sorted(hc_idxs):
+                        p = run[idx]
+                        net = str(p.get("net") or "")
+                        if idx in parities or not net or (only_nets is not None and net not in only_nets):
+                            continue
+                        ncs = {c.upper() for c in self.rules.net_classes(net)}
+                        if is_gnd_name(net) or ("POWER" in ncs) or ("RF_50" in ncs) or net in self.diff_net_to_pair:
+                            continue
+                        pads_n = self.net_pads.get(net) or []
+                        if p not in pads_n or len(pads_n) < 2:
+                            continue
+                        if min(math.hypot(o["x"] - p["x"], o["y"] - p["y"]) for o in pads_n if o is not p) <= 2.5:
+                            continue
+                        anchor = min(parities.keys(), key=lambda k: (abs(k - idx), k)) if parities else None
+                        parity = (parities[anchor] + abs(idx - anchor)) % 2 if anchor is not None else (idx % 2)
+                        parities[idx] = parity
+                        _, ux, uy, ext = self._pad_exit_dir(p, inward=False)
+                        dru_w = self.rules._dru_constraint_max("track_width", net) or 0.0
+                        w_stub = max(dru_w, min(self.net_track_width(net), 0.25))
+                        hw_stub = 0.5 * w_stub
+                        if parity == 1:
+                            vnode = self._try_belly_inward_via(
+                                net, p, tgt_layer, w_stub, hw_stub, role=stub_role, force_inward=True
+                            ) if has_belly else None
+                            if vnode is None:
+                                adj_out = [run[k] for k in (idx - 1, idx + 1) if k in parities and parities[k] == 0]
+                                vnode = self._place_staggered_cross_layer_via(
+                                    net, p, pad_layer, tgt_layer, w_stub, hw_stub, ux, uy, ext,
+                                    allow_inward=(not has_ep), adj_outward_pads=adj_out, role=stub_role,
+                                )
+                            if vnode is not None:
+                                self.net_pads[net] = [vnode if q is p else q for q in self.net_pads[net]]
+                                self.fanout_vias.append({"ref": ref, "pnum": p["pnum"], "net": net, "at": [vnode["x"], vnode["y"]], "outward_only": not has_belly})
+                                if net in self.hs_nets:
+                                    self.pending_stitch.append((vnode["x"], vnode["y"]))
+                                placed += 1
+                        else:
+                            out_pt = (_rf(p["x"] + ux * (ext + 0.55)), _rf(p["y"] + uy * (ext + 0.55)))
+                            self.pad_escape_map[id(p)] = out_pt
+                            if emit_outward_stubs:
+                                for d_out in (0.55, 0.40):
+                                    ex = _rf(p["x"] + ux * (ext + d_out))
+                                    ey = _rf(p["y"] + uy * (ext + d_out))
+                                    if (
+                                        self.point_ok(net, pad_layer, ex, ey, hw_stub, stub_mode=False)
+                                        and self.seg_ok(net, pad_layer, p["x"], p["y"], ex, ey, hw_stub, stub_mode=True)
+                                        and self._fanout_stub_clears_wires(net, pad_layer, p["x"], p["y"], ex, ey, hw_stub)
+                                        and self.angle_ok(net, pad_layer, p["x"], p["y"], ux, uy, 94.0)
+                                    ):
+                                        self.commit_polyline(net, pad_layer, [(p["x"], p["y"]), (ex, ey)], w_stub, role=stub_role)
+                                        placed += 1
+                                        break
+        return placed
+
     def _build_companion_field(self, ref_net: str, radius_mm: float = 4.0) -> dict[str, Any]:
         """Build a 2mm spatial hash of `ref_net` copper segments for companion differential-pair routing."""
         seg_bins: dict[str, dict[tuple[int, int], list[tuple[float, float, float, float]]]] = {}
@@ -2741,6 +3282,123 @@ class BoardRouter:
             return 0.12 * step_len
         return 0.65 * step_len
 
+    def default_max_expansions(
+        self,
+        dist_est: float = 20.0,
+        *,
+        is_gnd: bool = False,
+        is_critical: bool = False,
+        ignore_congestion: bool = False,
+    ) -> int:
+        """Compute default A* expansion budget, scaling up for <=0.50 mm ultra-fine-pitch boards."""
+        if self.max_expansions_override is not None:
+            return int(self.max_expansions_override)
+        if self.has_ultra_fine_pitch and len(self.layers) >= 2:
+            if is_gnd:
+                return 7000
+            if (not ignore_congestion) and len(self.failed_connections) >= 3:
+                return min(18000, max(10000, int(dist_est * 450)))
+            return min(80000, max(60000, int(dist_est * 1200)))
+        return 7000 if is_gnd else min(11000, max(4000, int(dist_est * 350)))
+
+    def _escape_smd_pads_to_layer(
+        self,
+        net: str,
+        width: float,
+        target_layer: str,
+        *,
+        pads: list[dict[str, Any]] | None = None,
+        gnd_stitch: bool = True,
+        role: str = "signal",
+        stagger_index: int = 0,
+    ) -> int:
+        """Escape un-escaped SMD pads on `net` onto `target_layer` via short stub + transition via."""
+        if not self.allow_vias or target_layer not in self.layers:
+            return 0
+        cand_pads = list(pads) if pads is not None else list(self.net_pads.get(net) or ())
+        placed = 0
+        dru_min_w = self.rules._dru_constraint_max("track_width", net) or 0.0
+        base_dists = (0.70, 0.95, 1.25, 1.55, 1.90, 2.25)
+        stagger_dists = (1.35, 1.65, 1.05, 1.95, 0.75, 2.30) if (stagger_index % 2 == 1) else base_dists
+
+        for idx_p, p in enumerate(cand_pads):
+            if p.get("ptype") != "smd" or target_layer in (p.get("layers") or ()):
+                continue
+            px, py = float(p["x"]), float(p["y"])
+            # Skip if already touching an existing same-net via
+            already_via = any(
+                vn == net and math.hypot(vx - px, vy - py) <= max(p["hw"], p["hh"]) + vrad + 1.6
+                and len(self._net_connected_islands(net, [
+                    p,
+                    {
+                        "x_mm": vx,
+                        "y_mm": vy,
+                        "x": vx,
+                        "y": vy,
+                        "hw": vrad,
+                        "hh": vrad,
+                        "size_w_mm": 2.0 * vrad,
+                        "size_h_mm": 2.0 * vrad,
+                        "shape": "circle",
+                        "layers": list(self.layers),
+                    },
+                ])) <= 1
+                for vn, vx, vy, vrad in self.vias
+            )
+            if already_via:
+                continue
+
+            pad_ly = p["layers"][0] if p.get("layers") else self.layers[0]
+            p_dim = min(float(p.get("size_w_mm", width)), float(p.get("size_h_mm", width)))
+            is_fp = str(p.get("ref") or "") in self.fine_pitch_refs
+            w_stub = min(width, max(0.12 if is_fp else 0.15, dru_min_w, p_dim * 0.90))
+            hw_stub = 0.5 * w_stub
+            sx, sy = self._pad_wide_entry_point(p, net, hw_stub, inward=False)
+
+            side, ux, uy, ext = self._pad_exit_dir(p, inward=False)
+            dirs: list[tuple[float, float]] = []
+            if side and (abs(ux) > 1e-3 or abs(uy) > 1e-3):
+                dirs.append((ux, uy))
+            for cand_d in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+                           (0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071)):
+                if cand_d not in dirs:
+                    dirs.append(cand_d)
+            eff_ext = ext if side else max(float(p["hw"]), float(p["hh"]))
+
+            escaped_this_pad = False
+            dists = stagger_dists if ((stagger_index + idx_p) % 2 == 1) else base_dists
+            for dux, duy in dirs[:4]:
+                nx_u, ny_u = -duy, dux
+                for d_out in dists:
+                    for lat in (0.0, 0.40, -0.40, 0.75, -0.75):
+                        vx = _rf(sx + dux * (eff_ext + d_out) + nx_u * lat)
+                        vy = _rf(sy + duy * (eff_ext + d_out) + ny_u * lat)
+                        if not self.point_ok(net, pad_ly, vx, vy, hw_stub, is_via=True, stub_mode=True):
+                            continue
+                        if self._via_hits_fp_corridor(net, vx, vy):
+                            continue
+                        if abs(lat) <= 1e-4:
+                            pts = [(sx, sy), (vx, vy)]
+                        else:
+                            mx = _rf(sx + dux * (eff_ext + d_out * 0.55))
+                            my = _rf(sy + duy * (eff_ext + d_out * 0.55))
+                            pts = [(sx, sy), (mx, my), (vx, vy)]
+                        if all(
+                            self.seg_ok(net, pad_ly, a[0], a[1], b[0], b[1], hw_stub, stub_mode=True, ignore_pad_ids={id(p)})
+                            for a, b in zip(pts, pts[1:])
+                        ):
+                            self.commit_polyline(net, pad_ly, pts, w_stub, vias=[(vx, vy)], role=role)
+                            if gnd_stitch:
+                                self.pending_stitch.append((vx, vy))
+                            placed += 1
+                            escaped_this_pad = True
+                            break
+                    if escaped_this_pad:
+                        break
+                if escaped_this_pad:
+                    break
+        return placed
+
     def route_diff_pair_coupled(
         self,
         p_net: str,
@@ -2784,72 +3442,129 @@ class BoardRouter:
             return sc, sk_eff, vdiff
 
         snap_before = self._snapshot_router_state()
-        ok_p1 = self.route_net_mst(
-            p_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
-            gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
-        )
-        comp_p = self._build_companion_field(p_net, radius_mm=4.0) if ok_p1 else None
-        ok_n1 = self.route_net_mst(
-            n_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
-            gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
-            companion_field=comp_p,
-        )
-        score1, skew1, vdiff1 = _pair_metrics(ok_p1, ok_n1)
-        if ok_p1 and ok_n1 and vdiff1 <= 1 and skew1 <= 1.8:
-            return True, True
-        if not ok_p1 and not ok_n1:
-            return False, False
+        will_multi_fb = bool(fallback_vias and (not allow_vias) and self.allow_vias and len(self.signal_layers) > 1)
+        prev_init_exp = self.max_expansions_override
+        if will_multi_fb:
+            self.max_expansions_override = min(prev_init_exp, 25000) if prev_init_exp is not None else 25000
+        try:
+            ok_p1 = self.route_net_mst(
+                p_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
+                gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
+            )
+            comp_p = self._build_companion_field(p_net, radius_mm=4.0) if ok_p1 else None
+            ok_n1 = self.route_net_mst(
+                n_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
+                gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
+                companion_field=comp_p,
+            )
+            score1, skew1, vdiff1 = _pair_metrics(ok_p1, ok_n1)
+            if ok_p1 and ok_n1 and vdiff1 <= 1 and skew1 <= 1.8:
+                return True, True
+            if not ok_p1 and not ok_n1 and not will_multi_fb:
+                return False, False
 
-        best_score = score1
-        best_res = (ok_p1, ok_n1)
-        best_snap = self._snapshot_router_state()
-
-        # Retry reversed order (N first, then P with companion guidance) so inner trace hugs obstacles without pinching outer trace
-        self._restore_router_state(snap_before)
-        ok_n2 = self.route_net_mst(
-            n_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
-            gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
-        )
-        comp_n = self._build_companion_field(n_net, radius_mm=4.0) if ok_n2 else None
-        ok_p2 = self.route_net_mst(
-            p_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
-            gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
-            companion_field=comp_n,
-        )
-        score2, skew2, _ = _pair_metrics(ok_p2, ok_n2)
-        if score2 < best_score:
-            best_score = score2
-            best_res = (ok_p2, ok_n2)
+            best_score = score1
+            best_res = (ok_p1, ok_n1)
             best_snap = self._snapshot_router_state()
 
-        # If single-layer routing forced a large wrap-around detour (e.g. mirrored connector->ESD pinout), try clean via crossover
+            # Retry reversed order (N first, then P with companion guidance) so inner trace hugs obstacles without pinching outer trace
+            self._restore_router_state(snap_before)
+            ok_n2 = self.route_net_mst(
+                n_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
+                gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
+            )
+            comp_n = self._build_companion_field(n_net, radius_mm=4.0) if ok_n2 else None
+            ok_p2 = self.route_net_mst(
+                p_net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
+                gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role="diff",
+                companion_field=comp_n,
+            )
+            score2, skew2, _ = _pair_metrics(ok_p2, ok_n2)
+            if score2 < best_score:
+                best_score = score2
+                best_res = (ok_p2, ok_n2)
+                best_snap = self._snapshot_router_state()
+        finally:
+            self.max_expansions_override = prev_init_exp
+
+        # If single-layer routing failed or forced a large wrap-around detour, try clean via crossover with boosted search
+        both_ok_1 = ok_p1 and ok_n1
+        both_ok_2 = ok_p2 and ok_n2
+        best_complete_skew = min(
+            [sk for ok_ab, sk in ((both_ok_1, skew1), (both_ok_2, skew2)) if ok_ab],
+            default=float("inf"),
+        )
         if (
             fallback_vias
             and (not allow_vias)
             and self.allow_vias
             and len(self.signal_layers) > 1
-            and min(skew1, skew2) > 6.0
+            and ((not (both_ok_1 or both_ok_2)) or best_complete_skew > 6.0)
         ):
-            for first_n, second_n in ((p_net, n_net), (n_net, p_net)):
-                self._restore_router_state(snap_before)
-                ok_a = self.route_net_mst(
-                    first_n, width, self.signal_layers, allow_vias=True, prefer_layer=prefer_layer,
-                    gnd_stitch=True, fallback_vias=True, role="diff",
-                )
-                comp_a = self._build_companion_field(first_n, radius_mm=4.0) if ok_a else None
-                ok_b = self.route_net_mst(
-                    second_n, width, self.signal_layers, allow_vias=True, prefer_layer=prefer_layer,
-                    gnd_stitch=True, fallback_vias=True, role="diff",
-                    companion_field=comp_a,
-                )
-                ok_pc, ok_nc = (ok_a, ok_b) if first_n == p_net else (ok_b, ok_a)
-                sc_c, sk_c, _ = _pair_metrics(ok_pc, ok_nc)
-                if sc_c < best_score:
-                    best_score = sc_c
-                    best_res = (ok_pc, ok_nc)
-                    best_snap = self._snapshot_router_state()
-                if ok_pc and ok_nc and sk_c <= 2.0:
-                    break
+            pref_cur = prefer_layer or self.signal_layers[0]
+            alt_layer = (
+                "B.Cu"
+                if ("B.Cu" in self.signal_layers and pref_cur != "B.Cu")
+                else next((ly for ly in self.signal_layers if ly != pref_cur), self.signal_layers[-1])
+            )
+            min_diff_exp = (
+                (25000 if len(self.failed_connections) >= 3 else 65000)
+                if (self.has_ultra_fine_pitch and len(self.layers) >= 2)
+                else 16000
+            )
+            prev_exp = self.max_expansions_override
+            self.max_expansions_override = max(prev_exp or 0, min_diff_exp)
+            try:
+                # Phase A: Symmetric SMD pad escape onto alternate layer + coupled single-layer routing on alt_layer
+                alt_good = False
+                for first_n, second_n, s_idx_a, s_idx_b in ((p_net, n_net, 0, 1), (n_net, p_net, 1, 0)):
+                    self._restore_router_state(snap_before)
+                    self._escape_smd_pads_to_layer(first_n, width, alt_layer, gnd_stitch=True, role="diff", stagger_index=s_idx_a)
+                    self._escape_smd_pads_to_layer(second_n, width, alt_layer, gnd_stitch=True, role="diff", stagger_index=s_idx_b)
+                    ok_a = self.route_net_mst(
+                        first_n, width, [alt_layer], allow_vias=False, prefer_layer=alt_layer,
+                        gnd_stitch=True, fallback_vias=False, role="diff",
+                    )
+                    comp_a = self._build_companion_field(first_n, radius_mm=4.0) if ok_a else None
+                    ok_b = self.route_net_mst(
+                        second_n, width, [alt_layer], allow_vias=False, prefer_layer=alt_layer,
+                        gnd_stitch=True, fallback_vias=False, role="diff",
+                        companion_field=comp_a,
+                    )
+                    ok_pc, ok_nc = (ok_a, ok_b) if first_n == p_net else (ok_b, ok_a)
+                    sc_c, sk_c, _ = _pair_metrics(ok_pc, ok_nc)
+                    if sc_c < best_score:
+                        best_score = sc_c
+                        best_res = (ok_pc, ok_nc)
+                        best_snap = self._snapshot_router_state()
+                    if ok_pc and ok_nc and sk_c <= 2.0:
+                        alt_good = True
+                        break
+
+                # Phase B: Multi-layer allow_vias=True fallback if pure alt-layer did not resolve cleanly
+                if not alt_good:
+                    for first_n, second_n in ((p_net, n_net), (n_net, p_net)):
+                        self._restore_router_state(snap_before)
+                        ok_a = self.route_net_mst(
+                            first_n, width, self.signal_layers, allow_vias=True, prefer_layer=prefer_layer,
+                            gnd_stitch=True, fallback_vias=True, role="diff",
+                        )
+                        comp_a = self._build_companion_field(first_n, radius_mm=4.0) if ok_a else None
+                        ok_b = self.route_net_mst(
+                            second_n, width, self.signal_layers, allow_vias=True, prefer_layer=prefer_layer,
+                            gnd_stitch=True, fallback_vias=True, role="diff",
+                            companion_field=comp_a,
+                        )
+                        ok_pc, ok_nc = (ok_a, ok_b) if first_n == p_net else (ok_b, ok_a)
+                        sc_c, sk_c, _ = _pair_metrics(ok_pc, ok_nc)
+                        if sc_c < best_score:
+                            best_score = sc_c
+                            best_res = (ok_pc, ok_nc)
+                            best_snap = self._snapshot_router_state()
+                        if ok_pc and ok_nc and sk_c <= 2.0:
+                            break
+            finally:
+                self.max_expansions_override = prev_exp
 
         self._restore_router_state(best_snap)
         return best_res
@@ -2881,11 +3596,10 @@ class BoardRouter:
         eff_allow_vias = bool(allow_vias and self.allow_vias and len(allowed_layers) > 1)
         dist_est = math.hypot(float(goal_xy[0]) - float(start_xy[0]), float(goal_xy[1]) - float(start_xy[1]))
         if max_expansions is None:
-            if self.max_expansions_override is not None:
-                max_expansions = self.max_expansions_override
-            else:
-                max_expansions = 7000 if is_gnd_name(net) else min(11000, max(4000, int(dist_est * 350)))
-        h_weight = 1.55 if dist_est > 35.0 else 1.38
+            is_crit = (role in ("diff", "hs")) or (net in self.diff_net_to_pair)
+            max_expansions = self.default_max_expansions(dist_est, is_gnd=is_gnd_name(net), is_critical=is_crit)
+        hw_base = float(self.hparams.heuristic_weight)
+        h_weight = max(hw_base, 1.55 * (hw_base / 1.38)) if dist_est > 35.0 else hw_base
 
         hw = 0.5 * width
         sx, sy = float(start_xy[0]), float(start_xy[1])
@@ -3277,7 +3991,7 @@ class BoardRouter:
                     if dot <= 0.5:
                         turn_pen = 0.65
                     elif dot < 0.999:
-                        turn_pen = 0.22
+                        turn_pen = float(self.hparams.turn_pen_45)
                 npx, npy = self.pt_mm(nx_i, ny_i)
                 k_cur = (net, ly, round(px * 100), round(py * 100))
                 if k_cur in self.node_vecs:
@@ -3325,7 +4039,7 @@ class BoardRouter:
                     for nl in allowed_layers:
                         if nl == ly:
                             continue
-                        ng = g + 4.0 + via_corr_pen
+                        ng = g + float(self.hparams.via_cost) + via_corr_pen
                         nst = (nl, ix, iy)
                         if ng < best_g.get(nst, 1e18) - 1e-6:
                             best_g[nst] = ng
@@ -4159,6 +4873,14 @@ class BoardRouter:
             r_esc = self.pad_escape(r_node, dist_out=0.50) if r_node["ptype"] == "smd" else (r_node["x"], r_node["y"])
             c_dim = min(float(c_node.get("size_w_mm", width)), float(c_node.get("size_h_mm", width))) if c_node["ptype"] == "smd" else None
             r_dim = min(float(r_node.get("size_w_mm", width)), float(r_node.get("size_h_mm", width))) if r_node["ptype"] == "smd" else None
+            will_fallback_vias = (
+                fallback_vias
+                and self.allow_vias
+                and len(self.signal_layers) > 1
+                and ((not allow_vias) or (set(layers) != set(self.signal_layers)))
+            )
+            cap1 = (min(exp_cap, 15000) if exp_cap is not None else 15000) if (use_strict or will_fallback_vias) else exp_cap
+            cap2 = (min(exp_cap, 18000) if exp_cap is not None else 18000) if will_fallback_vias else exp_cap
             ok_p = self.astar_route(
                 net,
                 (c_node["x"], c_node["y"]),
@@ -4172,7 +4894,7 @@ class BoardRouter:
                 goal_esc=r_esc,
                 start_layers=c_node["layers"],
                 goal_layers=r_node["layers"],
-                max_expansions=exp_cap,
+                max_expansions=cap1,
                 strict_angles=use_strict,
                 role=role,
                 start_pad_dim=c_dim,
@@ -4195,7 +4917,7 @@ class BoardRouter:
                     goal_esc=r_esc,
                     start_layers=c_node["layers"],
                     goal_layers=r_node["layers"],
-                    max_expansions=exp_cap,
+                    max_expansions=cap2,
                     strict_angles=False,
                     role=role,
                     start_pad_dim=c_dim,
@@ -4204,13 +4926,7 @@ class BoardRouter:
                     goal_pad=r_node,
                     companion_field=companion_field,
                 )
-            if (
-                not ok_p
-                and fallback_vias
-                and self.allow_vias
-                and len(self.signal_layers) > 1
-                and ((not allow_vias) or (set(layers) != set(self.signal_layers)))
-            ):
+            if not ok_p and will_fallback_vias:
                 ok_p = self.astar_route(
                     net,
                     (c_node["x"], c_node["y"]),
@@ -4382,6 +5098,86 @@ class BoardRouter:
             connected.extend(rem_islands.pop(isl_idx))
         return ok_all
 
+    def route_residual_2via_escape(
+        self,
+        net: str,
+        width: float,
+        alt_layer: str = "B.Cu",
+        *,
+        gnd_stitch: bool = True,
+        role: str = "signal",
+    ) -> bool:
+        """Attempt 2-via alternate-layer escape + reroute for a stubborn residual single-ended net."""
+        if not self.allow_vias or len(self.signal_layers) < 2:
+            return False
+        eff_alt = alt_layer if alt_layer in self.signal_layers else self.signal_layers[-1]
+        nodes = list(self.net_pads.get(net) or ())
+        uniq: list[dict[str, Any]] = []
+        for p in nodes:
+            if not any(math.hypot(p["x"] - q["x"], p["y"] - q["y"]) < 0.05 for q in uniq):
+                uniq.append(p)
+        if len(uniq) < 2:
+            return True
+
+        def _aug_islands() -> list[list[dict[str, Any]]]:
+            existing_vias = [(vx, vy, vrad) for vn, vx, vy, vrad in self.vias if vn == net]
+            if not existing_vias:
+                return self._net_connected_islands(net, uniq)
+            via_nodes = [
+                {
+                    "ref": f"VIA_{idx_v}", "pnum": "1", "ptype": "thru_hole",
+                    "layers": list(self.layers), "net": net,
+                    "x_mm": vx, "y_mm": vy, "x": vx, "y": vy, "hw": vrad, "hh": vrad,
+                }
+                for idx_v, (vx, vy, vrad) in enumerate(existing_vias)
+            ]
+            real_ids = {id(n) for n in uniq}
+            return [
+                isl for isl in self._net_connected_islands(net, uniq + via_nodes)
+                if any(id(n) in real_ids for n in isl)
+            ]
+
+        islands = _aug_islands()
+        if len(islands) <= 1:
+            return True
+
+        snap = self._snapshot_router_state()
+        endpoint_pads: list[dict[str, Any]] = []
+        base_isl = islands[0]
+        for isl in islands[1:]:
+            best_c, best_r, best_d = None, None, 1e18
+            for ca in base_isl:
+                for ra in isl:
+                    d = math.hypot(ca["x"] - ra["x"], ca["y"] - ra["y"])
+                    if d < best_d:
+                        best_d = d
+                        best_c, best_r = ca, ra
+            for ep in (best_c, best_r):
+                if ep is not None and ep.get("ptype") == "smd" and ep not in endpoint_pads:
+                    endpoint_pads.append(ep)
+
+        self._escape_smd_pads_to_layer(net, width, eff_alt, pads=endpoint_pads, gnd_stitch=gnd_stitch, role=role)
+        # Purge stale failed entries for this net before retrying via alt layer
+        self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
+        prev_exp = self.max_expansions_override
+        self.max_expansions_override = max(prev_exp or 0, 65000 if self.has_ultra_fine_pitch else 25000)
+        try:
+            route_layers = [eff_alt] + [ly for ly in self.signal_layers if ly != eff_alt]
+            ok = self.route_net_mst(
+                net, width, route_layers, allow_vias=True, prefer_layer=eff_alt,
+                gnd_stitch=gnd_stitch, fallback_vias=True, role=role,
+            )
+        finally:
+            self.max_expansions_override = prev_exp
+
+        if not ok or len(_aug_islands()) > 1:
+            self._restore_router_state(snap)
+            return False
+
+        self.flush_pending_stitch_vias()
+        self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
+        return True
+
     def chamfer_hs_90deg_junctions(self) -> int:
         """Collision-checked 45-degree local chamfer on post-A* 90-deg HS/diff junctions (SI-001)."""
         if not self.new_segments:
@@ -4532,7 +5328,7 @@ class BoardRouter:
                     s["width_mm"],
                     s["layer"],
                     nid,
-                    locked=bool(s.get("locked", False)),
+                    locked=self._final_lock_flag(s["net"], s.get("role", "signal"), bool(s.get("locked", False))),
                 )
             )
             seg_count += 1
@@ -4545,11 +5341,210 @@ class BoardRouter:
                     v["drill_mm"],
                     v["layers"],
                     nid,
-                    locked=bool(v.get("locked", False)),
+                    locked=self._final_lock_flag(v["net"], v.get("role", "signal"), bool(v.get("locked", False))),
                 )
             )
             via_count += 1
         return seg_count, via_count
+
+
+def _route_diff_pair_item(
+    router: BoardRouter,
+    base: str,
+    cfg: dict[str, Any],
+    diff_reports_by_base: dict[str, dict[str, Any]],
+) -> None:
+    p_net, n_net = cfg["p_net"], cfg["n_net"]
+    w_diff = cfg["width"]
+    diff_layers = cfg["layers"]
+    diff_allow_vias = cfg["diff_allow_vias"]
+    pref_l = cfg["prefer_layer"]
+    for dnet in (p_net, n_net):
+        if len(router.net_pads.get(dnet) or ()) >= 2:
+            router.precluster_intra_component_net(
+                dnet, w_diff, diff_layers, allow_vias=diff_allow_vias, prefer_layer=pref_l, gnd_stitch=diff_allow_vias, role="diff",
+            )
+    router.route_diff_pair_coupled(
+        p_net, n_net, w_diff, diff_layers, allow_vias=False, prefer_layer=pref_l, gnd_stitch=diff_allow_vias, fallback_vias=diff_allow_vias,
+    )
+    if len(router.net_pads.get(p_net) or ()) >= 2 or len(router.net_pads.get(n_net) or ()) >= 2:
+        eq_res = router.equalize_diff_pair(p_net, n_net, max_skew_mm=router.diff_skew_limits.get(base, 0.5))
+        eq_res["pair"] = base
+        diff_reports_by_base[base] = eq_res
+
+
+def _run_pathfinder_reroute(
+    router: BoardRouter,
+    rules: RoutingRules,
+    sig_layers: list[str],
+    default_layer: str,
+    net_route_cfg: dict[str, dict[str, Any]],
+    diff_route_cfg: dict[str, dict[str, Any]],
+    diff_reports_by_base: dict[str, dict[str, Any]],
+    *,
+    is_recovery_mode: bool,
+    hparams: RoutingHyperParams | None = None,
+) -> tuple[int, int]:
+    """Run up to 3 PathFinder rip-up & reroute rounds supporting both single-ended nets and differential pairs."""
+    init_failed = len(router.failed_connections)
+    best_failed = init_failed
+    best_snap = router._snapshot_router_state()
+    best_diff_reports = dict(diff_reports_by_base)
+    ripup_rounds = 0
+    rr_t0 = time.monotonic()
+    prev_max_exp = router.max_expansions_override
+    min_rr_exp = 65000 if (router.has_ultra_fine_pitch and len(router.layers) >= 2) else 12000
+    if router.max_expansions_override is None or router.max_expansions_override < min_rr_exp:
+        router.max_expansions_override = min_rr_exp
+    hist_step = float((hparams or router.hparams).history_cost_step)
+
+    def _ensure_single_cfg(net_name: str) -> dict[str, Any]:
+        if net_name in net_route_cfg:
+            return net_route_cfg[net_name]
+        ncs_u = {c.upper() for c in rules.net_classes(net_name)}
+        w_n = router.net_track_width(net_name)
+        if "POWER" in ncs_u or is_gnd_name(net_name):
+            in_ly = [str(pr["layer"]) for pr in (router.pours_by_net.get(net_name) or ()) if pr.get("layer") in router.plane_layers]
+            cfg_n = {
+                "width": w_n,
+                "layers": (in_ly + [ly for ly in sig_layers if ly not in in_ly]) if (in_ly and router.allow_vias) else sig_layers,
+                "allow_vias": router.allow_vias,
+                "prefer_layer": in_ly[0] if (in_ly and router.allow_vias) else default_layer,
+                "gnd_stitch": False,
+                "fallback_vias": router.allow_vias,
+                "role": "power",
+            }
+        else:
+            is_hs_n = (net_name in router.hs_nets) or bool(ncs_u & {"SPI", "HS_CLK", "RF_50"})
+            pref_n = "B.Cu" if ("SPI" in ncs_u and "B.Cu" in sig_layers and router.allow_vias and len(sig_layers) > 1) else default_layer
+            cfg_n = {
+                "width": w_n,
+                "layers": sig_layers,
+                "allow_vias": router.allow_vias,
+                "prefer_layer": pref_n,
+                "gnd_stitch": is_hs_n,
+                "fallback_vias": router.allow_vias,
+                "role": "hs" if is_hs_n else "signal",
+            }
+        net_route_cfg[net_name] = cfg_n
+        return cfg_n
+
+    prev_round_failed = init_failed
+    try:
+        for rr_round in range(1, 4):
+            if not router.failed_connections or (time.monotonic() - rr_t0) > 75.0:
+                break
+            ripup_rounds = rr_round
+            failed_items: list[tuple[str, str]] = []
+            seen_items: set[tuple[str, str]] = set()
+            seen_fnets: set[str] = set()
+            aabbs: list[tuple[float, float, float, float]] = []
+            for fc in router.failed_connections:
+                fn = str(fc.get("net") or "")
+                if fn in router.diff_net_to_pair:
+                    base = router.diff_net_to_pair[fn]
+                    key = ("diff", base)
+                    if base in diff_route_cfg and key not in seen_items:
+                        seen_items.add(key)
+                        failed_items.append(key)
+                        seen_fnets.update((diff_route_cfg[base]["p_net"], diff_route_cfg[base]["n_net"]))
+                elif fn in net_route_cfg:
+                    key = ("net", fn)
+                    if key not in seen_items:
+                        seen_items.add(key)
+                        failed_items.append(key)
+                        seen_fnets.add(fn)
+                fxy, txy = fc.get("from_xy"), fc.get("to_xy")
+                if fxy and txy:
+                    aabbs.append((min(float(fxy[0]), float(txy[0])) - 3.0, min(float(fxy[1]), float(txy[1])) - 3.0,
+                                  max(float(fxy[0]), float(txy[0])) + 3.0, max(float(fxy[1]), float(txy[1])) + 3.0))
+            if not failed_items:
+                break
+            congested_rr = len(failed_items) > 4
+            router.max_expansions_override = (
+                15000
+                if congested_rr
+                else max(prev_max_exp or 0, min_rr_exp)
+            )
+            victim_cap = 4 if congested_rr else 8
+            for x0, y0, x1, y1 in aabbs:
+                for ly in sig_layers:
+                    for gx in range(max(0, int(math.floor(x0 - router.origin_x))), min(int(math.ceil(router.board_w)), int(math.ceil(x1 - router.origin_x))) + 1):
+                        for gy in range(max(0, int(math.floor(y0 - router.origin_y))), min(int(math.ceil(router.board_h)), int(math.ceil(y1 - router.origin_y))) + 1):
+                            router.history_cost[(ly, gx, gy)] = router.history_cost.get((ly, gx, gy), 0.0) + hist_step
+            victim_hits: dict[tuple[str, str], int] = defaultdict(int)
+            for s in router.new_segments:
+                snet = str(s.get("net") or "")
+                if not snet or snet in seen_fnets or s.get("locked") or s.get("role", "signal") in ("fanout", "plane_via", "stitch", "belly"):
+                    continue
+                item = ("diff", router.diff_net_to_pair[snet]) if snet in router.diff_net_to_pair else ("net", snet)
+                if item[0] == "diff" and item[1] not in diff_route_cfg:
+                    continue
+                if item[0] == "net" and snet not in net_route_cfg:
+                    continue
+                sx1, sy1, sx2, sy2 = float(s["start"][0]), float(s["start"][1]), float(s["end"][0]), float(s["end"][1])
+                if any(max(sx1, sx2) >= x0 and min(sx1, sx2) <= x1 and max(sy1, sy2) >= y0 and min(sy1, sy2) <= y1 for x0, y0, x1, y1 in aabbs):
+                    victim_hits[item] += 1
+            if is_recovery_mode:
+                for ly in router.layers:
+                    for seg in router.segs[ly]:
+                        if id(seg) not in router._unlocked_preloaded_seg_nodes:
+                            continue
+                        snet = str(seg[0] or "")
+                        if not snet or snet in seen_fnets or snet in router.diff_net_to_pair:
+                            continue
+                        if any(max(seg[1], seg[3]) >= x0 and min(seg[1], seg[3]) <= x1 and max(seg[2], seg[4]) >= y0 and min(seg[2], seg[4]) <= y1 for x0, y0, x1, y1 in aabbs):
+                            victim_hits[("net", snet)] += 1
+            victims = [
+                it for it, _ in sorted(victim_hits.items(), key=lambda kv: (-kv[1], kv[0]))
+                if (
+                    it[0] == "net" and router._is_net_rippable(it[1], allow_preloaded_unlocked=is_recovery_mode, allow_diff=True)
+                ) or (
+                    it[0] == "diff" and (
+                        router._is_net_rippable(diff_route_cfg[it[1]]["p_net"], allow_diff=True)
+                        or router._is_net_rippable(diff_route_cfg[it[1]]["n_net"], allow_diff=True)
+                    )
+                )
+            ][:victim_cap]
+            if not victims and rr_round > 1:
+                break
+            for kind, name in failed_items + victims:
+                if kind == "diff":
+                    dcfg = diff_route_cfg[name]
+                    router._rip_up_net(dcfg["p_net"])
+                    router._rip_up_net(dcfg["n_net"])
+                else:
+                    _ensure_single_cfg(name)
+                    router._rip_up_net(name, allow_preloaded_unlocked=is_recovery_mode)
+            router.failed_connections = []
+            if is_recovery_mode:
+                reroute_nets = {name for kind, name in (failed_items + victims) if kind == "net"}
+                if reroute_nets:
+                    router.fanout_residual_fine_pitch_belly_pins(reroute_nets)
+                    router.flush_pending_stitch_vias()
+            for kind, name in failed_items + victims:
+                if kind == "diff":
+                    _route_diff_pair_item(router, name, diff_route_cfg[name], diff_reports_by_base)
+                else:
+                    router.route_net_mst(name, **net_route_cfg[name])
+            router.flush_pending_stitch_vias()
+            cur_failed = len(router.failed_connections)
+            if cur_failed < best_failed:
+                best_failed = cur_failed
+                best_snap = router._snapshot_router_state()
+                best_diff_reports = dict(diff_reports_by_base)
+            if cur_failed == 0:
+                break
+            if congested_rr and rr_round >= 2 and cur_failed >= prev_round_failed:
+                break
+            prev_round_failed = cur_failed
+        if len(router.failed_connections) > best_failed:
+            router._restore_router_state(best_snap)
+            diff_reports_by_base.clear()
+            diff_reports_by_base.update(best_diff_reports)
+    finally:
+        router.max_expansions_override = prev_max_exp
+    return ripup_rounds, max(0, init_failed - len(router.failed_connections))
 
 
 def _net_hpwl(pads: list[dict[str, Any]]) -> float:
@@ -4569,6 +5564,232 @@ _DEFAULT_HYBRID_LOCK_CLASSES: tuple[str, ...] = (
 )
 
 
+def _execute_routing_tiers(
+    router: BoardRouter,
+    rules: RoutingRules,
+    sig_layers: list[str],
+    default_layer: str,
+    rf_clk_nets: list[str],
+    spi_nets: list[str],
+    low_speed_nets: list[str],
+    power_nets: list[str],
+    gnd_nets: list[str],
+    *,
+    target_nets: set[str] | None,
+    critical_only: bool,
+    lock_cls_set: set[str],
+    priority_diff_bases: list[str] | None = None,
+) -> dict[str, Any]:
+    """Execute Tiers 1-5 routing, optionally elevating selected diff pairs ahead of Tier 1."""
+    def _net_in_lock(net_name: str) -> bool:
+        return bool({c.upper() for c in rules.net_classes(net_name)} & lock_cls_set)
+
+    def _pair_in_lock(p_name: str, n_name: str) -> bool:
+        if "DIFF_PAIR" in lock_cls_set:
+            return True
+        p_ncs = {c.upper() for c in rules.net_classes(p_name)}
+        n_ncs = {c.upper() for c in rules.net_classes(n_name)}
+        return bool((p_ncs | n_ncs) & lock_cls_set)
+
+    net_route_cfg: dict[str, dict[str, Any]] = {}
+    diff_reports_by_base: dict[str, dict[str, Any]] = {}
+    diff_route_cfg: dict[str, dict[str, Any]] = {}
+    diff_nets_routed: list[str] = []
+    deferred_diff: list[str] = []
+
+    prio_set = set(priority_diff_bases or ())
+    if prio_set:
+        for base in priority_diff_bases or ():
+            sides = router.diff_pairs.get(base)
+            if not sides:
+                continue
+            p_net, n_net = sides["P"], sides["N"]
+            if target_nets is not None and p_net not in target_nets and n_net not in target_nets:
+                continue
+            if critical_only and not _pair_in_lock(p_net, n_net):
+                continue
+            w_diff = max(router.net_track_width(p_net), router.net_track_width(n_net))
+            diff_allow_vias = router.allow_vias and (not router.forbid_diff_vias)
+            for dnet in (p_net, n_net):
+                if len(router.net_pads.get(dnet) or ()) >= 2:
+                    diff_nets_routed.append(dnet)
+            d_cfg = {
+                "p_net": p_net, "n_net": n_net, "width": w_diff,
+                "layers": [default_layer] if router.allow_vias else sig_layers,
+                "diff_allow_vias": diff_allow_vias, "prefer_layer": default_layer,
+            }
+            diff_route_cfg[base] = d_cfg
+            _route_diff_pair_item(router, base, d_cfg, diff_reports_by_base)
+        router.flush_pending_stitch_vias()
+
+    # Tier 1: RF_50 & HS_CLK
+    routed_rf_clk: list[str] = []
+    deferred_rf_clk: list[str] = []
+    for net in rf_clk_nets:
+        if critical_only and not _net_in_lock(net):
+            deferred_rf_clk.append(net)
+            continue
+        routed_rf_clk.append(net)
+        w = router.net_track_width(net)
+        is_rf = "RF_50" in {c.upper() for c in rules.net_classes(net)}
+        cfg = {
+            "width": w,
+            "layers": [default_layer] if (is_rf or not router.allow_vias) else sig_layers,
+            "allow_vias": (not is_rf) and router.allow_vias,
+            "prefer_layer": default_layer,
+            "gnd_stitch": True,
+            "fallback_vias": (not is_rf) and router.allow_vias,
+            "role": "hs",
+        }
+        net_route_cfg[net] = cfg
+        router.route_net_mst(net, **cfg)
+    router.flush_pending_stitch_vias()
+
+    # Tier 2: Differential pairs + intra-component pre-clustering + guided companion N-net routing + meander equalization
+    for base, sides in sorted(router.diff_pairs.items()):
+        if base in prio_set:
+            continue
+        p_net, n_net = sides["P"], sides["N"]
+        if target_nets is not None and p_net not in target_nets and n_net not in target_nets:
+            continue
+        if critical_only and not _pair_in_lock(p_net, n_net):
+            for dnet in (p_net, n_net):
+                if len(router.net_pads.get(dnet) or ()) >= 2:
+                    deferred_diff.append(dnet)
+            continue
+        w_diff = max(router.net_track_width(p_net), router.net_track_width(n_net))
+        diff_allow_vias = router.allow_vias and (not router.forbid_diff_vias)
+        for dnet in (p_net, n_net):
+            if len(router.net_pads.get(dnet) or ()) >= 2:
+                diff_nets_routed.append(dnet)
+        d_cfg = {
+            "p_net": p_net, "n_net": n_net, "width": w_diff,
+            "layers": [default_layer] if router.allow_vias else sig_layers,
+            "diff_allow_vias": diff_allow_vias, "prefer_layer": default_layer,
+        }
+        diff_route_cfg[base] = d_cfg
+        _route_diff_pair_item(router, base, d_cfg, diff_reports_by_base)
+    router.flush_pending_stitch_vias()
+
+    # Tier 3: SPI / remaining high-speed nets
+    routed_spi: list[str] = []
+    deferred_spi: list[str] = []
+    for net in spi_nets:
+        if critical_only and not _net_in_lock(net):
+            deferred_spi.append(net)
+            continue
+        routed_spi.append(net)
+        w = router.net_track_width(net)
+        pref = "B.Cu" if ("B.Cu" in sig_layers and router.allow_vias and len(sig_layers) > 1) else default_layer
+        cfg = {
+            "width": w, "layers": sig_layers, "allow_vias": router.allow_vias,
+            "prefer_layer": pref, "gnd_stitch": True, "fallback_vias": router.allow_vias, "role": "hs",
+        }
+        net_route_cfg[net] = cfg
+        router.route_net_mst(net, **cfg)
+    router.flush_pending_stitch_vias()
+
+    # Tier 4: General low-speed signals
+    hs_low_routed: list[str] = []
+    deferred_low: list[str] = []
+    for net in low_speed_nets:
+        is_hs = net in router.hs_nets
+        if critical_only:
+            if not _net_in_lock(net):
+                deferred_low.append(net)
+                continue
+            hs_low_routed.append(net)
+        elif is_hs:
+            hs_low_routed.append(net)
+        w = router.net_track_width(net)
+        cfg = {
+            "width": w, "layers": sig_layers, "allow_vias": router.allow_vias,
+            "prefer_layer": default_layer, "gnd_stitch": is_hs, "fallback_vias": router.allow_vias,
+            "role": "hs" if is_hs else "signal",
+        }
+        net_route_cfg[net] = cfg
+        router.route_net_mst(net, **cfg)
+    router.flush_pending_stitch_vias()
+
+    # Tier 5: Non-plane power & GND
+    deferred_power: list[str] = []
+    for net in power_nets + gnd_nets:
+        if (target_nets is None) and (net in router.plane_nets_via_only):
+            continue
+        if critical_only and "POWER" not in lock_cls_set:
+            deferred_power.append(net)
+            continue
+        w = router.net_track_width(net)
+        pours = router.pours_by_net.get(net) or []
+        inner_pour_layers = [str(pr["layer"]) for pr in pours if pr.get("layer") in router.plane_layers]
+        if inner_pour_layers and router.allow_vias:
+            route_layers = inner_pour_layers + [ly for ly in sig_layers if ly not in inner_pour_layers]
+            pref_l = inner_pour_layers[0]
+        else:
+            route_layers = sig_layers
+            pref_l = default_layer
+        cfg = {
+            "width": w, "layers": route_layers, "allow_vias": router.allow_vias,
+            "prefer_layer": pref_l, "gnd_stitch": False, "fallback_vias": router.allow_vias, "role": "power",
+        }
+        net_route_cfg[net] = cfg
+        router.route_net_mst(net, **cfg)
+
+    return {
+        "net_route_cfg": net_route_cfg,
+        "diff_reports_by_base": diff_reports_by_base,
+        "diff_route_cfg": diff_route_cfg,
+        "routed_rf_clk": routed_rf_clk,
+        "deferred_rf_clk": deferred_rf_clk,
+        "diff_nets_routed": diff_nets_routed,
+        "deferred_diff": deferred_diff,
+        "routed_spi": routed_spi,
+        "deferred_spi": deferred_spi,
+        "hs_low_routed": hs_low_routed,
+        "deferred_low": deferred_low,
+        "deferred_power": deferred_power,
+    }
+
+
+def _routing_quality_key(
+    router: BoardRouter,
+    rules: RoutingRules,
+    lock_cls_set: set[str],
+    diff_route_cfg: dict[str, dict[str, Any]],
+    candidate_nets: list[str] | set[str] | None = None,
+) -> tuple[int, int, int]:
+    """Return monotonic quality key `(complete_diff_pairs, complete_critical_nets, -failed_count)`."""
+    failed_nets = {str(fc.get("net") or "") for fc in router.failed_connections}
+    complete_diff_pairs = 0
+    for dcfg in diff_route_cfg.values():
+        pn, nn = dcfg["p_net"], dcfg["n_net"]
+        pads_p = list(router.net_pads.get(pn) or ())
+        pads_n = list(router.net_pads.get(nn) or ())
+        if len(pads_p) < 2 or len(pads_n) < 2:
+            continue
+        if pn in failed_nets or nn in failed_nets:
+            continue
+        if len(router._net_connected_islands(pn, pads_p)) <= 1 and len(router._net_connected_islands(nn, pads_n)) <= 1:
+            complete_diff_pairs += 1
+
+    crit_classes = lock_cls_set | {"RF_50", "HS_CLK", "SPI"}
+    diff_nets = set(router.diff_net_to_pair.keys())
+    complete_critical_nets = 0
+    for net_name in (candidate_nets if candidate_nets is not None else router.net_pads.keys()):
+        if net_name in diff_nets or net_name in failed_nets:
+            continue
+        pads = list(router.net_pads.get(net_name) or ())
+        if len(pads) < 2:
+            continue
+        ncs = {c.upper() for c in rules.net_classes(net_name)}
+        if not (ncs & crit_classes or net_name in router.hs_nets):
+            continue
+        if len(router._net_connected_islands(net_name, pads)) <= 1:
+            complete_critical_nets += 1
+
+    return (complete_diff_pairs, complete_critical_nets, -len(router.failed_connections))
+
+
 def route_pcb_astar(
     pcb_root: list,
     rules: RoutingRules,
@@ -4584,6 +5805,7 @@ def route_pcb_astar(
     target_nets: set[str] | None = None,
     critical_only: bool = False,
     lock_classes: tuple[str, ...] | list[str] | set[str] | None = None,
+    hparams: RoutingHyperParams | None = None,
 ) -> dict[str, Any]:
     """Run the full data-driven 3-tuple A* routing pipeline on a KiCad PCB AST."""
     router = BoardRouter(
@@ -4597,6 +5819,7 @@ def route_pcb_astar(
         max_expansions=max_expansions,
         allowed_layers=allowed_layers,
         allow_vias=allow_vias,
+        hparams=hparams,
     )
 
     raw_lock_cls = _DEFAULT_HYBRID_LOCK_CLASSES if lock_classes is None else lock_classes
@@ -4605,18 +5828,16 @@ def route_pcb_astar(
     def _net_in_lock_classes(net_name: str) -> bool:
         return bool({c.upper() for c in rules.net_classes(net_name)} & lock_cls_set)
 
-    def _diff_pair_in_lock_classes(p_name: str, n_name: str) -> bool:
-        if "DIFF_PAIR" in lock_cls_set:
-            return True
-        p_ncs = {c.upper() for c in rules.net_classes(p_name)}
-        n_ncs = {c.upper() for c in rules.net_classes(n_name)}
-        return bool((p_ncs | n_ncs) & lock_cls_set)
-
     is_recovery_mode = target_nets is not None
     if not is_recovery_mode:
         router.run_close_pad_deduplication(threshold_mm=0.15)
         router.drop_plane_vias()
         router.fanout_belly_power_pads()
+        router.fanout_fine_pitch_power_neckdown()
+    else:
+        router.fanout_fine_pitch_power_neckdown(only_nets=target_nets)
+        router.fanout_residual_fine_pitch_belly_pins(target_nets)
+        router.flush_pending_stitch_vias()
 
     default_layer = rules.default_signal_layer()
     if default_layer not in router.signal_layers:
@@ -4653,308 +5874,191 @@ def route_pcb_astar(
 
     low_speed_nets.sort(key=lambda n: (_net_hpwl(router.net_pads[n]), n))
 
-    # Track per-net routing config so rip-up & reroute can replay failed & victim nets faithfully
-    net_route_cfg: dict[str, dict[str, Any]] = {}
-    routed_rf_clk: list[str] = []
-    deferred_rf_clk: list[str] = []
-
-    # Tier 1: RF_50 & HS_CLK
-    for net in rf_clk_nets:
-        if critical_only and not _net_in_lock_classes(net):
-            deferred_rf_clk.append(net)
-            continue
-        routed_rf_clk.append(net)
-        w = router.net_track_width(net)
-        ncs = {c.upper() for c in rules.net_classes(net)}
-        is_rf = "RF_50" in ncs
-        cfg = {
-            "width": w,
-            "layers": [default_layer] if (is_rf or not router.allow_vias) else sig_layers,
-            "allow_vias": (not is_rf) and router.allow_vias,
-            "prefer_layer": default_layer,
-            "gnd_stitch": True,
-            "fallback_vias": (not is_rf) and router.allow_vias,
-            "role": "hs",
+    # Defer locking non-structural trunks until emit_to_pcb_ast so Stage 1 PathFinder can rip & reroute critical trunks
+    router._defer_trunk_locking = True
+    if not is_recovery_mode:
+        pre_s1_nets = {
+            n for n in rf_clk_nets
+            if (not critical_only) or _net_in_lock_classes(n)
         }
-        net_route_cfg[net] = cfg
-        router.route_net_mst(net, **cfg)
-    router.flush_pending_stitch_vias()
+        router.fanout_high_clearance_fine_pitch_pads(only_nets=pre_s1_nets, emit_outward_stubs=False)
+        router.flush_pending_stitch_vias()
 
-    # Tier 2: Differential pairs + intra-component pre-clustering + guided companion N-net routing + meander equalization
-    diff_reports: list[dict[str, Any]] = []
-    diff_nets_routed: list[str] = []
-    deferred_diff: list[str] = []
-    for base, sides in sorted(router.diff_pairs.items()):
-        p_net, n_net = sides["P"], sides["N"]
-        if target_nets is not None and p_net not in target_nets and n_net not in target_nets:
-            continue
-        if critical_only and not _diff_pair_in_lock_classes(p_net, n_net):
-            for dnet in (p_net, n_net):
-                if len(router.net_pads.get(dnet) or ()) >= 2:
-                    deferred_diff.append(dnet)
-            continue
-        w_diff = max(router.net_track_width(p_net), router.net_track_width(n_net))
-        diff_allow_vias = router.allow_vias and (not router.forbid_diff_vias)
-        for dnet in (p_net, n_net):
-            if len(router.net_pads.get(dnet) or ()) >= 2:
-                diff_nets_routed.append(dnet)
-                router.precluster_intra_component_net(
-                    dnet,
-                    w_diff,
-                    [default_layer] if router.allow_vias else sig_layers,
-                    allow_vias=diff_allow_vias,
-                    prefer_layer=default_layer,
-                    gnd_stitch=diff_allow_vias,
-                    role="diff",
-                )
-        router.route_diff_pair_coupled(
-            p_net,
-            n_net,
-            w_diff,
-            [default_layer] if router.allow_vias else sig_layers,
-            allow_vias=False,
-            prefer_layer=default_layer,
-            gnd_stitch=diff_allow_vias,
-            fallback_vias=diff_allow_vias,
-        )
-        if len(router.net_pads.get(p_net) or ()) >= 2 or len(router.net_pads.get(n_net) or ()) >= 2:
-            eq_res = router.equalize_diff_pair(p_net, n_net, max_skew_mm=router.diff_skew_limits.get(base, 0.5))
-            eq_res["pair"] = base
-            diff_reports.append(eq_res)
-    router.flush_pending_stitch_vias()
+    stage1_init_snap = router._snapshot_router_state() if (not is_recovery_mode) else None
+    stage1_init_history = dict(router.history_cost) if stage1_init_snap is not None else {}
 
-    # Tier 3: SPI / remaining high-speed nets (deferred to FreeRouting by default in lean hybrid unless SPI in lock_classes)
-    routed_spi: list[str] = []
-    deferred_spi: list[str] = []
-    for net in spi_nets:
-        if critical_only and not _net_in_lock_classes(net):
-            deferred_spi.append(net)
-            continue
-        routed_spi.append(net)
-        w = router.net_track_width(net)
-        pref = "B.Cu" if ("B.Cu" in sig_layers and router.allow_vias and len(sig_layers) > 1) else default_layer
-        cfg = {
-            "width": w,
-            "layers": sig_layers,
-            "allow_vias": router.allow_vias,
-            "prefer_layer": pref,
-            "gnd_stitch": True,
-            "fallback_vias": router.allow_vias,
-            "role": "hs",
-        }
-        net_route_cfg[net] = cfg
-        router.route_net_mst(net, **cfg)
+    tier_res = _execute_routing_tiers(
+        router, rules, sig_layers, default_layer,
+        rf_clk_nets, spi_nets, low_speed_nets, power_nets, gnd_nets,
+        target_nets=target_nets, critical_only=critical_only, lock_cls_set=lock_cls_set,
+    )
+    net_route_cfg = tier_res["net_route_cfg"]
+    diff_reports_by_base = tier_res["diff_reports_by_base"]
+    diff_route_cfg = tier_res["diff_route_cfg"]
+    routed_rf_clk = tier_res["routed_rf_clk"]
+    deferred_rf_clk = tier_res["deferred_rf_clk"]
+    diff_nets_routed = tier_res["diff_nets_routed"]
+    deferred_diff = tier_res["deferred_diff"]
+    routed_spi = tier_res["routed_spi"]
+    deferred_spi = tier_res["deferred_spi"]
+    hs_low_routed = tier_res["hs_low_routed"]
+    deferred_low = tier_res["deferred_low"]
+    deferred_power = tier_res["deferred_power"]
 
-    # Flush SI-003 GND return stitching vias BEFORE low-speed & power routing (User Adjustment #1)
-    router.flush_pending_stitch_vias()
-
-    # Tier 4: General low-speed signals (under critical_only=True, ONLY explicit lock_classes membership — never keyword-guessed nets)
-    hs_low_routed: list[str] = []
-    deferred_low: list[str] = []
-    for net in low_speed_nets:
-        is_hs = net in router.hs_nets
-        if critical_only:
-            if not _net_in_lock_classes(net):
-                deferred_low.append(net)
-                continue
-            hs_low_routed.append(net)
-        elif is_hs:
-            hs_low_routed.append(net)
-        w = router.net_track_width(net)
-        cfg = {
-            "width": w,
-            "layers": sig_layers,
-            "allow_vias": router.allow_vias,
-            "prefer_layer": default_layer,
-            "gnd_stitch": is_hs,
-            "fallback_vias": router.allow_vias,
-            "role": "hs" if is_hs else "signal",
-        }
-        net_route_cfg[net] = cfg
-        router.route_net_mst(net, **cfg)
-
-    # Defensive flush if any low-speed HS-keyword net created vias
-    router.flush_pending_stitch_vias()
-
-    # Tier 5: Non-plane power & GND (skipped in critical_only=True unless POWER explicitly in lock_classes)
-    deferred_power: list[str] = []
-    for net in power_nets + gnd_nets:
-        if (target_nets is None) and (net in router.plane_nets_via_only):
-            continue
-        if critical_only and "POWER" not in lock_cls_set:
-            deferred_power.append(net)
-            continue
-        w = router.net_track_width(net)
-        pours = router.pours_by_net.get(net) or []
-        inner_pour_layers = [str(pr["layer"]) for pr in pours if pr.get("layer") in router.plane_layers]
-        if inner_pour_layers and router.allow_vias:
-            route_layers = inner_pour_layers + [ly for ly in sig_layers if ly not in inner_pour_layers]
-            pref_l = inner_pour_layers[0]
-        else:
-            route_layers = sig_layers
-            pref_l = default_layer
-        cfg = {
-            "width": w,
-            "layers": route_layers,
-            "allow_vias": router.allow_vias,
-            "prefer_layer": pref_l,
-            "gnd_stitch": False,
-            "fallback_vias": router.allow_vias,
-            "role": "power",
-        }
-        net_route_cfg[net] = cfg
-        router.route_net_mst(net, **cfg)
-
-    # Lightweight 3-round Negotiated Rip-up & Reroute (PathFinder-lite) when connections fail
+    # 3-round Negotiated Rip-up & Reroute (PathFinder-lite) for both full A* and Stage 1 critical_only=True
     ripup_rounds = 0
     ripup_recovered = 0
-    if router.failed_connections and not critical_only:
-        init_failed = len(router.failed_connections)
-        best_failed = init_failed
-        best_snap = router._snapshot_router_state()
-        rr_t0 = time.monotonic()
+    if router.failed_connections:
+        ripup_rounds, ripup_recovered = _run_pathfinder_reroute(
+            router, rules, sig_layers, default_layer, net_route_cfg, diff_route_cfg, diff_reports_by_base,
+            is_recovery_mode=is_recovery_mode, hparams=router.hparams,
+        )
 
-        def _ensure_route_cfg(net_name: str) -> dict[str, Any]:
-            existing = net_route_cfg.get(net_name)
-            if existing is not None:
-                return existing
-            ncs_u = {c.upper() for c in rules.net_classes(net_name)}
-            w_n = router.net_track_width(net_name)
-            if "POWER" in ncs_u or is_gnd_name(net_name):
-                pours_n = router.pours_by_net.get(net_name) or []
-                in_ly = [str(pr["layer"]) for pr in pours_n if pr.get("layer") in router.plane_layers]
-                r_ly = (in_ly + [ly for ly in sig_layers if ly not in in_ly]) if (in_ly and router.allow_vias) else sig_layers
-                cfg_n = {
-                    "width": w_n,
-                    "layers": r_ly,
-                    "allow_vias": router.allow_vias,
-                    "prefer_layer": in_ly[0] if (in_ly and router.allow_vias) else default_layer,
-                    "gnd_stitch": False,
-                    "fallback_vias": router.allow_vias,
-                    "role": "power",
-                }
+    # Monotonic Best-of priority retry: roll back and try failed diff pair(s) first, accepting ONLY strictly better scores
+    retried_diff_pairs: list[str] = []
+    diff_priority_retry_accepted = False
+    if (not is_recovery_mode) and stage1_init_snap is not None and router.failed_connections:
+        failed_nets_mid = {str(fc.get("net") or "") for fc in router.failed_connections}
+        failed_diff_bases = sorted(
+            b for b, dcfg in diff_route_cfg.items()
+            if dcfg["p_net"] in failed_nets_mid or dcfg["n_net"] in failed_nets_mid
+        )
+        failed_diff_nets = {
+            diff_route_cfg[b][side]
+            for b in failed_diff_bases
+            for side in ("p_net", "n_net")
+        }
+        if failed_diff_bases and len(failed_nets_mid - failed_diff_nets) < 5:
+            retried_diff_pairs = list(failed_diff_bases)
+            pre_retry_snap = router._snapshot_router_state()
+            pre_retry_history = dict(router.history_cost)
+            pre_retry_tier_res = tier_res
+            pre_retry_diff_reports = dict(diff_reports_by_base)
+            pre_key = _routing_quality_key(router, rules, lock_cls_set, diff_route_cfg, candidate_nets)
+
+            router._restore_router_state(stage1_init_snap)
+            router.history_cost = dict(stage1_init_history)
+            tier_res_retry = _execute_routing_tiers(
+                router, rules, sig_layers, default_layer,
+                rf_clk_nets, spi_nets, low_speed_nets, power_nets, gnd_nets,
+                target_nets=target_nets, critical_only=critical_only, lock_cls_set=lock_cls_set,
+                priority_diff_bases=failed_diff_bases,
+            )
+            r2, rec2 = 0, 0
+            if router.failed_connections:
+                r2, rec2 = _run_pathfinder_reroute(
+                    router, rules, sig_layers, default_layer,
+                    tier_res_retry["net_route_cfg"], tier_res_retry["diff_route_cfg"],
+                    tier_res_retry["diff_reports_by_base"],
+                    is_recovery_mode=is_recovery_mode, hparams=router.hparams,
+                )
+            post_key = _routing_quality_key(
+                router, rules, lock_cls_set, tier_res_retry["diff_route_cfg"], candidate_nets
+            )
+            if post_key > pre_key:
+                diff_priority_retry_accepted = True
+                tier_res = tier_res_retry
+                net_route_cfg = tier_res["net_route_cfg"]
+                diff_reports_by_base = tier_res["diff_reports_by_base"]
+                diff_route_cfg = tier_res["diff_route_cfg"]
+                routed_rf_clk = tier_res["routed_rf_clk"]
+                deferred_rf_clk = tier_res["deferred_rf_clk"]
+                diff_nets_routed = tier_res["diff_nets_routed"]
+                deferred_diff = tier_res["deferred_diff"]
+                routed_spi = tier_res["routed_spi"]
+                deferred_spi = tier_res["deferred_spi"]
+                hs_low_routed = tier_res["hs_low_routed"]
+                deferred_low = tier_res["deferred_low"]
+                deferred_power = tier_res["deferred_power"]
+                ripup_rounds += r2
+                ripup_recovered += rec2
             else:
-                is_hs_n = (net_name in router.hs_nets) or bool(ncs_u & {"SPI", "HS_CLK", "RF_50"})
-                pref_n = "B.Cu" if ("SPI" in ncs_u and "B.Cu" in sig_layers and router.allow_vias and len(sig_layers) > 1) else default_layer
-                cfg_n = {
-                    "width": w_n,
-                    "layers": sig_layers,
-                    "allow_vias": router.allow_vias,
-                    "prefer_layer": pref_n,
-                    "gnd_stitch": is_hs_n,
-                    "fallback_vias": router.allow_vias,
-                    "role": "hs" if is_hs_n else "signal",
-                }
-            net_route_cfg[net_name] = cfg_n
-            return cfg_n
+                router._restore_router_state(pre_retry_snap)
+                router.history_cost = pre_retry_history
+                tier_res = pre_retry_tier_res
+                diff_reports_by_base = pre_retry_diff_reports
 
-        for rr_round in range(1, 4):
-            if not router.failed_connections or (time.monotonic() - rr_t0) > 75.0:
-                break
-            ripup_rounds = rr_round
-            failed_nets_ord: list[str] = []
-            seen_fn: set[str] = set()
-            aabbs: list[tuple[float, float, float, float]] = []
-            for fc in router.failed_connections:
-                fn = str(fc.get("net") or "")
-                if fn and fn not in seen_fn and fn in net_route_cfg:
-                    seen_fn.add(fn)
-                    failed_nets_ord.append(fn)
-                fxy = fc.get("from_xy")
-                txy = fc.get("to_xy")
-                if fxy and txy:
-                    aabbs.append(
-                        (
-                            min(float(fxy[0]), float(txy[0])) - 3.0,
-                            min(float(fxy[1]), float(txy[1])) - 3.0,
-                            max(float(fxy[0]), float(txy[0])) + 3.0,
-                            max(float(fxy[1]), float(txy[1])) + 3.0,
-                        )
-                    )
-            if not failed_nets_ord:
-                break
+    # Residual 2-via alternate-layer auto-escape template for <= 3 stubborn single-ended nets
+    residual_2via_escaped_nets: list[str] = []
+    if (not critical_only) and router.allow_vias and len(router.signal_layers) >= 2 and router.failed_connections:
+        alt_escape_layer = (
+            "B.Cu"
+            if ("B.Cu" in router.signal_layers and default_layer != "B.Cu")
+            else next((ly for ly in router.signal_layers if ly != default_layer), router.signal_layers[-1])
+        )
+        res_single_nets = sorted(
+            {str(fc.get("net") or "") for fc in router.failed_connections}
+            - diff_nets_set
+            - router.plane_nets_via_only
+            - {""}
+        )
+        res_single_nets = [
+            rn for rn in res_single_nets
+            if "RF_50" not in {c.upper() for c in rules.net_classes(rn)}
+        ]
+        if 1 <= len(res_single_nets) <= 3:
+            for rn in res_single_nets:
+                rcfg = net_route_cfg.get(rn) or {}
+                rw = float(rcfg.get("width") or router.net_track_width(rn))
+                rrole = str(rcfg.get("role") or ("hs" if rn in router.hs_nets else "signal"))
+                if router.route_residual_2via_escape(rn, rw, alt_layer=alt_escape_layer, gnd_stitch=True, role=rrole):
+                    residual_2via_escaped_nets.append(rn)
 
-            # Bump history_cost inside failed-connection congestion AABBs
-            for x0, y0, x1, y1 in aabbs:
-                gx0 = max(0, int(math.floor(x0 - router.origin_x)))
-                gx1 = min(int(math.ceil(router.board_w)), int(math.ceil(x1 - router.origin_x)))
-                gy0 = max(0, int(math.floor(y0 - router.origin_y)))
-                gy1 = min(int(math.ceil(router.board_h)), int(math.ceil(y1 - router.origin_y)))
-                for ly in sig_layers:
-                    for gx in range(gx0, gx1 + 1):
-                        for gy in range(gy0, gy1 + 1):
-                            router.history_cost[(ly, gx, gy)] = router.history_cost.get((ly, gx, gy), 0.0) + 0.35
+    # In Stage 1 (critical_only=True), never half-lock a partially failed differential pair; rip both sides for FreeRouting
+    released_diff_pairs: list[str] = []
+    if critical_only and not is_recovery_mode and router.failed_connections:
+        failed_nets_post = {str(fc.get("net") or "") for fc in router.failed_connections}
+        released_nets: set[str] = set()
+        for base, dcfg in sorted(diff_route_cfg.items()):
+            p_net, n_net = dcfg["p_net"], dcfg["n_net"]
+            if p_net in failed_nets_post or n_net in failed_nets_post:
+                router._rip_up_net(p_net)
+                router._rip_up_net(n_net)
+                diff_reports_by_base.pop(base, None)
+                released_diff_pairs.append(base)
+                released_nets.update((p_net, n_net))
+        if released_nets:
+            diff_nets_routed = [dn for dn in diff_nets_routed if dn not in released_nets]
+            for dn in sorted(released_nets):
+                if len(router.net_pads.get(dn) or ()) >= 2 and dn not in deferred_diff:
+                    deferred_diff.append(dn)
+            router.failed_connections = [
+                fc for fc in router.failed_connections if str(fc.get("net") or "") not in released_nets
+            ]
 
-            # Identify unlocked victim nets crossing the failed-connection AABBs (including unlocked FreeRouting nets in recovery)
-            victim_hits: dict[str, int] = defaultdict(int)
-            for s in router.new_segments:
-                snet = str(s.get("net") or "")
-                if (not snet) or snet in seen_fn or snet not in net_route_cfg:
-                    continue
-                if s.get("locked") or s.get("role", "signal") in ("fanout", "plane_via", "stitch", "belly"):
-                    continue
-                sx1, sy1 = float(s["start"][0]), float(s["start"][1])
-                sx2, sy2 = float(s["end"][0]), float(s["end"][1])
-                smin_x, smax_x = min(sx1, sx2), max(sx1, sx2)
-                smin_y, smax_y = min(sy1, sy2), max(sy1, sy2)
-                for x0, y0, x1, y1 in aabbs:
-                    if smax_x >= x0 and smin_x <= x1 and smax_y >= y0 and smin_y <= y1:
-                        victim_hits[snet] += 1
-                        break
+    router._defer_trunk_locking = False
+    chamfered_cnt = router.chamfer_hs_90deg_junctions()
 
-            if is_recovery_mode:
-                for ly in router.layers:
-                    for seg in router.segs[ly]:
-                        if id(seg) not in router._unlocked_preloaded_seg_nodes:
-                            continue
-                        snet = str(seg[0] or "")
-                        if (not snet) or snet in seen_fn:
-                            continue
-                        smin_x, smax_x = min(seg[1], seg[3]), max(seg[1], seg[3])
-                        smin_y, smax_y = min(seg[2], seg[4]), max(seg[2], seg[4])
-                        for x0, y0, x1, y1 in aabbs:
-                            if smax_x >= x0 and smin_x <= x1 and smax_y >= y0 and smin_y <= y1:
-                                victim_hits[snet] += 1
-                                break
-
-            victim_nets = [
-                vn
-                for vn, _ in sorted(victim_hits.items(), key=lambda kv: (-kv[1], kv[0]))
-                if router._is_net_rippable(vn, allow_preloaded_unlocked=is_recovery_mode)
-            ][:8]
-            if not victim_nets and rr_round > 1:
-                break
-
-            # Rip up failed nets (if rippable) + victim nets, then re-route failed nets FIRST
-            ripped_failed: list[str] = []
-            for fn in failed_nets_ord:
-                if router._is_net_rippable(fn, allow_preloaded_unlocked=is_recovery_mode):
-                    router._rip_up_net(fn, allow_preloaded_unlocked=is_recovery_mode)
-                    ripped_failed.append(fn)
-            for vn in victim_nets:
-                _ensure_route_cfg(vn)
-                router._rip_up_net(vn, allow_preloaded_unlocked=is_recovery_mode)
-
-            router.failed_connections = []
-            for fn in failed_nets_ord:
-                router.route_net_mst(fn, **net_route_cfg[fn])
-            for vn in victim_nets:
-                router.route_net_mst(vn, **net_route_cfg[vn])
+    # Post-Stage-1 parity-1 cross-layer pre-fanout (soft-unlocked for FreeRouting; no locked outward stubs for parity-0)
+    hc_prefanout_cnt = 0
+    if critical_only and not is_recovery_mode:
+        deferred_sig_nets = (set(deferred_rf_clk) | set(deferred_spi) | set(deferred_low)) - diff_nets_set
+        if deferred_sig_nets:
+            hc_prefanout_cnt = router.fanout_high_clearance_fine_pitch_pads(
+                only_nets=deferred_sig_nets, emit_outward_stubs=False, soft_lock=True
+            )
             router.flush_pending_stitch_vias()
 
-            cur_failed = len(router.failed_connections)
-            if cur_failed < best_failed:
-                best_failed = cur_failed
-                best_snap = router._snapshot_router_state()
-            if cur_failed == 0:
-                break
-
-        if len(router.failed_connections) > best_failed:
-            router._restore_router_state(best_snap)
-        ripup_recovered = max(0, init_failed - len(router.failed_connections))
-
-    chamfered_cnt = router.chamfer_hs_90deg_junctions()
     seg_added, via_added = router.emit_to_pcb_ast()
+    diff_reports = [diff_reports_by_base[b] for b in sorted(diff_reports_by_base)]
+
+    alt_layer_diff_pairs: dict[str, str] = {}
+    released_set = set(released_diff_pairs)
+    for base, dcfg in sorted(diff_route_cfg.items()):
+        if base in released_set:
+            continue
+        p_net, n_net = dcfg["p_net"], dcfg["n_net"]
+        alt_layers_used = sorted(
+            {
+                str(s["layer"])
+                for s in router.new_segments
+                if s.get("net") in (p_net, n_net)
+                and str(s.get("layer") or "") != default_layer
+                and str(s.get("layer") or "") in sig_layers
+            }
+        )
+        if alt_layers_used:
+            alt_layer_diff_pairs[base] = "B.Cu" if "B.Cu" in alt_layers_used else alt_layers_used[0]
 
     critical_nets_routed = sorted(set(routed_rf_clk) | set(diff_nets_routed) | set(routed_spi) | set(hs_low_routed))
     deferred_nets = sorted(set(deferred_rf_clk) | set(deferred_diff) | set(deferred_spi) | set(deferred_low) | set(deferred_power))
@@ -4962,6 +6066,8 @@ def route_pcb_astar(
     return {
         "status": "passed" if not router.failed_connections else "partial",
         "grid_mm": router.grid_mm,
+        "has_ultra_fine_pitch": router.has_ultra_fine_pitch,
+        "effective_max_expansions": router.default_max_expansions(ignore_congestion=True),
         "layers_used": list(router.layers),
         "signal_layers": list(router.signal_layers),
         "allow_vias": router.allow_vias,
@@ -4975,6 +6081,7 @@ def route_pcb_astar(
         "close_pad_clusters_merged": len(router.close_pad_clusters),
         "adjacent_shared_bridges": router.adjacent_shared_bridges,
         "belly_vias_placed": len(router.belly_vias),
+        "high_clearance_prefanout_pins": hc_prefanout_cnt,
         "hs_junctions_chamfered": chamfered_cnt,
         "fine_pitch_packages": sorted(router.fine_pitch_refs),
         "ep_packages": sorted(ref for ref, info in router.fp_ep_info.items() if info.get("has_ep")),
@@ -4982,14 +6089,20 @@ def route_pcb_astar(
         "gnd_stitch_vias_placed": len(router.stitch_vias),
         "plane_nets_via_only": sorted(router.plane_nets_via_only),
         "diff_pairs": diff_reports,
+        "alt_layer_diff_pairs": alt_layer_diff_pairs,
         "ripup_reroute_rounds": ripup_rounds,
         "ripup_reroute_recovered": ripup_recovered,
+        "diff_priority_retry_pairs": retried_diff_pairs,
+        "diff_priority_retry_accepted": diff_priority_retry_accepted,
+        "released_diff_pairs": released_diff_pairs,
+        "residual_2via_escaped_nets": residual_2via_escaped_nets,
         "failed_connections": router.failed_connections,
     }
 
 
 __all__ = [
     "BoardRouter",
+    "RoutingHyperParams",
     "deduplicate_close_pads",
     "detect_exposed_pad",
     "route_pcb_astar",

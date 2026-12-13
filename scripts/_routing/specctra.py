@@ -824,15 +824,22 @@ def export_pcb_to_dsn(
 
         if pad_fanout_clr is not None:
             base_c_mm = min(raw_c_mm, pad_fanout_clr)
+            wire_c_mm = base_c_mm if nc_name.upper() in _DIFF_CLASS_NAMES else raw_c_mm
             rule_node: list[Any] = [
                 "rule",
                 ["width", max(1, _mm_to_u(w_mm))],
                 ["clearance", max(1, _mm_to_u(base_c_mm))],
+                [
+                    "clearance",
+                    max(1, _mm_to_u(base_c_mm)),
+                    ["type", "smd_smd", "smd_wire", "smd_via", "smd_pin", "pin_pin", "pin_wire", "pin_via"],
+                ],
+                [
+                    "clearance",
+                    max(1, _mm_to_u(wire_c_mm)),
+                    ["type", "wire_wire", "wire_via", "via_via"],
+                ],
             ]
-            if nc_name.upper() not in _DIFF_CLASS_NAMES and raw_c_mm > base_c_mm + 1e-6:
-                rule_node.append(
-                    ["clearance", max(1, _mm_to_u(raw_c_mm)), ["type", "wire_wire", "wire_via", "via_via"]]
-                )
             class_base_clr[nc_name] = base_c_mm
         else:
             rule_node = [
@@ -863,12 +870,19 @@ def export_pcb_to_dsn(
             pair_c_mm = max(rules.clearance_mm(na, nb) for na in nets_a for nb in nets_b)
             if pad_fanout_clr is not None:
                 if pair_c_mm > pad_fanout_clr + 1e-6:
+                    pad_pair_c_mm = min(pair_c_mm, pad_fanout_clr)
                     network_node.append(
                         [
                             "class_class",
                             ["classes", QuotedStr(cls_a), QuotedStr(cls_b)],
                             [
                                 "rule",
+                                ["clearance", max(1, _mm_to_u(pad_pair_c_mm))],
+                                [
+                                    "clearance",
+                                    max(1, _mm_to_u(pad_pair_c_mm)),
+                                    ["type", "smd_smd", "smd_wire", "smd_via", "smd_pin", "pin_pin", "pin_wire", "pin_via"],
+                                ],
                                 ["clearance", max(1, _mm_to_u(pair_c_mm)), ["type", "wire_wire", "wire_via", "via_via"]],
                             ],
                         ]
@@ -1216,7 +1230,7 @@ def import_ses_into_pcb(
                         width_mm,
                         layer,
                         net_id,
-                        locked=is_protected,
+                        locked=False if keep_locked else is_protected,
                     )
                 )
                 segments_added += 1
@@ -1251,7 +1265,7 @@ def import_ses_into_pcb(
                     dr_mm,
                     v_layers,
                     net_id,
-                    locked=is_protected,
+                    locked=False if keep_locked else is_protected,
                 )
             )
             vias_added += 1

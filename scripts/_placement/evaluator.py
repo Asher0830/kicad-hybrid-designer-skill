@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from _sexp import is_gnd_name
 
@@ -26,6 +27,17 @@ _GRID_COLS = 4
 _GRID_ROWS = 3
 _GRID_CELLS = _GRID_COLS * _GRID_ROWS
 _BREATH_MARGIN_MM = 1.0
+
+
+@dataclass(frozen=True)
+class PlacementHyperParams:
+    """Tunable placement hyperparameters with 100% backward-compatible defaults."""
+
+    breathing_gap_weight: float = 1.0
+    density_spread_weight: float = 1.0
+    crossing_weight: float = 1.0
+    legalizer_gap_mm: float = 0.60
+    sa_steps_scale: float = 1.0
 
 
 def _eval_proximity_group(
@@ -99,10 +111,15 @@ def _pair_overlap(
     return hit, ov_pen
 
 
-def _effective_weights(weights: dict, outline_polygons: list[list[tuple[float, float]]]) -> tuple[float, float, float]:
+def _effective_weights(
+    weights: dict,
+    outline_polygons: list[list[tuple[float, float]]],
+    hparams: PlacementHyperParams | None = None,
+) -> tuple[float, float, float]:
+    hp = hparams or PlacementHyperParams()
     eff_area_w = 0.0 if outline_polygons else float(weights.get("area", 0.0))
-    breath_w = float(weights.get("breathing", 0.5 if float(weights.get("area", 0.01)) >= 0.04 else 1.0))
-    spread_w = float(weights.get("spread", 0.35 if float(weights.get("area", 0.01)) >= 0.04 else 1.0))
+    breath_w = float(weights.get("breathing", 0.5 if float(weights.get("area", 0.01)) >= 0.04 else 1.0)) * hp.breathing_gap_weight
+    spread_w = float(weights.get("spread", 0.35 if float(weights.get("area", 0.01)) >= 0.04 else 1.0)) * hp.density_spread_weight
     return eff_area_w, breath_w, spread_w
 
 
@@ -423,7 +440,9 @@ class IncrementalEvaluator:
         problem: dict,
         init_state: list[tuple[float, float, float]],
         weights: dict,
+        hparams: PlacementHyperParams | None = None,
     ) -> None:
+        self.hparams = hparams or PlacementHyperParams()
         self.problem = problem
         self.comps: list[dict] = problem["components"]
         self.board: tuple[float, float, float, float] = problem["board"]
@@ -565,6 +584,7 @@ class IncrementalEvaluator:
         ev.bus_corridors = self.bus_corridors
         ev.net_weights_map = self.net_weights_map
         ev.weights = self.weights
+        ev.hparams = self.hparams
         ev.n = self.n
         ev.state = list(self.state)
         ev.active_nets = self.active_nets
@@ -832,11 +852,11 @@ class IncrementalEvaluator:
         overlaps = len(self.active_overlaps)
         overlap_pen = math.fsum(self.active_overlaps[k] for k in sorted(self.active_overlaps))
         breathing_pen = math.fsum(self.active_breathing[k] for k in sorted(self.active_breathing))
-        eff_area_w, breath_w, spread_w = _effective_weights(self.weights, self.outline_polygons)
+        eff_area_w, breath_w, spread_w = _effective_weights(self.weights, self.outline_polygons, self.hparams)
         group_w = self.weights.get("group", 150.0)
         score = (
             self.weights["hpwl"] * whpwl
-            + self.weights["cross"] * self.weighted_crossings
+            + self.weights["cross"] * self.hparams.crossing_weight * self.weighted_crossings
             + eff_area_w * self.area
             + self.weights["overlap"]
             * (
@@ -891,7 +911,14 @@ class IncrementalEvaluator:
 IncrementalPlacementEvaluator = IncrementalEvaluator
 
 
-def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weights: dict) -> dict:
+def evaluate_state(
+    problem: dict,
+    state: list[tuple[float, float, float]],
+    weights: dict,
+    *,
+    hparams: PlacementHyperParams | None = None,
+) -> dict:
+    hp = hparams or PlacementHyperParams()
     comps = problem["components"]
     if not comps:
         return {
@@ -989,11 +1016,11 @@ def evaluate_state(problem: dict, state: list[tuple[float, float, float]], weigh
     bbox_h = max(b[3] for b in mov_boxes) - min(b[1] for b in mov_boxes)
     area = bbox_w * bbox_h
 
-    eff_area_w, breath_w, spread_w = _effective_weights(weights, outline_polygons)
+    eff_area_w, breath_w, spread_w = _effective_weights(weights, outline_polygons, hp)
     group_w = weights.get("group", 150.0)
     score = (
         weights["hpwl"] * whpwl
-        + weights["cross"] * weighted_crossings
+        + weights["cross"] * hp.crossing_weight * weighted_crossings
         + eff_area_w * area
         + weights["overlap"]
         * (

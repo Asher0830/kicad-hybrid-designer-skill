@@ -486,7 +486,7 @@ class TestBidirectionalEcoSync(unittest.TestCase):
             pcb_path = out["pcb"]
             sch_path = out["sch"]
 
-            # Simulate user GUI/MCP edits on PCB: move C1, lock it, add routing on SCK and OLD_NET, add filled_polygon on GND pour
+            # Simulate user GUI edits on PCB: move C1, lock it, add routing on SCK and OLD_NET, add filled_polygon on GND pour
             pcb_ast = _sexp.parse_sexp(pcb_path.read_text(encoding="utf-8"))
             nets = sync_eco.extract_pcb_nets(pcb_ast)
             name_to_id = {v: k for k, v in nets.items() if v}

@@ -269,6 +269,7 @@ def build_repair_suggestions(
     si_report: dict[str, Any] | None,
     fab_mode: str,
     freerouting_skipped: bool = False,
+    board_origin_mm: list[float] | tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
     suggestions: list[dict[str, Any]] = []
@@ -340,7 +341,7 @@ def build_repair_suggestions(
         if v["severity"] != "error":
             continue
         vtype = v["type"]
-        action = "Adjust trace geometry, clearance, or component pose in design.json / KiCad MCP."
+        action = "Adjust trace geometry, clearance, or component pose in design.json / KiCad GUI."
         if "clearance" in vtype or "short" in vtype:
             action = "Increase spacing between copper items, shift corridor_offset_mm, or lock fixed parts and re-route."
         elif "width" in vtype:
@@ -364,7 +365,7 @@ def build_repair_suggestions(
         if net in unfilled_nets:
             action = (
                 f"Net '{net}' has an unfilled pour zone ({unfilled_nets[net]['layer']}). "
-                "Run KiCad MCP refill_zones or press 'B' in KiCad PCB Editor, or add explicit copper routes."
+                "Run headless zone refill (pcbnew) or press 'B' in KiCad PCB Editor, or add explicit copper routes."
             )
         elif fab_mode == "diy-water-wash":
             action = (
@@ -375,7 +376,7 @@ def build_repair_suggestions(
                 f"Install Java 17+ & freerouting.jar (or import exported .dsn in KiCad/FreeRouting GUI) to route '{net}'."
             )
         else:
-            action = f"Add declarative route/bus or increase FreeRouting max_passes for '{net}'."
+            action = f"Add declarative route/bus or refine placement/A* routing for '{net}'."
         suggestions.append(
             {
                 "priority": "high",
@@ -398,7 +399,7 @@ def build_repair_suggestions(
                     "at_mm": item.get("at_mm"),
                     "target": "",
                     "message": item.get("description") or "Unconnected item reported by KiCad DRC",
-                    "suggested_action": "Route missing connection or refill copper zones (KiCad MCP refill_zones / GUI 'B').",
+                    "suggested_action": "Route missing connection or refill copper zones (headless pcbnew refill / GUI 'B').",
                 }
             )
 
@@ -508,6 +509,17 @@ def build_repair_suggestions(
                     "suggested_action": "Keep differential pair on a single reference layer or add a justified waiver.",
                 }
             )
+
+    if board_origin_mm is not None and len(board_origin_mm) >= 2:
+        try:
+            ox = float(board_origin_mm[0])
+            oy = float(board_origin_mm[1])
+            for sug in suggestions:
+                at_xy = sug.get("at_mm")
+                if isinstance(at_xy, (list, tuple)) and len(at_xy) >= 2:
+                    sug["local_mm"] = [_rf(float(at_xy[0]) - ox), _rf(float(at_xy[1]) - oy)]
+        except (TypeError, ValueError):
+            pass
 
     return suggestions
 

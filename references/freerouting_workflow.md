@@ -1,6 +1,6 @@
 # Hybrid Autorouting Workflow (`--routing-strategy hybrid`)
 
-Never ask an LLM to manually guess 100 coordinate segments for dense multi-net routing, and never let an autorouter freely scramble RF, differential pairs, or switching power loops. By default, `kicad-hybrid-designer` routes boards with its zero-Java built-in 3-tuple A* engine (`scripts/route_astar.py`). When routing high-pin-count low-speed buses, opt into `--routing-strategy hybrid` (`v0.3.0-beta`) to combine **Stage 1–2 locked A\* critical routing**, **FreeRouting 2.6.0**, and **Stage 4 A\* residual fallback finishing**.
+Never ask an LLM to manually guess 100 coordinate segments for dense multi-net routing, and never let an autorouter freely scramble RF, differential pairs, or switching power loops. By default, `kicad-hybrid-designer` routes boards with its zero-Java built-in 3-tuple A* engine (`scripts/route_astar.py`). **Opt-in threshold (hidden unless needed)**: only ask the user to opt into `--routing-strategy hybrid` (external FreeRouting + Java) when a board has **>= 80 low-speed nets** or when built-in A\* leaves **>= 5 residual low-speed nets** after retry.
 
 ## 4-Stage Automated Hybrid Pipeline (`run_pipeline.py --routing-strategy hybrid`)
 

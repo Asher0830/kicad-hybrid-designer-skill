@@ -363,27 +363,44 @@ class TestPhase3HybridRouting(unittest.TestCase):
         via_ko_layers = {str(_sexp.find_sub(k, "polygon")[1]) for k in _sexp.find_all_sub(struct, "via_keepout")}
         self.assertIn("In1.Cu", via_ko_layers)
 
-        # Verify class and class_class clearance alignment
+        # Verify class and class_class clearance alignment (explicit pad vs wire_wire separation)
         network = _sexp.find_sub(dsn_ast, "network")
         classes = {str(c[1]): c for c in _sexp.find_all_sub(network, "class")}
         usb_rule = _sexp.find_sub(classes["USB_DIFF"], "rule")
         usb_clrs = _sexp.find_all_sub(usb_rule, "clearance")
-        # USB_DIFF keeps 0.15 mm intra-class clearance so coupled P/N pair does not violate itself
-        self.assertEqual([str(c[1]) for c in usb_clrs], ["1500"])
+        # USB_DIFF keeps 0.15 mm intra-class clearance across fallback, pad, and wire types
+        self.assertEqual([str(c[1]) for c in usb_clrs], ["1500", "1500", "1500"])
+        spi_rule = _sexp.find_sub(classes["SPI"], "rule")
+        spi_clrs = _sexp.find_all_sub(spi_rule, "clearance")
+        self.assertEqual([str(c[1]) for c in spi_clrs], ["1500", "1500", "4500"])
+        spi_pad_types = [str(x) for x in _sexp.find_sub(spi_clrs[1], "type")[1:]]
+        spi_wire_types = [str(x) for x in _sexp.find_sub(spi_clrs[2], "type")[1:]]
+        self.assertEqual(spi_pad_types, ["smd_smd", "smd_wire", "smd_via", "smd_pin", "pin_pin", "pin_wire", "pin_via"])
+        self.assertEqual(spi_wire_types, ["wire_wire", "wire_via", "via_via"])
 
         cc_map: dict[tuple[str, str], list] = {}
         for cc in _sexp.find_all_sub(network, "class_class"):
             pair = tuple(sorted(str(x) for x in _sexp.find_sub(cc, "classes")[1:]))
             cc_map[pair] = cc
-        # LOGIC vs SPI -> 0.45 mm (4500), POWER vs USB_DIFF -> 0.60 mm (6000)
+        # LOGIC vs SPI -> 0.15 mm (1500) fallback/pad + 0.45 mm (4500) wire_wire/via
+        # POWER vs USB_DIFF -> 0.15 mm (1500) fallback/pad + 0.60 mm (6000) wire_wire/via
         self.assertIn(("LOGIC", "SPI"), cc_map)
-        clr_ls = _sexp.find_sub(_sexp.find_sub(cc_map[("LOGIC", "SPI")], "rule"), "clearance")
-        self.assertEqual(str(clr_ls[1]), "4500")
-        self.assertEqual([str(x) for x in _sexp.find_sub(clr_ls, "type")[1:]], ["wire_wire", "wire_via", "via_via"])
+        clrs_ls = _sexp.find_all_sub(_sexp.find_sub(cc_map[("LOGIC", "SPI")], "rule"), "clearance")
+        self.assertEqual([str(c[1]) for c in clrs_ls], ["1500", "1500", "4500"])
+        self.assertEqual(
+            [str(x) for x in _sexp.find_sub(clrs_ls[1], "type")[1:]],
+            ["smd_smd", "smd_wire", "smd_via", "smd_pin", "pin_pin", "pin_wire", "pin_via"],
+        )
+        self.assertEqual([str(x) for x in _sexp.find_sub(clrs_ls[2], "type")[1:]], ["wire_wire", "wire_via", "via_via"])
 
         self.assertIn(("POWER", "USB_DIFF"), cc_map)
-        clr_pu = _sexp.find_sub(_sexp.find_sub(cc_map[("POWER", "USB_DIFF")], "rule"), "clearance")
-        self.assertEqual(str(clr_pu[1]), "6000")
+        clrs_pu = _sexp.find_all_sub(_sexp.find_sub(cc_map[("POWER", "USB_DIFF")], "rule"), "clearance")
+        self.assertEqual([str(c[1]) for c in clrs_pu], ["1500", "1500", "6000"])
+        self.assertEqual(
+            [str(x) for x in _sexp.find_sub(clrs_pu[1], "type")[1:]],
+            ["smd_smd", "smd_wire", "smd_via", "smd_pin", "pin_pin", "pin_wire", "pin_via"],
+        )
+        self.assertEqual([str(x) for x in _sexp.find_sub(clrs_pu[2], "type")[1:]], ["wire_wire", "wire_via", "via_via"])
 
         # 2. Split plane safety: 2 distinct nets on In2.Cu MUST stay (type signal) with 0 (plane ...) on In2.Cu
         pcb_split_text = pcb_4l_text.replace(
@@ -716,7 +733,7 @@ class TestPhase3HybridRouting(unittest.TestCase):
             self.assertTrue(r_stage["astar"]["critical_only"])
             self.assertEqual(r_stage["astar"]["lock_mode"], "all")
             self.assertEqual(r_stage["freerouting"]["status"], "passed")
-            self.assertEqual(r_stage["freerouting"]["max_passes"], 15)
+            self.assertEqual(r_stage["freerouting"]["max_passes"], 25)
             self.assertEqual(r_stage["freerouting"]["locked_before"], r_stage["freerouting"]["locked_after"])
             self.assertGreater(r_stage["freerouting"]["locked_before"]["total"], 0)
 
@@ -806,7 +823,7 @@ class TestPhase3HybridRouting(unittest.TestCase):
             self.assertEqual(rc, 0, msg=json.dumps(rep["iron_laws"], indent=2) + "\n" + json.dumps(rep["repair_suggestions"], indent=2))
             r_stage = rep["stages"]["routing"]
             self.assertEqual(r_stage["freerouting"]["status"], "passed", msg=json.dumps(r_stage["freerouting"], indent=2))
-            self.assertEqual(r_stage["freerouting"]["max_passes"], 15)
+            self.assertEqual(r_stage["freerouting"]["max_passes"], 25)
             self.assertEqual(r_stage["freerouting"]["locked_before"], r_stage["freerouting"]["locked_after"])
             fr_detail = r_stage["freerouting"]["detail"]
             self.assertEqual(fr_detail["dsn_meta"]["planes_exported"], 2)
@@ -815,7 +832,7 @@ class TestPhase3HybridRouting(unittest.TestCase):
             self.assertEqual(fr_detail["freerouting"].get("fixable_startup_violations", 0), 0)
             passes_obs = fr_detail["freerouting"].get("passes_observed")
             self.assertIsInstance(passes_obs, int)
-            self.assertLessEqual(passes_obs, 15)
+            self.assertLessEqual(passes_obs, 25)
 
             if rep["stages"]["zone_refill"].get("status") == "refilled_pcbnew":
                 self.assertEqual(rep["stages"]["zone_refill"]["unfilled_after"], 0)
@@ -825,6 +842,330 @@ class TestPhase3HybridRouting(unittest.TestCase):
             self.assertEqual(rep["iron_laws"]["routed_100_percent"]["drc_unconnected_count"], 0)
             self.assertEqual(rep["iron_laws"]["drc_zero_errors"]["error_count"], 0)
             self.assertEqual(rep["iron_laws"]["si_emc_zero_unwaived"]["unwaived_errors"], 0)
+
+    def test_odd_even_high_clearance_fine_pitch_prefanout_and_pth_drill_guard(self) -> None:
+        from scripts._routing.astar import BoardRouter
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "SPI_CS") (net 3 "SPI_SCK") (net 4 "SPI_MISO") (net 5 "SPI_MOSI")\n'
+            '  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts"))\n'
+            '  (footprint "U:LQFP_NO_EP" (layer "F.Cu") (at 20 20 0) (property "Reference" "U1")\n'
+            '    (fp_rect (start -6.5 -6.5) (end 6.5 6.5) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd roundrect (at -4.16 0.00) (size 1.48 0.30) (layers "F.Cu") (net 2 "SPI_CS"))\n'
+            '    (pad "2" smd roundrect (at -4.16 0.50) (size 1.48 0.30) (layers "F.Cu") (net 3 "SPI_SCK"))\n'
+            '    (pad "3" smd roundrect (at -4.16 1.00) (size 1.48 0.30) (layers "F.Cu") (net 4 "SPI_MISO"))\n'
+            '    (pad "4" smd roundrect (at -4.16 1.50) (size 1.48 0.30) (layers "F.Cu") (net 5 "SPI_MOSI"))\n'
+            '    (pad "5" smd roundrect (at 4.16 -1.50) (size 1.48 0.30) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "6" smd roundrect (at 0.00 -4.16) (size 0.30 1.48) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "7" smd roundrect (at 0.00 4.16) (size 0.30 1.48) (layers "F.Cu") (net 1 "GND"))\n'
+            '  )\n'
+            '  (footprint "J:CONN" (layer "F.Cu") (at 8 20 0) (property "Reference" "J1")\n'
+            '    (pad "SH" thru_hole oval (at 0 0) (size 1.6 2.2) (drill oval 1.0 1.6) (layers "*.Cu") (net 1 "GND"))\n'
+            '    (pad "1" smd rect (at 4 -1) (size 1.2 0.8) (layers "F.Cu") (net 2 "SPI_CS"))\n'
+            '    (pad "2" smd rect (at 4 0) (size 1.2 0.8) (layers "F.Cu") (net 3 "SPI_SCK"))\n'
+            '    (pad "3" smd rect (at 4 1) (size 1.2 0.8) (layers "F.Cu") (net 4 "SPI_MISO"))\n'
+            '    (pad "4" smd rect (at 4 2) (size 1.2 0.8) (layers "F.Cu") (net 5 "SPI_MOSI"))\n'
+            '  )\n'
+            ')\n'
+        )
+        contract = {
+            "netclasses": {"SPI": ["SPI_CS", "SPI_SCK", "SPI_MISO", "SPI_MOSI"]},
+            "design_rules": {"netclasses": {"SPI": {"clearance_mm": 0.45, "track_width_mm": 0.2}}},
+        }
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            dru_copy = Path(tmp) / "test.kicad_dru"
+            dru_copy.write_text((RESOURCES_DIR / "high_speed_4layer.kicad_dru").read_text(encoding="utf-8"), encoding="utf-8")
+            rules = RoutingRules.from_sources(dru_path=dru_copy, contract=contract)
+            router_chk = BoardRouter(pcb_root, rules, contract=contract, grid_mm=0.2)
+            # Same-net GND via inside J1.SH thru-hole drill wall MUST be rejected
+            self.assertFalse(router_chk.point_ok("GND", "F.Cu", 8.0, 20.0, 0.25, is_via=True))
+            self.assertFalse(router_chk.point_ok("GND", "F.Cu", 8.5, 20.0, 0.25, is_via=True))
+
+            rep = route_pcb_astar(pcb_root, rules, contract=contract, grid_mm=0.2, lock_mode="all", critical_only=True)
+            self.assertEqual(rep["high_clearance_prefanout_pins"], 2)
+            ctx = extract_routing_context(pcb_root)
+            spi_segs = [s for s in ctx["segments"] if s["net"].startswith("SPI_")]
+            spi_vias = [v for v in ctx["vias"] if v["net"].startswith("SPI_")]
+            # Only parity-1 SPI pins get cross-layer vias (soft-unlocked for FreeRouting); parity-0 pins stay bare (0 outward stubs)
+            self.assertTrue(spi_segs and all(not s["locked"] for s in spi_segs))
+            self.assertTrue(spi_vias and all(not v["locked"] for v in spi_vias))
+            via_nets = {v["net"] for v in spi_vias}
+            self.assertEqual(len(via_nets), 2)
+            self.assertEqual({s["net"] for s in spi_segs}, via_nets)
+            for vn in via_nets:
+                for s in [seg for seg in spi_segs if seg["net"] == vn]:
+                    # Inward stub starts inside inner half of pad (>= 16.2 mm), separated from outward pad centers (15.84 mm)
+                    self.assertGreaterEqual(min(s["start"][0], s["end"][0]), 16.20)
+
+    def test_critical_only_pathfinder_reroute_executes_when_critical_net_blocked(self) -> None:
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "CLK_A") (net 2 "CLK_B")\n'
+            '  (gr_rect (start 0 0) (end 24 14) (layer "Edge.Cuts"))\n'
+            '  (footprint "R:R0603" (layer "F.Cu") (at 4 4 0) (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "CLK_A"))\n'
+            '    (pad "2" smd rect (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 2 "CLK_B"))\n'
+            '  )\n'
+            '  (footprint "R:R0603" (layer "F.Cu") (at 18 4 0) (property "Reference" "R2")\n'
+            '    (pad "1" smd rect (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 1 "CLK_A"))\n'
+            '    (pad "2" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 2 "CLK_B"))\n'
+            '  )\n'
+            ')\n'
+        )
+        contract = {"netclasses": {"HS_CLK": ["CLK_A", "CLK_B"]}}
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        rules = RoutingRules(contract=contract)
+        with mock.patch("scripts._routing.astar._run_pathfinder_reroute", wraps=__import__("scripts._routing.astar", fromlist=["_run_pathfinder_reroute"])._run_pathfinder_reroute) as pf_spy:
+            orig_mst = __import__("scripts._routing.astar", fromlist=["BoardRouter"]).BoardRouter.route_net_mst
+            calls = {"n": 0}
+
+            def _fail_first_clkb(self_r, net, *args, **kwargs):
+                calls["n"] += 1
+                if net == "CLK_B" and calls["n"] <= 2:
+                    self_r.failed_connections.append({
+                        "net": "CLK_B", "from": "R1.2", "to": "R2.2",
+                        "from_xy": [4.0, 8.0], "to_xy": [18.0, 4.0],
+                    })
+                    return False
+                return orig_mst(self_r, net, *args, **kwargs)
+
+            with mock.patch("scripts._routing.astar.BoardRouter.route_net_mst", side_effect=_fail_first_clkb, autospec=True):
+                rep = route_pcb_astar(pcb_root, rules, contract=contract, grid_mm=0.25, lock_mode="all", critical_only=True)
+            self.assertEqual(pf_spy.call_count, 1)
+            self.assertGreaterEqual(rep["ripup_reroute_rounds"], 1)
+            self.assertGreaterEqual(rep["ripup_reroute_recovered"], 1)
+            self.assertEqual(rep["failed_connections"], [])
+            ctx = extract_routing_context(pcb_root)
+            self.assertTrue(all(s["locked"] for s in ctx["segments"]))
+            self.assertTrue(all(v["locked"] for v in ctx["vias"]))
+
+    def test_critical_only_releases_incomplete_diff_pair_both_sides_unlocked(self) -> None:
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "ETH_RX_P") (net 2 "ETH_RX_N")\n'
+            '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))\n'
+            '  (footprint "U:U1" (layer "F.Cu") (at 6 10 0) (property "Reference" "U1")\n'
+            '    (pad "1" smd rect (at 0 -0.5) (size 0.8 0.4) (layers "F.Cu") (net 1 "ETH_RX_P"))\n'
+            '    (pad "2" smd rect (at 0 0.5) (size 0.8 0.4) (layers "F.Cu") (net 2 "ETH_RX_N"))\n'
+            '  )\n'
+            '  (footprint "J:J1" (layer "F.Cu") (at 24 10 0) (property "Reference" "J1")\n'
+            '    (pad "1" smd rect (at 0 -0.5) (size 0.8 0.4) (layers "F.Cu") (net 1 "ETH_RX_P"))\n'
+            '    (pad "2" smd rect (at 0 0.5) (size 0.8 0.4) (layers "F.Cu") (net 2 "ETH_RX_N"))\n'
+            '  )\n'
+            ')\n'
+        )
+        contract = {"netclasses": {"ETH_DIFF": ["ETH_RX_P", "ETH_RX_N"]}}
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        rules = RoutingRules(contract=contract)
+        astar_mod = __import__("scripts._routing.astar", fromlist=["BoardRouter"])
+        orig_coupled = astar_mod.BoardRouter.route_diff_pair_coupled
+
+        def _half_fail(self_r, p_net, n_net, *args, **kwargs):
+            # Let N side route cleanly while simulating persistent P-side partial failure
+            self_r.route_net_mst(n_net, *args, role="diff", **{k: v for k, v in kwargs.items() if k != "companion_field"})
+            self_r.failed_connections.append(
+                {"net": p_net, "from": "U1.1", "to": "J1.1", "from_xy": [6.0, 9.5], "to_xy": [24.0, 9.5]}
+            )
+            return False, True
+
+        with mock.patch("scripts._routing.astar.BoardRouter.route_diff_pair_coupled", side_effect=_half_fail, autospec=True):
+            rep = route_pcb_astar(pcb_root, rules, contract=contract, grid_mm=0.25, lock_mode="all", critical_only=True)
+        self.assertEqual(rep["released_diff_pairs"], ["ETH_RX"])
+        self.assertEqual(rep["critical_nets_routed"], [])
+        self.assertEqual(sorted(rep["deferred_nets"]), ["ETH_RX_N", "ETH_RX_P"])
+        self.assertEqual(rep["diff_pairs"], [])
+        self.assertEqual(rep["failed_connections"], [])
+        ctx = extract_routing_context(pcb_root)
+        # Neither P nor N should remain half-locked in the PCB when released to FreeRouting
+        self.assertEqual([s for s in ctx["segments"] if s["net"] in ("ETH_RX_P", "ETH_RX_N")], [])
+        self.assertEqual([v for v in ctx["vias"] if v["net"] in ("ETH_RX_P", "ETH_RX_N")], [])
+
+    def test_extract_pcb_pours_string_net_name_and_ses_keep_locked_no_promotion(self) -> None:
+        from scripts._routing.common import extract_pcb_pours
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "SPI_MOSI")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (segment (start 5 5) (end 10 5) (width 0.2) (layer "F.Cu") (net 1) (locked yes) (uuid "00000000-0000-4000-8000-000000000011"))\n'
+            '  (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29))))\n'
+            ')\n'
+        )
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        pours = extract_pcb_pours(pcb_root, {0: "", 1: "GND", 2: "SPI_MOSI"})
+        self.assertEqual(len(pours), 1)
+        self.assertEqual(pours[0][1]["net"], "GND")
+
+        ses_text = (
+            '(session "board.ses"\n'
+            '  (routes (resolution um 10)\n'
+            '    (library_out (padstack "Via[0-3]_600:300_um" (shape (circle "F.Cu" 6000)) (shape (circle "B.Cu" 6000))))\n'
+            '    (network_out\n'
+            '      (net "SPI_MOSI"\n'
+            '        (wire (path "F.Cu" 1564 100000 -100000 120000 -100000) (type protect))\n'
+            '        (via "Via[0-3]_600:300_um" 120000 -100000 (type fix))\n'
+            '      )\n'
+            '    )\n'
+            '  )\n'
+            ')\n'
+        )
+        imp = import_ses_into_pcb(pcb_root, ses_text, keep_locked=True)
+        self.assertEqual(imp["segments_added"], 1)
+        self.assertEqual(imp["vias_added"], 1)
+        ctx = extract_routing_context(pcb_root)
+        spi_segs = [s for s in ctx["segments"] if s["net"] == "SPI_MOSI"]
+        spi_vias = [v for v in ctx["vias"] if v["net"] == "SPI_MOSI"]
+        self.assertFalse(any(s["locked"] for s in spi_segs))
+        self.assertFalse(any(v["locked"] for v in spi_vias))
+
+    def test_critical_only_diff_pair_single_priority_retry_before_release(self) -> None:
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "CLK_X") (net 2 "ETH_RX_P") (net 3 "ETH_RX_N")\n'
+            '  (gr_rect (start 0 0) (end 36 24) (layer "Edge.Cuts"))\n'
+            '  (footprint "U:U1" (layer "F.Cu") (at 6 12 0) (property "Reference" "U1")\n'
+            '    (pad "1" smd rect (at 0 -4) (size 0.8 0.4) (layers "F.Cu") (net 1 "CLK_X"))\n'
+            '    (pad "2" smd rect (at 0 -0.5) (size 0.8 0.4) (layers "F.Cu") (net 2 "ETH_RX_P"))\n'
+            '    (pad "3" smd rect (at 0 0.5) (size 0.8 0.4) (layers "F.Cu") (net 3 "ETH_RX_N"))\n'
+            '  )\n'
+            '  (footprint "J:J1" (layer "F.Cu") (at 30 12 0) (property "Reference" "J1")\n'
+            '    (pad "1" smd rect (at 0 -4) (size 0.8 0.4) (layers "F.Cu") (net 1 "CLK_X"))\n'
+            '    (pad "2" smd rect (at 0 -0.5) (size 0.8 0.4) (layers "F.Cu") (net 2 "ETH_RX_P"))\n'
+            '    (pad "3" smd rect (at 0 0.5) (size 0.8 0.4) (layers "F.Cu") (net 3 "ETH_RX_N"))\n'
+            '  )\n'
+            ')\n'
+        )
+        contract = {"netclasses": {"HS_CLK": ["CLK_X"], "ETH_DIFF": ["ETH_RX_P", "ETH_RX_N"]}}
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        rules = RoutingRules(contract=contract)
+        astar_mod = __import__("scripts._routing.astar", fromlist=["BoardRouter"])
+        orig_coupled = astar_mod.BoardRouter.route_diff_pair_coupled
+        seen_preexisting_clk: list[bool] = []
+
+        def _fail_when_clk_already_routed(self_r, p_net, n_net, *args, **kwargs):
+            clk_routed = any(s["net"] == "CLK_X" for s in self_r.new_segments)
+            seen_preexisting_clk.append(clk_routed)
+            if clk_routed:
+                self_r.failed_connections.append(
+                    {"net": p_net, "from": "U1.2", "to": "J1.2", "from_xy": [6.0, 11.5], "to_xy": [30.0, 11.5]}
+                )
+                return False, False
+            return orig_coupled(self_r, p_net, n_net, *args, **kwargs)
+
+        with mock.patch("scripts._routing.astar.BoardRouter.route_diff_pair_coupled", side_effect=_fail_when_clk_already_routed, autospec=True):
+            rep = route_pcb_astar(pcb_root, rules, contract=contract, grid_mm=0.25, lock_mode="all", critical_only=True)
+        self.assertTrue(any(seen_preexisting_clk) and seen_preexisting_clk[-1] is False)
+        self.assertEqual(rep["diff_priority_retry_pairs"], ["ETH_RX"])
+        self.assertEqual(rep["released_diff_pairs"], [])
+        self.assertEqual(rep["failed_connections"], [])
+        self.assertEqual(rep["critical_nets_routed"], ["CLK_X", "ETH_RX_N", "ETH_RX_P"])
+
+    def test_fine_pitch_power_neckdown_prebridge_and_breakout_via(self) -> None:
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "VBUS") (net 3 "SIG_A")\n'
+            '  (gr_rect (start 0 0) (end 45 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "U:TSOT6" (layer "F.Cu") (at 12 15 0) (property "Reference" "U1")\n'
+            '    (fp_rect (start -2.0 -1.7) (end 2.0 1.7) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at -1.14 -0.95) (size 1.32 0.6) (layers "F.Cu") (net 3 "SIG_A"))\n'
+            '    (pad "2" smd rect (at -1.14 0.00) (size 1.32 0.6) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "3" smd rect (at -1.14 0.95) (size 1.32 0.6) (layers "F.Cu"))\n'
+            '    (pad "4" smd rect (at 1.14 0.95) (size 1.32 0.6) (layers "F.Cu"))\n'
+            '    (pad "5" smd rect (at 1.14 0.00) (size 1.32 0.6) (layers "F.Cu") (net 2 "VBUS"))\n'
+            '    (pad "6" smd rect (at 1.14 -0.95) (size 1.32 0.6) (layers "F.Cu"))\n'
+            '  )\n'
+            '  (footprint "U:TSOT6" (layer "F.Cu") (at 30 15 0) (property "Reference" "U2")\n'
+            '    (fp_rect (start -2.0 -1.7) (end 2.0 1.7) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at -1.14 -0.95) (size 1.32 0.6) (layers "F.Cu") (net 3 "SIG_A"))\n'
+            '    (pad "2" smd rect (at -1.14 0.00) (size 1.32 0.6) (layers "F.Cu") (net 2 "VBUS"))\n'
+            '    (pad "3" smd rect (at -1.14 0.95) (size 1.32 0.6) (layers "F.Cu") (net 2 "VBUS"))\n'
+            '    (pad "4" smd rect (at 1.14 0.95) (size 1.32 0.6) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "5" smd rect (at 1.14 0.00) (size 1.32 0.6) (layers "F.Cu"))\n'
+            '    (pad "6" smd rect (at 1.14 -0.95) (size 1.32 0.6) (layers "F.Cu"))\n'
+            '  )\n'
+            ')\n'
+        )
+        dru_text = (
+            '(version 1)\n'
+            '(rule "Std" (constraint clearance (min 0.15mm)))\n'
+            '(rule "PowerWidth" (condition "A.NetClass == \'POWER\'") (constraint track_width (min 0.513mm)))\n'
+            '(rule "FinePitchClr" (condition "A.Type == \'Pad\' || B.Type == \'Pad\' || ((A.Layer == \'F.Cu\' || A.Layer == \'B.Cu\') && A.intersectsCourtyard(\'*\') && B.intersectsCourtyard(\'*\'))") (constraint clearance (min 0.15mm)))\n'
+            '(rule "FinePitchPwrNeck" (condition "A.NetClass == \'POWER\' && (A.Layer == \'F.Cu\' || A.Layer == \'B.Cu\') && A.intersectsCourtyard(\'*\')") (constraint track_width (min 0.25mm)))\n'
+        )
+        contract = {
+            "netclasses": {"POWER": ["VBUS"]},
+            "design_rules": {"netclasses": {"POWER": {"track_width_mm": 0.5131, "clearance_mm": 0.254}}},
+        }
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            dru_path = Path(tmp) / "p.kicad_dru"
+            dru_path.write_text(dru_text, encoding="utf-8")
+            rules = RoutingRules.from_sources(dru_path=dru_path, contract=contract)
+            rep = route_pcb_astar(pcb_root, rules, contract=contract, grid_mm=0.25, lock_mode="all", critical_only=False)
+        self.assertEqual(rep["failed_connections"], [])
+        self.assertGreaterEqual(rep["fanout_vias_placed"], 2)
+        self.assertGreaterEqual(rep["adjacent_shared_bridges"], 1)
+        ctx = extract_routing_context(pcb_root)
+        vbus_segs = [s for s in ctx["segments"] if s["net"] == "VBUS"]
+        self.assertTrue(any(abs(s["width_mm"] - 0.25) < 0.02 for s in vbus_segs))
+        conn = check_pcb_connectivity(pcb_root)
+        self.assertFalse(any(it["net"] == "VBUS" for it in conn["incomplete_nets"]))
+
+    def test_astar_fallback_residual_fine_pitch_belly_via_and_unlocked_victim_ripup(self) -> None:
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "ETH_LED_ACT") (net 3 "SPI_MISO") (net 4 "SPI_MOSI")\n'
+            '  (gr_rect (start 0 0) (end 48 36) (layer "Edge.Cuts"))\n'
+            '  (footprint "U:LQFP_NO_EP" (layer "F.Cu") (at 24 18 0) (property "Reference" "U1")\n'
+            '    (fp_rect (start -6.5 -6.5) (end 6.5 6.5) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd roundrect (at -4.16 -1.50) (size 1.48 0.30) (layers "F.Cu") (net 2 "ETH_LED_ACT"))\n'
+            '    (pad "2" smd roundrect (at -4.16 0.00) (size 1.48 0.30) (layers "F.Cu") (net 3 "SPI_MISO"))\n'
+            '    (pad "3" smd roundrect (at -4.16 0.50) (size 1.48 0.30) (layers "F.Cu") (net 4 "SPI_MOSI"))\n'
+            '    (pad "4" smd roundrect (at 4.16 -1.50) (size 1.48 0.30) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "5" smd roundrect (at 0.00 -4.16) (size 0.30 1.48) (layers "F.Cu") (net 1 "GND"))\n'
+            '    (pad "6" smd roundrect (at 0.00 4.16) (size 0.30 1.48) (layers "F.Cu") (net 1 "GND"))\n'
+            '  )\n'
+            '  (footprint "J:J1" (layer "F.Cu") (at 8 18 0) (property "Reference" "J1")\n'
+            '    (pad "1" smd rect (at 0 -4) (size 1.2 0.8) (layers "F.Cu") (net 2 "ETH_LED_ACT"))\n'
+            '    (pad "2" smd rect (at 0 0) (size 1.2 0.8) (layers "F.Cu") (net 3 "SPI_MISO"))\n'
+            '    (pad "3" smd rect (at 0 4) (size 1.2 0.8) (layers "F.Cu") (net 4 "SPI_MOSI"))\n'
+            '  )\n'
+            '  (segment (start 19.84 16.0) (end 17.0 16.0) (width 0.2) (layer "F.Cu") (net 1) (locked yes) (uuid "00000000-0000-4000-8000-000000000301"))\n'
+            '  (segment (start 17.0 16.0) (end 17.0 17.4) (width 0.2) (layer "F.Cu") (net 1) (locked yes) (uuid "00000000-0000-4000-8000-000000000302"))\n'
+            '  (segment (start 19.84 18.5) (end 16.0 18.5) (width 0.16) (layer "F.Cu") (net 4) (uuid "00000000-0000-4000-8000-000000000303"))\n'
+            '  (segment (start 16.0 18.5) (end 8.0 22.0) (width 0.16) (layer "F.Cu") (net 4) (uuid "00000000-0000-4000-8000-000000000304"))\n'
+            ')\n'
+        )
+        contract = {
+            "netclasses": {"SPI": ["SPI_MISO", "SPI_MOSI"]},
+            "design_rules": {"netclasses": {"SPI": {"clearance_mm": 0.45, "track_width_mm": 0.16}}},
+        }
+        pcb_root = _sexp.parse_sexp(pcb_text)
+        rules = RoutingRules(contract=contract)
+        rep = route_pcb_astar(
+            pcb_root, rules, contract=contract, grid_mm=0.25, lock_mode="none",
+            target_nets={"ETH_LED_ACT", "SPI_MISO"}, critical_only=False,
+        )
+        self.assertEqual(rep["failed_connections"], [])
+        self.assertGreaterEqual(rep["belly_vias_placed"], 1)
+        conn = check_pcb_connectivity(pcb_root)
+        inc_sig = [it["net"] for it in conn["incomplete_nets"] if it["net"] != "GND"]
+        self.assertEqual(inc_sig, [])
 
 
 if __name__ == "__main__":

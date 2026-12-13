@@ -376,8 +376,8 @@ def _normalize_routing(
         raw_fr = {}
     if not isinstance(raw_fr, dict):
         raise ValueError("Contract 'routing.freerouting' must be an object")
-    raw_passes = raw_fr.get("max_passes", 20)
-    max_passes = 20 if raw_passes is None else raw_passes
+    raw_passes = raw_fr.get("max_passes", 25)
+    max_passes = 25 if raw_passes is None else raw_passes
     if isinstance(max_passes, bool) or not isinstance(max_passes, int) or max_passes < 1:
         raise ValueError(f"Contract 'routing.freerouting.max_passes' must be an integer >= 1, got {raw_passes!r}")
     raw_timeout = raw_fr.get("timeout_sec", 300.0)
@@ -1288,6 +1288,7 @@ def _normalize_pours(raw: dict[str, Any], board: dict[str, Any], board_copper_la
             "min_thickness_mm": _rf(_require_positive_float(pour.get("min_thickness_mm", 0.25), f"pours[{idx}].min_thickness_mm")),
             "thermal_gap_mm": _rf(_require_positive_float(pour.get("thermal_gap_mm", 0.5), f"pours[{idx}].thermal_gap_mm")),
             "thermal_bridge_width_mm": _rf(_require_positive_float(pour.get("thermal_bridge_width_mm", 0.5), f"pours[{idx}].thermal_bridge_width_mm")),
+            "force": _normalize_bool(pour.get("force", False), False, f"pours[{idx}].force"),
             "points_mm": ppts,
         })
     return pours

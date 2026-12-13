@@ -8,7 +8,7 @@ from collections import defaultdict
 
 from _sexp import is_gnd_name
 
-from .evaluator import IncrementalEvaluator
+from .evaluator import IncrementalEvaluator, PlacementHyperParams
 from .geometry import (
     _union_side_bboxes,
     bbox_edge_gap,
@@ -19,19 +19,23 @@ from .geometry import (
 )
 
 
-def adaptive_solver_budget(num_movable: int) -> dict[str, int]:
+def adaptive_solver_budget(num_movable: int, *, sa_steps_scale: float = 1.0) -> dict[str, int]:
     """Scale FD/SA/GA iteration budgets by movable component count."""
     n = max(0, int(num_movable))
     if n <= 40:
+        base_sa = 500
+        sa_iters = base_sa if sa_steps_scale == 1.0 else max(1, int(round(base_sa * sa_steps_scale)))
         return {
             "fd_steps": 80,
-            "sa_iters": 500,
+            "sa_iters": sa_iters,
             "ga_pop_size": 18,
             "ga_generations": 28,
         }
+    base_sa = min(3000, max(500, n * 12))
+    sa_iters = base_sa if sa_steps_scale == 1.0 else max(1, int(round(base_sa * sa_steps_scale)))
     return {
         "fd_steps": min(160, max(80, int(60 + 0.5 * n))),
-        "sa_iters": min(3000, max(500, n * 12)),
+        "sa_iters": sa_iters,
         "ga_pop_size": 18 if n <= 60 else (14 if n <= 120 else 10),
         "ga_generations": 28 if n <= 60 else (18 if n <= 120 else 12),
     }
@@ -77,7 +81,10 @@ def run_force_directed(
     base_state: list[tuple[float, float, float]],
     weights: dict,
     steps: int | None = None,
+    *,
+    hparams: PlacementHyperParams | None = None,
 ) -> list[tuple[float, float, float]]:
+    del hparams
     comps = problem["components"]
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons")
@@ -230,7 +237,9 @@ def run_simulated_annealing(
     iters: int | None = None,
     *,
     grid_mm: float | None = None,
+    hparams: PlacementHyperParams | None = None,
 ) -> list[tuple[float, float, float]]:
+    hp = hparams or PlacementHyperParams()
     comps = problem["components"]
     board = problem["board"]
     outline_polygons = problem.get("outline_polygons")
@@ -242,7 +251,7 @@ def run_simulated_annealing(
         return list(start_state)
 
     if iters is None:
-        iters = adaptive_solver_budget(len(movable))["sa_iters"]
+        iters = adaptive_solver_budget(len(movable), sa_steps_scale=hp.sa_steps_scale)["sa_iters"]
 
     group_pairs: list[tuple[int, int, float]] = []
     for grp in proximity_groups:
@@ -252,7 +261,7 @@ def run_simulated_annealing(
             if not comps[m_idx]["locked"]:
                 group_pairs.append((a_idx, m_idx, md))
 
-    ev = IncrementalEvaluator(problem, start_state, weights)
+    ev = IncrementalEvaluator(problem, start_state, weights, hparams=hp)
     cur_score = ev.raw_metrics()["score"]
     best = list(ev.state)
     best_score = cur_score
@@ -369,6 +378,7 @@ def sweep_ic_rotations(
     min_pins: int = 16,
     ignore_overlap_first: bool = False,
     grid_mm: float | None = None,
+    hparams: PlacementHyperParams | None = None,
 ) -> list[tuple[float, float, float]]:
     """Deterministic 4-way rotation sweep (0/90/180/270 deg) for unlocked >=16-pin ICs."""
     comps = problem["components"]
@@ -386,7 +396,7 @@ def sweep_ic_rotations(
     if ignore_overlap_first:
         eff_weights["overlap"] = 0.0
 
-    ev = IncrementalEvaluator(problem, start_state, eff_weights)
+    ev = IncrementalEvaluator(problem, start_state, eff_weights, hparams=hparams)
     for _ in range(2):
         improved_any = False
         for idx in ic_indices:
@@ -422,6 +432,8 @@ def run_genetic_algorithm(
     rng: random.Random,
     pop_size: int | None = None,
     generations: int | None = None,
+    *,
+    hparams: PlacementHyperParams | None = None,
 ) -> list[tuple[float, float, float]]:
     comps = problem["components"]
     board = problem["board"]
@@ -437,7 +449,7 @@ def run_genetic_algorithm(
     if generations is None:
         generations = budget["ga_generations"]
 
-    seed_evs = [IncrementalEvaluator(problem, s, weights) for s in seeds]
+    seed_evs = [IncrementalEvaluator(problem, s, weights, hparams=hparams) for s in seeds]
     scored: list[tuple[float, list[tuple[float, float, float]], IncrementalEvaluator]] = []
     for s, ev in zip(seeds, seed_evs):
         scored.append((ev.raw_metrics()["score"], list(s), ev))

@@ -14,12 +14,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
-    from ._routing.astar import route_pcb_astar
+    from ._routing.astar import RoutingHyperParams, route_pcb_astar
     from ._routing.common import RoutingRules, backup_file, write_utf8_no_bom
     from ._scaffold.contract import validate_and_normalize_contract
     from ._sexp import dump_sexp, parse_sexp
 else:
-    from _routing.astar import route_pcb_astar
+    from _routing.astar import RoutingHyperParams, route_pcb_astar
     from _routing.common import RoutingRules, backup_file, write_utf8_no_bom
     from _scaffold.contract import validate_and_normalize_contract
     from _sexp import dump_sexp, parse_sexp

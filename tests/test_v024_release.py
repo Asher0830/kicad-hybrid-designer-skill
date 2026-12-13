@@ -25,13 +25,13 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from scripts import (  # noqa: E402
+    _kicad_env,
     audit_si_emc,
     import_schematic,
     kicad_gate,
     optimize_placement,
     run_pipeline,
     scaffold_kicad,
-    setup_kicad_mcp,
 )
 from scripts._pipeline import (  # noqa: E402
     check_pcb_connectivity,
@@ -94,50 +94,6 @@ class TestV024BugFixes(unittest.TestCase):
         self.assertTrue(res["si_emc_zero_unwaived"]["audit_failed"])
         self.assertFalse(res["all_passed"])
         self.assertEqual(res["status"], "failed")
-
-    def test_c2_and_h2_mcp_install_plans_pip_and_update_rolls_back_on_mismatch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "mcp_dir"
-            steps = setup_kicad_mcp._plan_steps(
-                mode="install",
-                target=target,
-                repo=setup_kicad_mcp.DEFAULT_MCP_REPO,
-                branch=setup_kicad_mcp.DEFAULT_MCP_REF,
-                skip_pip=False,
-                dry_run=False,
-            )
-            self.assertTrue(any("-r" in cmd and "requirements.txt" in cmd for cmd, _ in steps))
-
-            # H2 rollback on update SHA-1 mismatch
-            (target / ".git").mkdir(parents=True)
-            prev_sha = "a" * 40
-            bad_sha = "b" * 40
-            expected_sha = "c" * 40
-            run_calls: list[list[str]] = []
-
-            def fake_subproc(cmd, **kwargs):
-                run_calls.append(list(cmd))
-                if "rev-parse" in cmd:
-                    # First call is prev_head, second is _verify_pinned_commit
-                    out = prev_sha if sum(1 for c in run_calls if "rev-parse" in c) == 1 else bad_sha
-                    return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with mock.patch.object(setup_kicad_mcp, "check_environment", return_value={"missing_prerequisites": []}), \
-                 mock.patch.object(setup_kicad_mcp.subprocess, "run", side_effect=fake_subproc):
-                rc, payload = setup_kicad_mcp.install_or_update_mcp(
-                    mode="update",
-                    install_dir=target,
-                    repo=setup_kicad_mcp.DEFAULT_MCP_REPO,
-                    branch=setup_kicad_mcp.DEFAULT_MCP_REF,
-                    skip_pip=True,
-                    yes=True,
-                    dry_run=False,
-                    expected_commit=expected_sha,
-                )
-            self.assertEqual(rc, 1)
-            self.assertEqual(payload.get("rolled_back_to"), prev_sha)
-            self.assertTrue(any("checkout" in c and prev_sha in c for c in run_calls))
 
     def test_c3_resolve_footprint_accepts_direct_kicad_mod_path(self) -> None:
         mod_file = FIXTURES_DIR / "custom_lib.pretty" / "CustomR_Asym.kicad_mod"
@@ -385,7 +341,7 @@ class TestV024DualEntryWorkflows(unittest.TestCase):
             self.assertFalse(laws["all_passed"])
 
     def test_h3_cpl_metadata_and_m4_shared_find_kicad_cli(self) -> None:
-        self.assertIs(kicad_gate.find_kicad_cli, setup_kicad_mcp.find_kicad_cli)
+        self.assertIs(kicad_gate.find_kicad_cli, _kicad_env.find_kicad_cli)
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             pcb = tdir / "cpl.kicad_pcb"

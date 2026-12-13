@@ -4,6 +4,23 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **A\* Router Hardening (`scripts/_routing/astar.py`)**:
+  - Fine-pitch dynamic `max_expansions` scaling (`>= 65,000` when `min_pitch <= 0.50 mm` while retaining `0.20 mm` global grid).
+  - Alternate-layer (`B.Cu`) coupled differential-pair fallback when primary-layer routing fails or skew exceeds `6.0 mm`, complete with paired transition vias, 3W companion guidance, meander equalization, and L2 GND return stitching vias.
+  - Monotonic Best-of `diff_priority_retry` comparing `(complete_critical_diff_pairs, complete_critical_single_nets, -failed_connections)` so priority retry never regresses routed net counts.
+  - Residual 2-Via auto-escape template (`route_residual_2via_escape`) for `<= 3` remaining single-ended nets after PathFinder rip-up & reroute.
+- **Hyperparameter Structs (`PlacementHyperParams`, `RoutingHyperParams`)**: Exposed frozen dataclass hyperparameter interfaces across placement (`scripts/_placement/`) and A\* routing (`scripts/_routing/astar.py`) with 100% preserved defaults.
+- **Pipeline Defaults & Pre-Flight Guardrails (`scripts/run_pipeline.py`, `scripts/_scaffold/`)**:
+  - Locked `routing.strategy="auto"` to built-in `astar` on `>= 4`-layer fine-pitch / differential-pair / `jlcpcb-4l-highspeed` / `6l` boards, emitting opt-in `freerouting_advisory` only when low-speed nets `>= 80` or residual low-speed nets `>= 5`.
+  - Defaulted `jlcpcb-4l-highspeed` boards with `min_pitch <= 0.50 mm` to omit unforced `F.Cu` pours (`VAL-POUR-001` warning).
+  - Added `local_mm` coordinates on `repair_suggestions`, `VAL-COORD-001` declarative route bounds checking, `VAL-REF-001` identifier validation (`^[A-Za-z][A-Za-z0-9_]*$`), and `VAL-MECH-001` mounting-hole pad edge clearance checks.
+
+### Removed
+- **External KiCad MCP Dependency (`setup_kicad_mcp.py`, `.mcp.json.example`, `tests/test_setup_kicad_mcp.py`)**: Removed unused MCP installer/config scaffolding in favor of native Python stdlib engines, headless `pcbnew` zone refill, and `kicad-cli` / `sync_eco.py`.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added

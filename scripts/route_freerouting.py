@@ -280,7 +280,7 @@ def build_freerouting_cmd(
     dsn_path: str | Path,
     ses_path: str | Path,
     *,
-    max_passes: int = 20,
+    max_passes: int = 25,
     cli_profile: str = "auto",
     user_data_dir: str | Path | None = None,
 ) -> list[str]:
@@ -332,7 +332,7 @@ def run_freerouting_cli(
     dsn_path: str | Path,
     ses_path: str | Path,
     *,
-    max_passes: int = 20,
+    max_passes: int = 25,
     timeout_sec: float = 300.0,
     cli_profile: str = "auto",
 ) -> dict[str, Any]:
@@ -472,7 +472,7 @@ def _resolve_routing_options(
     if not isinstance(fr_cfg, dict):
         fr_cfg = {}
 
-    max_passes = args.max_passes if args.max_passes is not None else int(fr_cfg.get("max_passes", 20))
+    max_passes = args.max_passes if args.max_passes is not None else int(fr_cfg.get("max_passes", 25))
     timeout_sec = args.timeout_sec if args.timeout_sec is not None else float(fr_cfg.get("timeout_sec", 300.0))
     cli_profile = args.cli_profile if args.cli_profile is not None else str(fr_cfg.get("cli_profile", "auto"))
     if args.polish is True:

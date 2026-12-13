@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from .evaluator import _eval_proximity_group
+from .evaluator import PlacementHyperParams, _eval_proximity_group
 from .geometry import (
     _comp_geom,
     _comp_keepout,
@@ -658,9 +658,11 @@ def legalize_placement(
     *,
     grid_mm: float | None = None,
     max_passes: int = 60,
+    hparams: PlacementHyperParams | None = None,
 ) -> list[tuple[float, float, float]]:
     """Deterministically eliminate overlaps, outline/keepout intrusions, and optionally snap to grid."""
     del weights
+    hp = hparams or PlacementHyperParams()
     comps = problem["components"]
     if not comps:
         return list(state)
@@ -674,7 +676,12 @@ def legalize_placement(
     keepout_zones = problem.get("keepout_zones", [])
     init_sb = [_comp_geom(c, x, y, r)[0] for c, (x, y, r) in zip(comps, state)]
     occupancy = _board_occupancy_ratio(board, outline_polygons, keepout_zones, init_sb, comps)
-    tiers = (0.6, 0.35, 0.25, 0.0) if occupancy < 0.45 else (0.35, 0.25, 0.0)
+    gap0 = max(0.0, float(hp.legalizer_gap_mm))
+    tiers = (
+        tuple(dict.fromkeys([gap0] + [t for t in (0.35, 0.25, 0.0) if t < gap0 - 1e-9] + ([0.0] if gap0 > 0.0 else [])))
+        if occupancy < 0.45
+        else (0.35, 0.25, 0.0)
+    )
 
     best_work: list[tuple[float, float, float]] | None = None
     best_key: tuple[int, int] | None = None
