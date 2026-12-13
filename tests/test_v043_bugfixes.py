@@ -24,6 +24,7 @@ from scripts._routing.astar import (  # noqa: E402
 )
 from scripts._routing.common import RoutingRules  # noqa: E402
 from scripts._scaffold import (  # noqa: E402
+    resolve_component_pins_with_symbol,
     run_deep_validation,
     validate_and_normalize_contract,
 )
@@ -381,6 +382,144 @@ class TestV043ActiveOscillatorValidation(unittest.TestCase):
         ckt005 = [w for w in res["warnings"] if w["rule_id"] == "VAL-CKT-005"]
         self.assertEqual(len(ckt005), 1)
         self.assertEqual(ckt005[0]["ref"], "Y2")
+
+
+class TestV043CrossVersionShieldAlias(unittest.TestCase):
+    def test_shield_pin_aliases_resolve_across_kicad_8_9_10_symbols(self) -> None:
+        microsd_k89 = {
+            "pins": [
+                {"number": str(i), "name": f"P{i}", "elec_type": "passive"}
+                for i in range(1, 11)
+            ] + [{"number": "11", "name": "SHIELD", "elec_type": "passive"}]
+        }
+        mapped, mapped_nc, unknown = resolve_component_pins_with_symbol(
+            {"2": "SD_CS", "SH": "SD_SHIELD"}, ["1", "8"], microsd_k89
+        )
+        self.assertEqual(mapped, {"2": "SD_CS", "11": "SD_SHIELD"})
+        self.assertEqual(mapped_nc, ["1", "8"])
+        self.assertEqual(unknown, [])
+
+        usbc_k89 = {
+            "pins": [
+                {"number": "A1", "name": "GND", "elec_type": "passive"},
+                {"number": "A4", "name": "VBUS", "elec_type": "passive"},
+                {"number": "S1", "name": "SHIELD", "elec_type": "passive"},
+            ]
+        }
+        mapped, _, unknown = resolve_component_pins_with_symbol(
+            {"A1": "GND", "SH": "GND"}, [], usbc_k89
+        )
+        self.assertEqual(mapped, {"A1": "GND", "S1": "GND"})
+        self.assertEqual(unknown, [])
+
+        usbc_k10 = {
+            "pins": [
+                {"number": "A1", "name": "GND", "elec_type": "passive"},
+                {"number": "A4", "name": "VBUS", "elec_type": "passive"},
+                {"number": "SH", "name": "SHIELD", "elec_type": "passive"},
+            ]
+        }
+        mapped, _, unknown = resolve_component_pins_with_symbol(
+            {"A1": "GND", "S1": "GND"}, [], usbc_k10
+        )
+        self.assertEqual(mapped, {"A1": "GND", "SH": "GND"})
+        self.assertEqual(unknown, [])
+
+        plain_ic = {
+            "pins": [
+                {"number": "1", "name": "VCC", "elec_type": "power_in"},
+                {"number": "2", "name": "GND", "elec_type": "power_in"},
+            ]
+        }
+        _, _, unknown = resolve_component_pins_with_symbol(
+            {"1": "+3V3", "SH": "GND"}, [], plain_ic
+        )
+        self.assertEqual(unknown, ["SH"])
+
+    def test_deep_validation_accepts_sh_against_kicad89_usbc_and_microsd_libs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sym_dir = tdir / "symbols"
+            fp_dir = tdir / "footprints"
+            card_pretty = fp_dir / "Connector_Card.pretty"
+            usb_pretty = fp_dir / "Connector_USB.pretty"
+            sym_dir.mkdir(parents=True)
+            card_pretty.mkdir(parents=True)
+            usb_pretty.mkdir(parents=True)
+
+            (sym_dir / "Connector.kicad_sym").write_text(
+                """(kicad_symbol_lib (version 20231120) (generator "kicad_symbol_editor")
+  (symbol "Micro_SD_Card_Det_Hirose_DM3AT" (in_bom yes) (on_board yes)
+    (property "Reference" "J" (at 0 2 0))
+    (property "Value" "Micro_SD_Card_Det_Hirose_DM3AT" (at 0 -2 0))
+    (symbol "Micro_SD_Card_Det_Hirose_DM3AT_1_1"
+      (pin bidirectional line (at -5.08 2.54 0) (length 2.54) (name "DAT3/CD") (number "2"))
+      (pin power_in line (at -5.08 0 0) (length 2.54) (name "VDD") (number "4"))
+      (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "SHIELD") (number "11"))
+    )
+  )
+  (symbol "USB_C_Receptacle_USB2.0_16P" (in_bom yes) (on_board yes)
+    (property "Reference" "J" (at 0 2 0))
+    (property "Value" "USB_C_Receptacle_USB2.0_16P" (at 0 -2 0))
+    (symbol "USB_C_Receptacle_USB2.0_16P_1_1"
+      (pin passive line (at -5.08 2.54 0) (length 2.54) (name "GND") (number "A1"))
+      (pin passive line (at -5.08 0 0) (length 2.54) (name "VBUS") (number "A4"))
+      (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "SHIELD") (number "S1"))
+    )
+  )
+)""",
+                encoding="utf-8",
+            )
+            (card_pretty / "microSD_HC_Hirose_DM3AT-SF-PEJM5.kicad_mod").write_text(
+                """(footprint "microSD_HC_Hirose_DM3AT-SF-PEJM5" (layer "F.Cu")
+  (pad "2" smd rect (at 0 0) (size 0.7 1.1) (layers "F.Cu"))
+  (pad "4" smd rect (at 1.1 0) (size 0.7 1.1) (layers "F.Cu"))
+  (pad "11" smd rect (at 2.5 0) (size 1.4 1.4) (layers "F.Cu"))
+)""",
+                encoding="utf-8",
+            )
+            (usb_pretty / "USB_C_Receptacle_HRO_TYPE-C-31-M-12.kicad_mod").write_text(
+                """(footprint "USB_C_Receptacle_HRO_TYPE-C-31-M-12" (layer "F.Cu")
+  (pad "A1" smd rect (at 0 0) (size 0.6 1.1) (layers "F.Cu"))
+  (pad "A4" smd rect (at 1.0 0) (size 0.6 1.1) (layers "F.Cu"))
+  (pad "S1" thru_hole oval (at 3.0 0) (size 1.6 1.6) (drill 1.0) (layers "*.Cu"))
+)""",
+                encoding="utf-8",
+            )
+
+            raw = {
+                "project": "shield_alias_k89",
+                "board": {"width_mm": 60.0, "height_mm": 40.0, "layers": 2},
+                "fab": {"mode": "jlcpcb-2l"},
+                "components": [
+                    {
+                        "ref": "J1",
+                        "value": "microSD",
+                        "lib_id": "Connector:Micro_SD_Card_Det_Hirose_DM3AT",
+                        "footprint": "Connector_Card:microSD_HC_Hirose_DM3AT-SF-PEJM5",
+                        "x_mm": 20.0,
+                        "y_mm": 20.0,
+                        "pins": {"2": "SD_CS", "4": "+3V3", "SH": "GND"},
+                    },
+                    {
+                        "ref": "J2",
+                        "value": "USB_C",
+                        "lib_id": "Connector:USB_C_Receptacle_USB2.0_16P",
+                        "footprint": "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
+                        "x_mm": 40.0,
+                        "y_mm": 20.0,
+                        "pins": {"A1": "GND", "A4": "+3V3", "SH": "GND"},
+                    },
+                ],
+            }
+            norm = validate_and_normalize_contract(raw)
+            res = run_deep_validation(
+                norm,
+                footprints_dirs=[fp_dir],
+                symbols_dirs=[sym_dir],
+                no_kicad_lib=False,
+            )
+            self.assertEqual(res["error_count"], 0, res["errors"])
 
 
 if __name__ == "__main__":

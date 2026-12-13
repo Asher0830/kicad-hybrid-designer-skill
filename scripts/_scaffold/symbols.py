@@ -484,6 +484,9 @@ def _strip_invert_markup(name: str) -> str:
     return _INVERT_WRAPPER_RE.sub(r"\1", name.strip())
 
 
+_SHIELD_PIN_ALIASES = frozenset({"SH", "S1", "SHIELD", "SHELL"})
+
+
 def resolve_component_pins_with_symbol(
     comp_pins: dict[str, str],
     comp_nc: list[str],
@@ -523,6 +526,13 @@ def resolve_component_pins_with_symbol(
         k_norm = _strip_invert_markup(k).upper()
         if k_norm in unique_ci:
             return unique_ci[k_norm]
+        if k_norm in _SHIELD_PIN_ALIASES:
+            for alias in ("SHIELD", "SH", "SHELL", "S1"):
+                if alias in unique_ci:
+                    return unique_ci[alias]
+            shield_nums = [num for num in ("SH", "S1") if num in valid_numbers]
+            if len(shield_nums) == 1:
+                return shield_nums[0]
         return None
 
     mapped_pins: dict[str, str] = {}
