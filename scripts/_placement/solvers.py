@@ -262,9 +262,19 @@ def run_simulated_annealing(
                 group_pairs.append((a_idx, m_idx, md))
 
     ev = IncrementalEvaluator(problem, start_state, weights, hparams=hp)
-    cur_score = ev.raw_metrics()["score"]
+    init_m = ev.raw_metrics()
+    cur_score = init_m["score"]
     best = list(ev.state)
     best_score = cur_score
+    best_feasible = (
+        init_m["overlaps"] == 0
+        and init_m["outline_violations"] == 0
+        and init_m["keepout_violations"] == 0
+    )
+    ref_best_score = best_score
+    window = max(15, iters // 40)
+    stagnant_windows = 0
+    cool_half = int(0.4 * iters)
 
     t_start, t_end = 120.0, 0.5
     for step in range(iters):
@@ -358,15 +368,30 @@ def run_simulated_annealing(
                     changes[i2] = (x2, y2, p2[2])
 
         undo = ev.apply_moves(changes)
-        cand_score = ev.raw_metrics()["score"]
+        cand_m = ev.raw_metrics()
+        cand_score = cand_m["score"]
         delta = cand_score - cur_score
         if delta <= 0 or rng.random() < math.exp(-delta / max(temp, 1e-6)):
             cur_score = cand_score
             if cur_score < best_score:
                 best_score = cur_score
                 best = list(ev.state)
+                best_feasible = (
+                    cand_m["overlaps"] == 0
+                    and cand_m["outline_violations"] == 0
+                    and cand_m["keepout_violations"] == 0
+                )
         else:
             ev.rollback(undo)
+        if step >= cool_half and (step + 1) % window == 0:
+            denom = max(abs(ref_best_score), 1.0)
+            if (ref_best_score - best_score) / denom < 0.005:
+                stagnant_windows += 1
+                if stagnant_windows >= 15 and best_feasible:
+                    break
+            else:
+                ref_best_score = best_score
+                stagnant_windows = 0
     return best
 
 
@@ -475,8 +500,26 @@ def run_genetic_algorithm(
 
     tourn_k = min(3, len(scored))
     elite_count = min(2, pop_size)
+    ref_best_score = min(t[0] for t in scored)
+    stagnant_gens = 0
     for _ in range(generations):
         scored.sort(key=lambda t: t[0])
+        cur_best_score = scored[0][0]
+        cur_best_m = scored[0][2].raw_metrics()
+        cur_feasible = (
+            cur_best_m["overlaps"] == 0
+            and cur_best_m["outline_violations"] == 0
+            and cur_best_m["keepout_violations"] == 0
+        )
+        denom = max(abs(ref_best_score), 1.0)
+        if (ref_best_score - cur_best_score) / denom < 0.005:
+            stagnant_gens += 1
+            if stagnant_gens >= 15 and cur_feasible:
+                break
+        else:
+            ref_best_score = cur_best_score
+            stagnant_gens = 0
+
         next_scored: list[tuple[float, list[tuple[float, float, float]], IncrementalEvaluator]] = [
             (scored[i][0], list(scored[i][1]), scored[i][2].clone()) for i in range(elite_count)
         ]

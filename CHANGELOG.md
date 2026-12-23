@@ -4,6 +4,39 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- **Pillar 1 — Pre-Flight Validation & Pinout Contract Stub Emitter (`scripts/import_pkg_pinout.py`, `scripts/_scaffold/`, `scripts/_pipeline/diagnostics.py`, `SKILL.md`)**:
+  - Added `--emit-contract-stub` (`--ref`, `--value`, `--lib-id`, `--io-map`, `--power-map`) to `scripts/import_pkg_pinout.py`, allowing standalone or combined `.kicad_sym` + Contract v2 component stub generation with `power_groups`, disjoint `nc`, and `diff_pair_hints`.
+  - Refactored courtyard and world-pad extraction in `scripts/_scaffold/_validate_schema.py`, `_validate_geometry.py`, and `deep_validate.py` with concave `F.CrtYd`/`B.CrtYd` polygon ring support (`_chain_courtyard_segments`, `_extract_footprint_courtyard_polys_from_ast`, `_polys_overlap_xy`).
+  - Added lazy single-symbol `.kicad_sym` slice extraction (`_extract_symbol_slice`, `_LazySymLib`) in `scripts/_scaffold/symbols.py`, accelerating Demo 3 `run_deep_validation()` from `9.323 s` to `0.379 s` with real KiCad libraries (`0.067 s` with `--no-kicad-lib`).
+  - Added pre-flight checks `VAL-ROUTE-001` (same-layer crossings, acute/non-45°/high-speed bends, foreign pad/NPTH intersections, diff-pair 3W), `VAL-POUR-002` (missing tie vias, higher-priority pour occlusion with trim direction, SMD-only power pad info), and `VAL-MECH-002` (rotated/concave courtyard overlap & board overhang calibration).
+  - Forwarded `at_mm`, `target`, and `suggested_action` from deep validation errors into `repair_suggestions` in `scripts/_pipeline/diagnostics.py`, and documented the new hard rules and CLI flags in `SKILL.md`.
+- **Pillar 2 — Pipeline Placement Cache, Resumability & Observability (`scripts/_pipeline/cache.py`, `scripts/_pipeline/__init__.py`, `scripts/run_pipeline.py`)**:
+  - Recorded `stage_timings_s` across all 9 pipeline stages (`validate_deep`, `fab_rules`, `project_sync`, `placement`, `routing`, `zone_refill`, `verification`, `preview`, `export`).
+  - Added `--preview-mode {on-pass,always,never}` (default `on-pass`, rendering top-only diagnostic PNG on `REOPTIMIZE_PLACEMENT` / `PLACEMENT_LOCKED_CONGESTION`).
+  - Added SHA-256 Placement caching (`.cache/placement_<sha>.json`), `--resume-from {placement,routing,pour,verify}` with contract `pours` re-sync and structural-change fallback, and `--no-cache`.
+- **Pillar 3 — A\* Router Fast-Path & Placement Early Stopping (`scripts/_routing/astar.py`, `scripts/_routing/common.py`, `scripts/_placement/solvers.py`)**:
+  - Added `_node_vec_nl` node-set tracking, flat 2 mm spatial hash grids with epoch deduplication and expanded pad bounds (zero `_pad_overflow_all`), lazy static obstacle grids with rectangular bytearray slice fill and inline primitive (`aa_rect`/`circle`/`aa_oval`) pad distances, and single-bucket empty fast-paths in `_seg_ok_grid`.
+  - Replaced hot-loop A\* structures with flat numeric per-layer arrays, `base_ng` pre-pruning, and per-cell companion/corridor penalty-rate caching; added staged PathFinder `round_cap`.
+  - Added memoization in `RoutingRules` and `net_track_width`, orthogonal fast branches in `_board_to_pad_local` / `_dist_segment_to_aabb`, representative-net clearance bounds (`rep_nets`), and `seen_vxy` deduplication plus Euclidean lower-bound pruning in `_try_belly_inward_via` / `drop_plane_vias`.
+  - Added SA/GA early stopping in `scripts/_placement/solvers.py` (15 stagnant windows/generations, `< 0.5%` improvement, zero overlaps/outline/keepout violations).
+- **Pillar 4 — Public Static Obstacle Query API (`scripts/_routing/astar.py`)**:
+  - Exposed `BoardRouter.static_cell_state(...)` and `BoardRouter.is_static_blocked(...)` returning cached static clearance states (`_STATIC_FREE`, `_STATIC_HARD_BLOCKED`, `_STATIC_PAD_OWNER`).
+- **Tests & Measured Benchmarks (`tests/test_v060_preflight.py`, `tests/test_pipeline_cache.py`, `tests/test_astar_fastpath_parity.py`)**:
+  - Added 3 test suites covering pinout stub emission, `VAL-ROUTE-001` / `VAL-POUR-002` / `VAL-MECH-002`, cache hit/invalidation/`--resume-from`/`--preview-mode`, SA/GA early stopping, static query API, and 1,400+ randomized `point_ok`/`seg_ok` fast-vs-exact parity queries (0 mismatches).
+  - Full suite: `366` tests (`332` passed, `33` skipped, `0` failures; single local error on `test_scaffold_kicad.py:841` due to Ubuntu KiCad 7.0.11 `MountingHole_3.2mm_M3_Pad.kicad_mod` using `fp_text value` instead of `property "Value"`; passes `14/14` in KiCad-less CI simulation).
+  - Full-preflight end-to-end benchmarks (`skip_kicad_cli=True, skip_preview=True, use_cache=False`; local VM has no `kicad-cli`, and Ubuntu KiCad 7.0.11 libs lack Demo 3 `J2`/`U2`/`L1..L3`):
+
+| Board / Fixture | `no_kicad_lib` | Baseline | v0.6.0 Wall | Routing | `validate_deep` | Speedup / Note |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `reference_2l_blocks_demo.json` | `True` | `4.12 s` | `2.29 s` | `1.28 s` | `0.003 s` | `1.80×` (`rc=0`) |
+| `t4_03_rf_eth_4layer.json` | `True` | `5.47 s` | `1.94 s` | `1.54 s` | `0.001 s` | `2.82×` (`rc=0`) |
+| `reference_4l_highspeed_eth.json` | `False` | — | `28.13 s` | `25.19 s` | `0.148 s` | Warm placement cache `0.125 s` vs `1.759 s` (`14×`) |
+| `demo2_stm32_data_logger` | `False` | `153.6 s` | `50.36 s` | `48.46 s` | `0.244 s` | `3.05×` |
+| `demo3_artix7_fpga_carrier` | `False` | `630.5 s` | `99.22 s` | `96.00 s` | `0.346 s` | `6.35×` (`validate_deep`: `9.323 s` → `0.379 s` standalone) |
+
 ## [0.4.3] - 2026-12-14
 
 ### Fixed

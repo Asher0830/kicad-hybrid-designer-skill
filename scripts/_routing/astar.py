@@ -634,8 +634,14 @@ def deduplicate_close_pads(
     return primary_pads, clusters
 
 
+_STATIC_FREE = 0
+_STATIC_HARD_BLOCKED = 1
+_STATIC_PAD_OWNER = 2
+_STATIC_NEEDS_EXACT = 3
+
+
 class BoardRouter:
-    """Data-driven 3-tuple `(layer, ix, iy)` A* router with 2x2mm spatial hashing."""
+    """Data-driven 3-tuple `(layer, ix, iy)` A* router with flat 2x2mm spatial hashing & static obstacle raster."""
 
     def __init__(
         self,
@@ -915,7 +921,7 @@ class BoardRouter:
             if _is_routable_pad(p):
                 self.net_pads[str(p["net"]).strip()].append(p)
 
-        # Spatial hashes (2mm x 2mm buckets)
+        # Spatial hashes (2mm x 2mm dict buckets retained for compatibility + zero-alloc flat grids)
         self.pad_grid: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
         for p in self.pads:
             self._index_pad(p)
@@ -926,6 +932,7 @@ class BoardRouter:
         self.via_layers_by_id: dict[int, list[str]] = {}
         self.via_grid: dict[tuple[int, int], list[tuple[str, float, float, float]]] = defaultdict(list)
         self.node_vecs: dict[tuple[str, str, int, int], list[tuple[float, float]]] = defaultdict(list)
+        self._node_vec_nl: set[tuple[str, str]] = set()
 
         # Track newly generated objects (preloaded existing copper is NOT re-emitted)
         self.new_segments: list[dict[str, Any]] = []
@@ -951,8 +958,178 @@ class BoardRouter:
         self.belly_pad_ids: set[int] = set()
         self._defer_trunk_locking: bool = False
 
+        self._init_fast_spatial_structures()
         self._preload_existing_copper()
         self._init_fine_pitch_escapes()
+
+    def _init_fast_spatial_structures(self) -> None:
+        """Build coordinate LUTs, net IDs, clearance bounds, and zero-allocation flat 2mm spatial grids."""
+        self._gx_mm: list[float] = [round(self.origin_x + i * self.grid_mm, 4) for i in range(self.nx)]
+        self._gy_mm: list[float] = [round(self.origin_y + j * self.grid_mm, 4) for j in range(self.ny)]
+        self._snet_to_idx: dict[str, int] = {"": 0}
+        self._idx_to_snet: list[str] = [""]
+        all_known_nets = sorted(
+            set(self.all_nets)
+            | {str(p.get("net") or "") for p in self.pads}
+            | {str(s.get("net") or "") for s in self.ctx["segments"]}
+            | {str(v.get("net") or "") for v in self.ctx["vias"]}
+        )
+        for n in all_known_nets:
+            if n and n not in self._snet_to_idx:
+                self._snet_to_idx[n] = len(self._idx_to_snet)
+                self._idx_to_snet.append(n)
+        self._partner_idx: dict[int, int] = {}
+        for na, nb in self.pair_partner.items():
+            ia = self._snet_to_idx.get(na)
+            ib = self._snet_to_idx.get(nb)
+            if ia is not None and ib is not None:
+                self._partner_idx[ia] = ib
+
+        rep_nets: list[str] = [""]
+        rep_seen: set[str] = {""}
+        seen_cls_sets: set[frozenset[str]] = set()
+        dru_cond_blob = "\n".join(
+            str(r.get("condition") or "") for r in ((self.rules.dru_data or {}).get("rules") or ())
+        )
+        for n in all_known_nets:
+            if not n or n in rep_seen:
+                continue
+            cs = self.rules._explicit_classes(n)
+            if (cs not in seen_cls_sets) or (n in self.pair_partner) or (n in dru_cond_blob):
+                seen_cls_sets.add(cs)
+                rep_nets.append(n)
+                rep_seen.add(n)
+        for n in self.pair_partner:
+            if n not in rep_seen:
+                rep_nets.append(n)
+                rep_seen.add(n)
+
+        clr_vals: list[float] = [self.base_clearance]
+        for na in rep_nets:
+            for nb in rep_nets:
+                clr_vals.append(self.req_clearance(na, nb))
+        if self.pad_fanout_clr is not None and self.pad_fanout_clr > 0.0:
+            clr_vals.append(float(self.pad_fanout_clr))
+        for gap in self.diff_pair_gaps.values():
+            clr_vals.append(max(float(gap), 0.12) + 0.002)
+        self._max_net_clr: float = max(clr_vals) if clr_vals else self.base_clearance
+        self._min_net_clr: float = min(clr_vals) if clr_vals else self.base_clearance
+        self._max_pclr_nostub: float = (
+            min(self._max_net_clr, max(self.pad_fanout_clr, 0.16) + 0.01)
+            if self.pad_fanout_clr is not None
+            else self._max_net_clr
+        )
+        self._min_pclr_nostub: float = (
+            min(self._min_net_clr, max(self.pad_fanout_clr, 0.16) + 0.01)
+            if self.pad_fanout_clr is not None
+            else self._min_net_clr
+        )
+        self._max_pad_drill: float = max((float(p.get("drill_mm") or 0.0) for p in self.pads), default=0.0)
+        self._npth_req: float = max(0.30, self.base_clearance)
+        self._via_pad_floor: float = self.pad_fanout_clr or self.base_clearance
+        self._via_drill_min: float = 0.5 * self.via_drill + 0.26
+        self._seg_pad_reach_extra: float = max(0.75, self.base_clearance + 0.15)
+        self._layer_set_by_pad: list[frozenset[str]] = []
+
+        # Flat 2mm spatial grid bounds (expanded over every pad so _pad_overflow_* stays empty)
+        min_gx_f = self.origin_x - 8.0
+        max_gx_f = self.max_x + 8.0
+        min_gy_f = self.origin_y - 8.0
+        max_gy_f = self.max_y + 8.0
+        for p in self.pads:
+            px, py, phw, phh = p["x"], p["y"], p["hw"], p["hh"]
+            if px - phw - 2.0 < min_gx_f:
+                min_gx_f = px - phw - 2.0
+            if px + phw + 2.0 > max_gx_f:
+                max_gx_f = px + phw + 2.0
+            if py - phh - 2.0 < min_gy_f:
+                min_gy_f = py - phh - 2.0
+            if py + phh + 2.0 > max_gy_f:
+                max_gy_f = py + phh + 2.0
+        sg_gx0 = int(min_gx_f // 2)
+        sg_gx1 = int(max_gx_f // 2)
+        sg_gy0 = int(min_gy_f // 2)
+        sg_gy1 = int(max_gy_f // 2)
+        self._sg_gx0 = sg_gx0
+        self._sg_gx1 = sg_gx1
+        self._sg_gy0 = sg_gy0
+        self._sg_gy1 = sg_gy1
+        self._sg_nh = sg_gy1 - sg_gy0 + 1
+        sg_total = (sg_gx1 - sg_gx0 + 1) * self._sg_nh
+        self._sg_total = sg_total
+
+        self._pad_flat_all: list[list[tuple]] = [[] for _ in range(sg_total)]
+        self._pad_overflow_all: list[tuple] = []
+        self._pad_flat_by_layer: dict[str, list[list[tuple]]] = {ly: [[] for _ in range(sg_total)] for ly in self.layers}
+        self._pad_overflow_by_layer: dict[str, list[tuple]] = {ly: [] for ly in self.layers}
+        for uid, p in enumerate(self.pads):
+            p["_uid"] = uid
+            p_net = str(p.get("net") or "")
+            px, py, phw, phh = p["x"], p["y"], p["hw"], p["hh"]
+            tup = (uid, p_net, px, py, phw, phh, p)
+            p_layers = frozenset(p["layers"])
+            self._layer_set_by_pad.append(p_layers)
+            gx0 = int((px - phw - 1.5) // 2)
+            gx1 = int((px + phw + 1.5) // 2)
+            gy0 = int((py - phh - 1.5) // 2)
+            gy1 = int((py + phh + 1.5) // 2)
+            if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+                self._pad_overflow_all.append(tup)
+                for ly in p_layers:
+                    if ly in self._pad_overflow_by_layer:
+                        self._pad_overflow_by_layer[ly].append(tup)
+            cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+            cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+            cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+            cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+            nh = self._sg_nh
+            for gx in range(cgx0, cgx1 + 1):
+                base = (gx - sg_gx0) * nh - sg_gy0
+                for gy in range(cgy0, cgy1 + 1):
+                    cidx = base + gy
+                    self._pad_flat_all[cidx].append(tup)
+                    for ly in p_layers:
+                        lf = self._pad_flat_by_layer.get(ly)
+                        if lf is not None:
+                            lf[cidx].append(tup)
+
+        self._pad_seen_epoch: list[int] = [0] * len(self.pads)
+        self._pad_query_epoch: int = 0
+
+        self._seg_flat: dict[str, list[list[tuple]]] = {ly: [[] for _ in range(sg_total)] for ly in self.layers}
+        self._seg_overflow: dict[str, list[tuple]] = {ly: [] for ly in self.layers}
+        self._seg_uid_by_id: dict[int, int] = {}
+        self._next_seg_uid: int = 0
+        self._seg_seen_epoch: list[int] = [0] * 256
+        self._seg_query_epoch: int = 0
+
+        self._via_flat: list[list[tuple]] = [[] for _ in range(sg_total)]
+        self._via_overflow: list[tuple] = []
+        self._via_uid_by_id: dict[int, int] = {}
+        self._next_via_uid: int = 0
+        self._via_seen_epoch: list[int] = [0] * 128
+        self._via_query_epoch: int = 0
+
+        self._static_track_cache: dict[tuple[str, float], tuple[bytearray, list[int]]] = {}
+        self._static_via_grid: bytearray | None = None
+        self._other_layers_by_ly: dict[str, tuple[str, ...]] = {
+            ly: tuple(nl for nl in self.layers if nl != ly) for ly in self.layers
+        }
+        self._non_rect_outline_edges: bool = bool(self.outline_polys and not self.is_rect_outline)
+
+    def _snet_idx(self, net: str) -> int:
+        idx = self._snet_to_idx.get(net)
+        if idx is None:
+            idx = len(self._idx_to_snet)
+            self._snet_to_idx[net] = idx
+            self._idx_to_snet.append(net)
+            partner = self.pair_partner.get(net)
+            if partner:
+                pidx = self._snet_to_idx.get(partner)
+                if pidx is not None:
+                    self._partner_idx[idx] = pidx
+                    self._partner_idx[pidx] = idx
+        return idx
 
     def _resolve_pad_layers(self, pad: dict[str, Any]) -> list[str]:
         raw = [str(ly) for ly in (pad.get("layers") or ())]
@@ -975,30 +1152,68 @@ class BoardRouter:
                 self.pad_grid[(gx, gy)].append(p)
 
     def _index_seg(self, layer: str, seg: tuple) -> None:
-        _, x1, y1, x2, y2, hw = seg
+        net, x1, y1, x2, y2, hw = seg
+        min_x, max_x = (x1, x2) if x1 <= x2 else (x2, x1)
+        min_y, max_y = (y1, y2) if y1 <= y2 else (y2, y1)
         pad_box = hw + 1.0
-        gx0 = int((min(x1, x2) - pad_box) // 2)
-        gx1 = int((max(x1, x2) + pad_box) // 2)
-        gy0 = int((min(y1, y2) - pad_box) // 2)
-        gy1 = int((max(y1, y2) + pad_box) // 2)
+        gx0 = int((min_x - pad_box) // 2)
+        gx1 = int((max_x + pad_box) // 2)
+        gy0 = int((min_y - pad_box) // 2)
+        gy1 = int((max_y + pad_box) // 2)
         g = self.seg_grid[layer]
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 g[(gx, gy)].append(seg)
+        uid = self._next_seg_uid
+        self._next_seg_uid = uid + 1
+        self._seg_uid_by_id[id(seg)] = uid
+        if uid >= len(self._seg_seen_epoch):
+            self._seg_seen_epoch.extend([0] * max(256, len(self._seg_seen_epoch)))
+        tup = (uid, net, x1, y1, x2, y2, hw, min_x, max_x, min_y, max_y, seg)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+            self._seg_overflow[layer].append(tup)
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        lf = self._seg_flat[layer]
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                lf[base + gy].append(tup)
 
     def _remove_seg_from_grid(self, layer: str, seg: tuple) -> None:
         _, x1, y1, x2, y2, hw = seg
+        min_x, max_x = (x1, x2) if x1 <= x2 else (x2, x1)
+        min_y, max_y = (y1, y2) if y1 <= y2 else (y2, y1)
         pad_box = hw + 1.0
-        gx0 = int((min(x1, x2) - pad_box) // 2)
-        gx1 = int((max(x1, x2) + pad_box) // 2)
-        gy0 = int((min(y1, y2) - pad_box) // 2)
-        gy1 = int((max(y1, y2) + pad_box) // 2)
+        gx0 = int((min_x - pad_box) // 2)
+        gx1 = int((max_x + pad_box) // 2)
+        gy0 = int((min_y - pad_box) // 2)
+        gy1 = int((max_y + pad_box) // 2)
         g = self.seg_grid[layer]
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 bucket = g.get((gx, gy))
                 if bucket:
                     g[(gx, gy)] = [s for s in bucket if s is not seg]
+        self._seg_uid_by_id.pop(id(seg), None)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+            ov = self._seg_overflow[layer]
+            self._seg_overflow[layer] = [t for t in ov if t[11] is not seg]
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        lf = self._seg_flat[layer]
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                cidx = base + gy
+                if lf[cidx]:
+                    lf[cidx] = [t for t in lf[cidx] if t[11] is not seg]
 
     def _index_via(
         self,
@@ -1019,6 +1234,24 @@ class BoardRouter:
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 self.via_grid[(gx, gy)].append(entry)
+        uid = self._next_via_uid
+        self._next_via_uid = uid + 1
+        self._via_uid_by_id[id(entry)] = uid
+        if uid >= len(self._via_seen_epoch):
+            self._via_seen_epoch.extend([0] * max(128, len(self._via_seen_epoch)))
+        tup = (uid, net, vx, vy, vrad, entry)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+            self._via_overflow.append(tup)
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        lf = self._via_flat
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                lf[base + gy].append(tup)
         return entry
 
     def _remove_via_from_grid(self, entry: tuple[str, float, float, float]) -> None:
@@ -1032,12 +1265,28 @@ class BoardRouter:
                 bucket = self.via_grid.get((gx, gy))
                 if bucket:
                     self.via_grid[(gx, gy)] = [v for v in bucket if v is not entry]
+        self._via_uid_by_id.pop(id(entry), None)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+            self._via_overflow = [t for t in self._via_overflow if t[5] is not entry]
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        lf = self._via_flat
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                cidx = base + gy
+                if lf[cidx]:
+                    lf[cidx] = [t for t in lf[cidx] if t[5] is not entry]
 
     def _rebuild_node_vecs_for_net(self, net: str) -> None:
         drop_keys = [k for k in self.node_vecs if k[0] == net]
         for k in drop_keys:
             del self.node_vecs[k]
         for ly in self.layers:
+            self._node_vec_nl.discard((net, ly))
             for sn, x1, y1, x2, y2, _ in self.segs[ly]:
                 if sn != net:
                     continue
@@ -1046,6 +1295,7 @@ class BoardRouter:
                     ux, uy = (x2 - x1) / L, (y2 - y1) / L
                     self.node_vecs[(net, ly, round(x1 * 100), round(y1 * 100))].append((ux, uy))
                     self.node_vecs[(net, ly, round(x2 * 100), round(y2 * 100))].append((-ux, -uy))
+                    self._node_vec_nl.add((net, ly))
 
     def _is_net_rippable(
         self,
@@ -1232,7 +1482,12 @@ class BoardRouter:
             self.adjacent_shared_bridges = int(snap["adjacent_shared_bridges"])
 
         self.seg_grid = {ly: defaultdict(list) for ly in self.layers}
+        self._seg_flat = {ly: [[] for _ in range(self._sg_total)] for ly in self.layers}
+        self._seg_overflow = {ly: [] for ly in self.layers}
+        self._seg_uid_by_id = {}
+        self._next_seg_uid = 0
         self.node_vecs = defaultdict(list)
+        self._node_vec_nl = set()
         for ly in self.layers:
             for seg in self.segs[ly]:
                 self._index_seg(ly, seg)
@@ -1242,10 +1497,16 @@ class BoardRouter:
                     ux, uy = (x2 - x1) / L, (y2 - y1) / L
                     self.node_vecs[(net, ly, round(x1 * 100), round(y1 * 100))].append((ux, uy))
                     self.node_vecs[(net, ly, round(x2 * 100), round(y2 * 100))].append((-ux, -uy))
+                    self._node_vec_nl.add((net, ly))
 
         self.via_grid = defaultdict(list)
+        self._via_flat = [[] for _ in range(self._sg_total)]
+        self._via_overflow = []
+        self._via_uid_by_id = {}
+        self._next_via_uid = 0
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
         for entry in self.vias:
-            _, vx, vy, vrad = entry
+            vn, vx, vy, vrad = entry
             gx0 = int((vx - vrad - 1.0) // 2)
             gx1 = int((vx + vrad + 1.0) // 2)
             gy0 = int((vy - vrad - 1.0) // 2)
@@ -1253,6 +1514,22 @@ class BoardRouter:
             for gx in range(gx0, gx1 + 1):
                 for gy in range(gy0, gy1 + 1):
                     self.via_grid[(gx, gy)].append(entry)
+            uid = self._next_via_uid
+            self._next_via_uid = uid + 1
+            self._via_uid_by_id[id(entry)] = uid
+            if uid >= len(self._via_seen_epoch):
+                self._via_seen_epoch.extend([0] * max(128, len(self._via_seen_epoch)))
+            tup = (uid, vn, vx, vy, vrad, entry)
+            if gx0 < sg_gx0 or gx1 > sg_gx1 or gy0 < sg_gy0 or gy1 > sg_gy1:
+                self._via_overflow.append(tup)
+            cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+            cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+            cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+            cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+            for gx in range(cgx0, cgx1 + 1):
+                base = (gx - sg_gx0) * nh - sg_gy0
+                for gy in range(cgy0, cgy1 + 1):
+                    self._via_flat[base + gy].append(tup)
 
     def _init_fine_pitch_escapes(self) -> None:
         """Precompute deterministic odd/even staggered straight outward escapes for pitch <= 0.65 mm packages."""
@@ -1393,6 +1670,7 @@ class BoardRouter:
                 ux, uy = (x2 - x1) / L, (y2 - y1) / L
                 self.node_vecs[(net, ly, round(x1 * 100), round(y1 * 100))].append((ux, uy))
                 self.node_vecs[(net, ly, round(x2 * 100), round(y2 * 100))].append((-ux, -uy))
+                self._node_vec_nl.add((net, ly))
 
         for v in self.ctx["vias"]:
             net = str(v.get("net") or "")
@@ -1411,14 +1689,24 @@ class BoardRouter:
         return int(round((y - self.origin_y) / self.grid_mm))
 
     def pt_mm(self, ix: int, iy: int) -> tuple[float, float]:
+        if 0 <= ix < self.nx and 0 <= iy < self.ny:
+            return self._gx_mm[ix], self._gy_mm[iy]
         return round(self.origin_x + ix * self.grid_mm, 4), round(self.origin_y + iy * self.grid_mm, 4)
 
     def net_track_width(self, net: str) -> float:
+        cache = getattr(self, "_width_cache", None)
+        if cache is None:
+            cache = {}
+            self._width_cache = cache
+        cached = cache.get(net)
+        if cached is not None:
+            return cached
         base_w = float(self.rules.track_width_mm(net, default=0.8 if self.is_single_sided else 0.2))
         if net in self.diff_net_to_pair:
             dw = self.rules._pro_class_field(net, "diff_pair_width")
             if dw is not None and dw > 0.0:
-                return max(base_w, float(dw))
+                base_w = max(base_w, float(dw))
+        cache[net] = base_w
         return base_w
 
     def req_clearance(self, net_a: str, net_b: str) -> float:
@@ -1514,55 +1802,646 @@ class BoardRouter:
         return False
 
     def _near_pads(self, x1: float, y1: float, x2: float, y2: float) -> list[dict[str, Any]]:
-        seen: set[int] = set()
         out: list[dict[str, Any]] = []
-        gx0 = int((min(x1, x2) - 1.5) // 2)
-        gx1 = int((max(x1, x2) + 1.5) // 2)
-        gy0 = int((min(y1, y2) - 1.5) // 2)
-        gy1 = int((max(y1, y2) + 1.5) // 2)
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for p in self.pad_grid.get((gx, gy), ()):
-                    pid = id(p)
-                    if pid not in seen:
-                        seen.add(pid)
-                        out.append(p)
+        gx0 = int(((x1 if x1 <= x2 else x2) - 1.5) // 2)
+        gx1 = int(((x2 if x1 <= x2 else x1) + 1.5) // 2)
+        gy0 = int(((y1 if y1 <= y2 else y2) - 1.5) // 2)
+        gy1 = int(((y2 if y1 <= y2 else y1) + 1.5) // 2)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not self._pad_overflow_all:
+            for tup in self._pad_flat_all[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                out.append(tup[6])
+            return out
+        ep = self._pad_query_epoch + 1
+        self._pad_query_epoch = ep
+        seen = self._pad_seen_epoch
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        pf = self._pad_flat_all
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                for tup in pf[base + gy]:
+                    uid = tup[0]
+                    if seen[uid] != ep:
+                        seen[uid] = ep
+                        out.append(tup[6])
+        if self._pad_overflow_all:
+            for tup in self._pad_overflow_all:
+                uid = tup[0]
+                if seen[uid] != ep:
+                    seen[uid] = ep
+                    out.append(tup[6])
         return out
 
     def _near_segs(self, layer: str, x1: float, y1: float, x2: float, y2: float) -> list[tuple]:
-        seen: set[int] = set()
+        lf = self._seg_flat.get(layer)
+        if lf is None:
+            return []
+        ov = self._seg_overflow[layer]
         out: list[tuple] = []
-        g = self.seg_grid.get(layer)
-        if not g:
+        gx0 = int(((x1 if x1 <= x2 else x2) - 1.5) // 2)
+        gx1 = int(((x2 if x1 <= x2 else x1) + 1.5) // 2)
+        gy0 = int(((y1 if y1 <= y2 else y2) - 1.5) // 2)
+        gy1 = int(((y2 if y1 <= y2 else y1) + 1.5) // 2)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not ov:
+            for tup in lf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                out.append(tup[11])
             return out
-        gx0 = int((min(x1, x2) - 1.5) // 2)
-        gx1 = int((max(x1, x2) + 1.5) // 2)
-        gy0 = int((min(y1, y2) - 1.5) // 2)
-        gy1 = int((max(y1, y2) + 1.5) // 2)
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for s in g.get((gx, gy), ()):
-                    sid = id(s)
-                    if sid not in seen:
-                        seen.add(sid)
-                        out.append(s)
+        ep = self._seg_query_epoch + 1
+        self._seg_query_epoch = ep
+        seen = self._seg_seen_epoch
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                for tup in lf[base + gy]:
+                    uid = tup[0]
+                    if seen[uid] != ep:
+                        seen[uid] = ep
+                        out.append(tup[11])
+        if ov:
+            for tup in ov:
+                uid = tup[0]
+                if seen[uid] != ep:
+                    seen[uid] = ep
+                    out.append(tup[11])
         return out
 
     def _near_vias(self, x1: float, y1: float, x2: float, y2: float) -> list[tuple[str, float, float, float]]:
-        seen: set[int] = set()
         out: list[tuple[str, float, float, float]] = []
-        gx0 = int((min(x1, x2) - 1.5) // 2)
-        gx1 = int((max(x1, x2) + 1.5) // 2)
-        gy0 = int((min(y1, y2) - 1.5) // 2)
-        gy1 = int((max(y1, y2) + 1.5) // 2)
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for v in self.via_grid.get((gx, gy), ()):
-                    vid = id(v)
-                    if vid not in seen:
-                        seen.add(vid)
-                        out.append(v)
+        ov = self._via_overflow
+        gx0 = int(((x1 if x1 <= x2 else x2) - 1.5) // 2)
+        gx1 = int(((x2 if x1 <= x2 else x1) + 1.5) // 2)
+        gy0 = int(((y1 if y1 <= y2 else y2) - 1.5) // 2)
+        gy1 = int(((y2 if y1 <= y2 else y1) + 1.5) // 2)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not ov:
+            for tup in self._via_flat[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                out.append(tup[5])
+            return out
+        ep = self._via_query_epoch + 1
+        self._via_query_epoch = ep
+        seen = self._via_seen_epoch
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        vf = self._via_flat
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                for tup in vf[base + gy]:
+                    uid = tup[0]
+                    if seen[uid] != ep:
+                        seen[uid] = ep
+                        out.append(tup[5])
+        if ov:
+            for tup in ov:
+                uid = tup[0]
+                if seen[uid] != ep:
+                    seen[uid] = ep
+                    out.append(tup[5])
         return out
+
+    def _get_static_track_grid(self, layer: str, hw: float) -> tuple[bytearray, list[int]]:
+        """Lazily rasterize static track obstacles (`0=FREE, 1=HARD_BLOCKED, 2=PAD_OWNER, 3=NEEDS_EXACT`)."""
+        key = (layer, round(hw, 4))
+        cached = self._static_track_cache.get(key)
+        if cached is not None:
+            return cached
+        nx, ny = self.nx, self.ny
+        gx_mm, gy_mm = self._gx_mm, self._gy_mm
+        grid = bytearray(nx * ny)
+        owner = [0] * (nx * ny)
+        step_halo = 0.5 * math.sqrt(2.0) * self.grid_mm + 1e-4
+        edge_m = self.edge_clearance_mm + hw
+        edge_m_halo = edge_m + step_halo
+
+        # 1. Board margin (rect strip slice fast-path + exact non-rect outline check)
+        ox, oy, mx, my = self.origin_x, self.origin_y, self.max_x, self.max_y
+        non_rect = self._non_rect_outline_edges
+        if not non_rect:
+            full_row = bytearray([_STATIC_HARD_BLOCKED]) * ny
+            iy_lo_b = 0
+            while iy_lo_b < ny and gy_mm[iy_lo_b] < oy + edge_m:
+                iy_lo_b += 1
+            iy_lo_h = iy_lo_b
+            while iy_lo_h < ny and gy_mm[iy_lo_h] < oy + edge_m_halo:
+                iy_lo_h += 1
+            iy_hi_b = ny
+            while iy_hi_b > 0 and gy_mm[iy_hi_b - 1] > my - edge_m:
+                iy_hi_b -= 1
+            iy_hi_h = iy_hi_b
+            while iy_hi_h > 0 and gy_mm[iy_hi_h - 1] > my - edge_m_halo:
+                iy_hi_h -= 1
+            top_hard = bytearray([_STATIC_HARD_BLOCKED]) * iy_lo_b
+            top_exact = bytearray([_STATIC_NEEDS_EXACT]) * max(0, iy_lo_h - iy_lo_b)
+            bot_exact = bytearray([_STATIC_NEEDS_EXACT]) * max(0, iy_hi_b - iy_hi_h)
+            bot_hard = bytearray([_STATIC_HARD_BLOCKED]) * (ny - iy_hi_b)
+            mid_len = max(0, iy_hi_h - iy_lo_h)
+            mid_exact = bytearray([_STATIC_NEEDS_EXACT]) * mid_len
+            for ix in range(nx):
+                px = gx_mm[ix]
+                row = ix * ny
+                if px < ox + edge_m or px > mx - edge_m:
+                    grid[row : row + ny] = full_row
+                    continue
+                if iy_lo_b:
+                    grid[row : row + iy_lo_b] = top_hard
+                if iy_hi_b < ny:
+                    grid[row + iy_hi_b : row + ny] = bot_hard
+                if px < ox + edge_m_halo or px > mx - edge_m_halo:
+                    if iy_hi_b > iy_lo_b:
+                        grid[row + iy_lo_b : row + iy_hi_b] = bytearray([_STATIC_NEEDS_EXACT]) * (iy_hi_b - iy_lo_b)
+                else:
+                    if iy_lo_h > iy_lo_b:
+                        grid[row + iy_lo_b : row + iy_lo_h] = top_exact
+                    if iy_hi_b > iy_hi_h:
+                        grid[row + iy_hi_h : row + iy_hi_b] = bot_exact
+        else:
+            for ix in range(nx):
+                px = gx_mm[ix]
+                row = ix * ny
+                if px < ox + edge_m or px > mx - edge_m:
+                    grid[row : row + ny] = bytearray([_STATIC_HARD_BLOCKED]) * ny
+                    continue
+                for iy in range(ny):
+                    py = gy_mm[iy]
+                    cidx = row + iy
+                    if py < oy + edge_m or py > my - edge_m:
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    elif not point_in_outlines((px, py), self.outline_polys):
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    else:
+                        d_poly = min(_min_dist_to_poly_edges((px, py), pl) for pl in self.outline_polys)
+                        if d_poly < edge_m - 1e-6:
+                            grid[cidx] = _STATIC_HARD_BLOCKED
+                        elif d_poly < edge_m_halo:
+                            grid[cidx] = _STATIC_NEEDS_EXACT
+
+        # 2. Keepout zones (disallow_tracks)
+        ko_m = hw + 0.02
+        ko_mh = ko_m + step_halo
+        inv_g = 1.0 / self.grid_mm
+        for poly, (bx0, by0, bx1, by1), zlayers, dis_t, _ in self._compiled_keepouts:
+            if not dis_t or (zlayers and "*.Cu" not in zlayers and layer not in zlayers):
+                continue
+            ix0 = max(0, int(math.floor((bx0 - ko_mh - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((bx1 + ko_mh - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((by0 - ko_mh - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((by1 + ko_mh - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                px = gx_mm[ix]
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    cidx = row + iy
+                    if grid[cidx] == _STATIC_HARD_BLOCKED:
+                        continue
+                    py = gy_mm[iy]
+                    if point_in_outlines((px, py), [poly]):
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    else:
+                        d_ko = _min_dist_to_poly_edges((px, py), poly)
+                        if d_ko < ko_m:
+                            grid[cidx] = _STATIC_HARD_BLOCKED
+                        elif d_ko < ko_mh:
+                            grid[cidx] = _STATIC_NEEDS_EXACT
+
+        # 3. NPTH holes
+        npth_req = self._npth_req + hw
+        hypot = math.hypot
+        for hx, hy, hr in self.npth:
+            r_hard = hr + npth_req
+            r_halo = r_hard + step_halo
+            ix0 = max(0, int(math.floor((hx - r_halo - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((hx + r_halo - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((hy - r_halo - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((hy + r_halo - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                px = gx_mm[ix]
+                dxh = px - hx
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    cidx = row + iy
+                    if grid[cidx] == _STATIC_HARD_BLOCKED:
+                        continue
+                    d_h = hypot(dxh, gy_mm[iy] - hy)
+                    if d_h < r_hard:
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    elif d_h < r_halo:
+                        grid[cidx] = _STATIC_NEEDS_EXACT
+
+        # 4. Pads on layer (inline rect/circle fast-paths match _segment_to_pad_edge_dist bit-for-bit)
+        min_clr = self._min_pclr_nostub
+        max_clr = self._max_pclr_nostub
+        hard_thr = hw + min_clr - 1e-6
+        halo_thr = hw + max_clr + step_halo
+        layer_sets = self._layer_set_by_pad
+        ep_ids = self.ep_pad_ids
+        snet_idx = self._snet_idx
+        for p in self.pads:
+            if layer not in layer_sets[p["_uid"]]:
+                continue
+            p_idx = snet_idx(str(p.get("net") or ""))
+            px_p, py_p, phw, phh = p["x"], p["y"], p["hw"], p["hh"]
+            is_ep = id(p) in ep_ids
+            ix0 = max(0, int(math.floor((px_p - phw - halo_thr - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((px_p + phw + halo_thr - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((py_p - phh - halo_thr - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((py_p + phh + halo_thr - oy) * inv_g)))
+            shape = str(p.get("shape", "")).lower()
+            sw = float(p.get("size_w_mm", 0.0))
+            sh = float(p.get("size_h_mm", 0.0))
+            rot_r = float(p.get("rot_deg", 0.0)) % 360.0
+            is_circ = (shape == "circle") or (sw <= 0.0 and sh <= 0.0)
+            is_rot_aa = (
+                rot_r <= 1e-9 or rot_r >= 360.0 - 1e-9
+                or abs(rot_r - 90.0) <= 1e-9
+                or abs(rot_r - 180.0) <= 1e-9
+                or abs(rot_r - 270.0) <= 1e-9
+            )
+            is_aa_oval = (not is_circ) and (shape == "oval") and (abs(sw - sh) > 1e-6) and is_rot_aa
+            is_aa_rect = (not is_circ) and (not is_aa_oval) and is_rot_aa
+            r_circ = 0.5 * max(sw, sh, float(p.get("drill_mm", 0.0))) if is_circ else 0.0
+            w_w = 2.0 * phw
+            h_w = 2.0 * phh
+            oval_horiz = w_w > h_w
+            half_span = (0.5 * (w_w - h_w) if oval_horiz else 0.5 * (h_w - w_w)) if is_aa_oval else 0.0
+            r_o = (0.5 * h_w if oval_horiz else 0.5 * w_w) if is_aa_oval else 0.0
+            for ix in range(ix0, ix1 + 1):
+                px = gx_mm[ix]
+                row = ix * ny
+                if is_aa_rect:
+                    adx = (px - px_p) if px >= px_p else (px_p - px)
+                    dx_p = adx - phw
+                    for iy in range(iy0, iy1 + 1):
+                        cidx = row + iy
+                        st = grid[cidx]
+                        if st == _STATIC_HARD_BLOCKED:
+                            continue
+                        py = gy_mm[iy]
+                        ady = (py - py_p) if py >= py_p else (py_p - py)
+                        dy_p = ady - phh
+                        if dx_p <= 0.0 and dy_p <= 0.0:
+                            d_p = 0.0
+                        elif dy_p <= 0.0:
+                            d_p = dx_p
+                        elif dx_p <= 0.0:
+                            d_p = dy_p
+                        else:
+                            d_p = hypot(dx_p, dy_p)
+                        if d_p >= halo_thr:
+                            continue
+                        if d_p < hard_thr and not is_ep and st != _STATIC_NEEDS_EXACT:
+                            if st == _STATIC_FREE:
+                                grid[cidx] = _STATIC_PAD_OWNER
+                                owner[cidx] = p_idx
+                            elif owner[cidx] != p_idx:
+                                grid[cidx] = _STATIC_NEEDS_EXACT
+                        else:
+                            grid[cidx] = _STATIC_NEEDS_EXACT
+                elif is_circ:
+                    dx_c = px - px_p
+                    for iy in range(iy0, iy1 + 1):
+                        cidx = row + iy
+                        st = grid[cidx]
+                        if st == _STATIC_HARD_BLOCKED:
+                            continue
+                        d_p = hypot(dx_c, gy_mm[iy] - py_p) - r_circ
+                        if d_p >= halo_thr:
+                            continue
+                        if d_p < hard_thr and not is_ep and st != _STATIC_NEEDS_EXACT:
+                            if st == _STATIC_FREE:
+                                grid[cidx] = _STATIC_PAD_OWNER
+                                owner[cidx] = p_idx
+                            elif owner[cidx] != p_idx:
+                                grid[cidx] = _STATIC_NEEDS_EXACT
+                        else:
+                            grid[cidx] = _STATIC_NEEDS_EXACT
+                elif is_aa_oval:
+                    dx_c = px - px_p
+                    if oval_horiz:
+                        adx_o = (dx_c if dx_c >= 0.0 else -dx_c) - half_span
+                        cx_o = adx_o if adx_o > 0.0 else 0.0
+                        for iy in range(iy0, iy1 + 1):
+                            cidx = row + iy
+                            st = grid[cidx]
+                            if st == _STATIC_HARD_BLOCKED:
+                                continue
+                            d_p = hypot(cx_o, gy_mm[iy] - py_p) - r_o
+                            if d_p >= halo_thr:
+                                continue
+                            if d_p < hard_thr and not is_ep and st != _STATIC_NEEDS_EXACT:
+                                if st == _STATIC_FREE:
+                                    grid[cidx] = _STATIC_PAD_OWNER
+                                    owner[cidx] = p_idx
+                                elif owner[cidx] != p_idx:
+                                    grid[cidx] = _STATIC_NEEDS_EXACT
+                            else:
+                                grid[cidx] = _STATIC_NEEDS_EXACT
+                    else:
+                        for iy in range(iy0, iy1 + 1):
+                            cidx = row + iy
+                            st = grid[cidx]
+                            if st == _STATIC_HARD_BLOCKED:
+                                continue
+                            dy_c = gy_mm[iy] - py_p
+                            ady_o = (dy_c if dy_c >= 0.0 else -dy_c) - half_span
+                            cy_o = ady_o if ady_o > 0.0 else 0.0
+                            d_p = hypot(dx_c, cy_o) - r_o
+                            if d_p >= halo_thr:
+                                continue
+                            if d_p < hard_thr and not is_ep and st != _STATIC_NEEDS_EXACT:
+                                if st == _STATIC_FREE:
+                                    grid[cidx] = _STATIC_PAD_OWNER
+                                    owner[cidx] = p_idx
+                                elif owner[cidx] != p_idx:
+                                    grid[cidx] = _STATIC_NEEDS_EXACT
+                            else:
+                                grid[cidx] = _STATIC_NEEDS_EXACT
+                else:
+                    for iy in range(iy0, iy1 + 1):
+                        cidx = row + iy
+                        st = grid[cidx]
+                        if st == _STATIC_HARD_BLOCKED:
+                            continue
+                        d_p = _segment_to_pad_edge_dist((px, gy_mm[iy]), (px, gy_mm[iy]), p)
+                        if d_p >= halo_thr:
+                            continue
+                        if d_p < hard_thr and not is_ep and st != _STATIC_NEEDS_EXACT:
+                            if st == _STATIC_FREE:
+                                grid[cidx] = _STATIC_PAD_OWNER
+                                owner[cidx] = p_idx
+                            elif owner[cidx] != p_idx:
+                                grid[cidx] = _STATIC_NEEDS_EXACT
+                        else:
+                            grid[cidx] = _STATIC_NEEDS_EXACT
+
+        # 5. Guard fine-pitch courtyards conservatively (upgrade PAD_OWNER -> NEEDS_EXACT)
+        for cly, cx0, cy0, cx1, cy1 in self.fp_fine_pitch_courtyards:
+            if cly != layer:
+                continue
+            ix0 = max(0, int(math.floor((cx0 - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((cx1 - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((cy0 - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((cy1 - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    cidx = row + iy
+                    if grid[cidx] == _STATIC_PAD_OWNER:
+                        grid[cidx] = _STATIC_NEEDS_EXACT
+
+        res = (grid, owner)
+        self._static_track_cache[key] = res
+        return res
+
+    def _get_static_via_grid(self) -> bytearray:
+        """Lazily rasterize board-wide static via feasibility (`0=FREE, 1=HARD_BLOCKED, 3=NEEDS_EXACT`)."""
+        if self._static_via_grid is not None:
+            return self._static_via_grid
+        nx, ny = self.nx, self.ny
+        gx_mm, gy_mm = self._gx_mm, self._gy_mm
+        ox, oy, mx, my = self.origin_x, self.origin_y, self.max_x, self.max_y
+        inv_g = 1.0 / self.grid_mm
+        r_via = self.via_radius
+        edge_m = self.edge_clearance_mm + r_via
+        grid = bytearray(nx * ny)
+        non_rect = self._non_rect_outline_edges
+        if not non_rect:
+            full_row = bytearray([_STATIC_HARD_BLOCKED]) * ny
+            iy_lo_b = 0
+            while iy_lo_b < ny and gy_mm[iy_lo_b] < oy + edge_m:
+                iy_lo_b += 1
+            iy_hi_b = ny
+            while iy_hi_b > 0 and gy_mm[iy_hi_b - 1] > my - edge_m:
+                iy_hi_b -= 1
+            top_hard = bytearray([_STATIC_HARD_BLOCKED]) * iy_lo_b
+            bot_hard = bytearray([_STATIC_HARD_BLOCKED]) * (ny - iy_hi_b)
+            for ix in range(nx):
+                px = gx_mm[ix]
+                row = ix * ny
+                if px < ox + edge_m or px > mx - edge_m:
+                    grid[row : row + ny] = full_row
+                else:
+                    if iy_lo_b:
+                        grid[row : row + iy_lo_b] = top_hard
+                    if iy_hi_b < ny:
+                        grid[row + iy_hi_b : row + ny] = bot_hard
+        else:
+            for ix in range(nx):
+                px = gx_mm[ix]
+                row = ix * ny
+                if px < ox + edge_m or px > mx - edge_m:
+                    grid[row : row + ny] = bytearray([_STATIC_HARD_BLOCKED]) * ny
+                    continue
+                for iy in range(ny):
+                    py = gy_mm[iy]
+                    if py < oy + edge_m or py > my - edge_m or not self._in_board_margin(px, py, r_via):
+                        grid[row + iy] = _STATIC_HARD_BLOCKED
+
+        ko_m = r_via + 0.02
+        for poly, (bx0, by0, bx1, by1), zlayers, _, dis_v in self._compiled_keepouts:
+            if not dis_v:
+                continue
+            if zlayers and "*.Cu" not in zlayers and not any(cl in zlayers for cl in self.layers):
+                continue
+            ix0 = max(0, int(math.floor((bx0 - ko_m - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((bx1 + ko_m - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((by0 - ko_m - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((by1 + ko_m - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                px = gx_mm[ix]
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    cidx = row + iy
+                    if grid[cidx] == _STATIC_HARD_BLOCKED:
+                        continue
+                    py = gy_mm[iy]
+                    if point_in_outlines((px, py), [poly]) or _min_dist_to_poly_edges((px, py), poly) < ko_m:
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+
+        npth_r = self._npth_req + r_via
+        hypot = math.hypot
+        for hx, hy, hr in self.npth:
+            r_hard = hr + npth_r
+            ix0 = max(0, int(math.floor((hx - r_hard - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((hx + r_hard - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((hy - r_hard - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((hy + r_hard - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                dxh = gx_mm[ix] - hx
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    if grid[row + iy] != _STATIC_HARD_BLOCKED and hypot(dxh, gy_mm[iy] - hy) < r_hard:
+                        grid[row + iy] = _STATIC_HARD_BLOCKED
+
+        # EP interiors & fine-pitch escape corridors depend on net -> mark NEEDS_EXACT
+        ep_m = r_via + 0.15
+        for info in self.fp_ep_info.values():
+            if not info.get("has_ep") or info.get("interior_bbox") is None:
+                continue
+            bx0, by0, bx1, by1 = info["interior_bbox"]
+            ix0 = max(0, int(math.floor((bx0 - ep_m - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((bx1 + ep_m - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((by0 - ep_m - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((by1 + ep_m - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    if grid[row + iy] == _STATIC_FREE:
+                        grid[row + iy] = _STATIC_NEEDS_EXACT
+
+        if self.fp_corridor_bins:
+            corr_m = r_via + self._max_net_clr + 0.25
+            seen_rays: set[tuple] = set()
+            for rays in self.fp_corridor_bins.values():
+                for ray in rays:
+                    if ray[6] or ray in seen_rays:
+                        continue
+                    seen_rays.add(ray)
+                    _, _, rax, ray_y, rbx, rby, _ = ray
+                    ix0 = max(0, int(math.floor((min(rax, rbx) - corr_m - ox) * inv_g)))
+                    ix1 = min(nx - 1, int(math.ceil((max(rax, rbx) + corr_m - ox) * inv_g)))
+                    iy0 = max(0, int(math.floor((min(ray_y, rby) - corr_m - oy) * inv_g)))
+                    iy1 = min(ny - 1, int(math.ceil((max(ray_y, rby) + corr_m - oy) * inv_g)))
+                    for ix in range(ix0, ix1 + 1):
+                        row = ix * ny
+                        for iy in range(iy0, iy1 + 1):
+                            if grid[row + iy] == _STATIC_FREE:
+                                grid[row + iy] = _STATIC_NEEDS_EXACT
+
+        # Pads: mark hard-blocked where even same-net vias fail; else NEEDS_EXACT within reach
+        max_via_clr = max(self._max_pclr_nostub, self._via_pad_floor)
+        min_via_clr = max(self._min_pclr_nostub, self._via_pad_floor)
+        th_same_clr = max(0.15, self.pad_fanout_clr or 0.15)
+        smd_hard_thr = r_via + min(0.05, min_via_clr) - 1e-6
+        th_hard_thr = r_via + min(th_same_clr, min_via_clr) - 1e-6
+        via_drill_min = self._via_drill_min
+        ep_ids = self.ep_pad_ids
+        for p in self.pads:
+            px_p, py_p, phw, phh = p["x"], p["y"], p["hw"], p["hh"]
+            p_drill = float(p.get("drill_mm") or 0.0)
+            p_reach = max(r_via + max_via_clr, via_drill_min, (0.5 * self.via_drill + 0.5 * p_drill + 0.26) if p["ptype"] == "thru_hole" else 0.0) + 0.05
+            is_ep = id(p) in ep_ids
+            is_smd = p["ptype"] == "smd"
+            is_th = p["ptype"] == "thru_hole"
+            drill_th = 0.5 * self.via_drill + 0.5 * p_drill + 0.26 - 1e-6
+            shape = str(p.get("shape", "")).lower()
+            sw = float(p.get("size_w_mm", 0.0))
+            sh = float(p.get("size_h_mm", 0.0))
+            rot_r = float(p.get("rot_deg", 0.0)) % 360.0
+            is_circ = (shape == "circle") or (sw <= 0.0 and sh <= 0.0)
+            is_rot_aa = (
+                rot_r <= 1e-9 or rot_r >= 360.0 - 1e-9
+                or abs(rot_r - 90.0) <= 1e-9
+                or abs(rot_r - 180.0) <= 1e-9
+                or abs(rot_r - 270.0) <= 1e-9
+            )
+            is_aa_oval = (not is_circ) and (shape == "oval") and (abs(sw - sh) > 1e-6) and is_rot_aa
+            is_aa_rect = (not is_circ) and (not is_aa_oval) and is_rot_aa
+            r_circ = 0.5 * max(sw, sh, p_drill) if is_circ else 0.0
+            w_w = 2.0 * phw
+            h_w = 2.0 * phh
+            oval_horiz = w_w > h_w
+            half_span = (0.5 * (w_w - h_w) if oval_horiz else 0.5 * (h_w - w_w)) if is_aa_oval else 0.0
+            r_o = (0.5 * h_w if oval_horiz else 0.5 * w_w) if is_aa_oval else 0.0
+            ix0 = max(0, int(math.floor((px_p - phw - p_reach - ox) * inv_g)))
+            ix1 = min(nx - 1, int(math.ceil((px_p + phw + p_reach - ox) * inv_g)))
+            iy0 = max(0, int(math.floor((py_p - phh - p_reach - oy) * inv_g)))
+            iy1 = min(ny - 1, int(math.ceil((py_p + phh + p_reach - oy) * inv_g)))
+            for ix in range(ix0, ix1 + 1):
+                px = gx_mm[ix]
+                dx_c = px - px_p
+                adx = dx_c if dx_c >= 0.0 else -dx_c
+                dx_p = adx - phw
+                row = ix * ny
+                for iy in range(iy0, iy1 + 1):
+                    cidx = row + iy
+                    if grid[cidx] == _STATIC_HARD_BLOCKED:
+                        continue
+                    py = gy_mm[iy]
+                    if is_aa_rect:
+                        dy_c = py - py_p
+                        ady = dy_c if dy_c >= 0.0 else -dy_c
+                        dy_p = ady - phh
+                        if dx_p <= 0.0 and dy_p <= 0.0:
+                            d_p = 0.0
+                        elif dy_p <= 0.0:
+                            d_p = dx_p
+                        elif dx_p <= 0.0:
+                            d_p = dy_p
+                        else:
+                            d_p = hypot(dx_p, dy_p)
+                    elif is_circ:
+                        d_p = hypot(dx_c, py - py_p) - r_circ
+                    elif is_aa_oval:
+                        if oval_horiz:
+                            adx_o = adx - half_span
+                            d_p = hypot(adx_o if adx_o > 0.0 else 0.0, py - py_p) - r_o
+                        else:
+                            dy_c = py - py_p
+                            ady_o = (dy_c if dy_c >= 0.0 else -dy_c) - half_span
+                            d_p = hypot(dx_c, ady_o if ady_o > 0.0 else 0.0) - r_o
+                    else:
+                        d_p = _segment_to_pad_edge_dist((px, py), (px, py), p)
+                    if d_p >= p_reach:
+                        continue
+                    if is_smd and not is_ep and d_p < smd_hard_thr:
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    elif is_th and (d_p < th_hard_thr or (p_drill > 0.0 and hypot(dx_c, py - py_p) < drill_th)):
+                        grid[cidx] = _STATIC_HARD_BLOCKED
+                    else:
+                        grid[cidx] = _STATIC_NEEDS_EXACT
+
+        self._static_via_grid = grid
+        return grid
+
+    def static_cell_state(
+        self, layer: str, ix: int, iy: int, hw: float, *, is_via: bool = False
+    ) -> tuple[int, str]:
+        """Return `(static_state, owner_net)` for a grid cell (`0=FREE, 1=HARD, 2=PAD_OWNER, 3=EXACT`)."""
+        if not (0 <= ix < self.nx and 0 <= iy < self.ny):
+            return _STATIC_HARD_BLOCKED, ""
+        cidx = ix * self.ny + iy
+        if is_via:
+            vgrid = self._get_static_via_grid()
+            return int(vgrid[cidx]), ""
+        tgrid, owner = self._get_static_track_grid(layer, hw)
+        st = int(tgrid[cidx])
+        if st == _STATIC_PAD_OWNER:
+            return st, self._idx_to_snet[owner[cidx]]
+        return st, ""
+
+    def is_static_blocked(
+        self, layer: str, x: float, y: float, hw: float, *, net: str = "", is_via: bool = False
+    ) -> bool:
+        """Public Pillar-4 query: True if `(x, y)` is statically blocked for `net` on `layer`."""
+        ix = int(round((x - self.origin_x) / self.grid_mm))
+        iy = int(round((y - self.origin_y) / self.grid_mm))
+        if not (0 <= ix < self.nx and 0 <= iy < self.ny):
+            return True
+        if abs(x - self._gx_mm[ix]) > 1e-4 or abs(y - self._gy_mm[iy]) > 1e-4:
+            r_chk = self.via_radius if is_via else hw
+            if self.in_keepout_point(x, y, layer, r_chk, is_via=is_via):
+                return True
+            for hx, hy, hr in self.npth:
+                if math.hypot(x - hx, y - hy) < hr + r_chk + self._npth_req:
+                    return True
+            return False
+        st, owner_net = self.static_cell_state(layer, ix, iy, hw, is_via=is_via)
+        if st == _STATIC_HARD_BLOCKED:
+            return True
+        if (not is_via) and st == _STATIC_PAD_OWNER and net:
+            return (owner_net != net) and (self.pair_partner.get(net) != owner_net)
+        return False
 
     def _seg_in_any_courtyard(
         self, layer: str, x1: float, y1: float, x2: float, y2: float, *, fine_pitch_only: bool = False
@@ -1628,7 +2507,7 @@ class BoardRouter:
                 return True
         return False
 
-    def point_ok(
+    def _point_ok_exact(
         self,
         net: str,
         layer: str,
@@ -1640,6 +2519,7 @@ class BoardRouter:
         allow_ep_pad: dict[str, Any] | None = None,
         stub_mode: bool = False,
     ) -> bool:
+        """Exact uncached reference point feasibility check (retained for parity verification)."""
         r_check = self.via_radius if is_via else hw
         if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
             return False
@@ -1657,7 +2537,6 @@ class BoardRouter:
             if allow_ep_pad is not None and p is allow_ep_pad:
                 continue
             if is_via and p["ptype"] == "smd" and p["net"] == net:
-                # Same-net thermal via inside an EP pad is legal; regular SMD pads forbid via-in-pad.
                 if id(p) in self.ep_pad_ids:
                     continue
                 if _segment_to_pad_edge_dist((x, y), (x, y), p) < r_check + 0.05:
@@ -1716,7 +2595,277 @@ class BoardRouter:
                     return False
         return True
 
-    def seg_ok(
+    def _dynamic_point_ok(self, net: str, layer: str, x: float, y: float, r_check: float, is_via: bool, stub_mode: bool) -> bool:
+        """Zero-allocation flat-grid check against dynamic vias and segments for a point."""
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        max_clr = self._max_net_clr
+        q_v = r_check + (max(0.15, max_clr) if is_via else max_clr) - 1.0 + 1e-4
+        if q_v < 0.0:
+            q_v = 0.0
+        gx0 = int((x - q_v) // 2)
+        gx1 = int((x + q_v) // 2)
+        gy0 = int((y - q_v) // 2)
+        gy1 = int((y + q_v) // 2)
+        vf = self._via_flat
+        vov = self._via_overflow
+        clr_cache = self._clr_cache
+        req_clr = self.req_clearance
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not vov:
+            for _, vn, vx, vy, vrad, _ in vf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                if vn == net:
+                    if is_via:
+                        d_via = math.hypot(x - vx, y - vy)
+                        if 1e-4 < d_via < vrad + r_check + 0.15:
+                            return False
+                    continue
+                clr = clr_cache.get((net, vn))
+                if clr is None:
+                    clr = req_clr(net, vn)
+                if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
+                    return False
+        else:
+            ep = self._via_query_epoch + 1
+            self._via_query_epoch = ep
+            seen = self._via_seen_epoch
+            cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+            cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+            cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+            cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+            for gx in range(cgx0, cgx1 + 1):
+                base = (gx - sg_gx0) * nh - sg_gy0
+                for gy in range(cgy0, cgy1 + 1):
+                    for uid, vn, vx, vy, vrad, _ in vf[base + gy]:
+                        if seen[uid] == ep:
+                            continue
+                        seen[uid] = ep
+                        if vn == net:
+                            if is_via:
+                                d_via = math.hypot(x - vx, y - vy)
+                                if 1e-4 < d_via < vrad + r_check + 0.15:
+                                    return False
+                            continue
+                        clr = clr_cache.get((net, vn))
+                        if clr is None:
+                            clr = req_clr(net, vn)
+                        if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
+                            return False
+            if vov:
+                for uid, vn, vx, vy, vrad, _ in vov:
+                    if seen[uid] == ep:
+                        continue
+                    seen[uid] = ep
+                    if vn == net:
+                        if is_via:
+                            d_via = math.hypot(x - vx, y - vy)
+                            if 1e-4 < d_via < vrad + r_check + 0.15:
+                                return False
+                        continue
+                    clr = clr_cache.get((net, vn))
+                    if clr is None:
+                        clr = req_clr(net, vn)
+                    if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
+                        return False
+
+        chk_layers = self.layers if is_via else (layer,)
+        pt_in_cy = (
+            stub_mode
+            and (not is_via)
+            and layer in ("F.Cu", "B.Cu")
+            and self.pad_fanout_clr is not None
+            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
+        )
+        pfc = self.pad_fanout_clr
+        q_s = r_check + max_clr - 1.0 + 1e-4
+        if q_s < 0.0:
+            q_s = 0.0
+        sgx0 = int((x - q_s) // 2)
+        sgx1 = int((x + q_s) // 2)
+        sgy0 = int((y - q_s) // 2)
+        sgy1 = int((y + q_s) // 2)
+        single_s = (sgx0 == sgx1 and sgy0 == sgy1 and sg_gx0 <= sgx0 <= sg_gx1 and sg_gy0 <= sgy0 <= sg_gy1)
+        for cl in chk_layers:
+            lf = self._seg_flat.get(cl)
+            if lf is None:
+                continue
+            sov = self._seg_overflow[cl]
+            if single_s and not sov:
+                for _, sn, sx1, sy1, sx2, sy2, shw, min_x, max_x, min_y, max_y, _ in lf[(sgx0 - sg_gx0) * nh + (sgy0 - sg_gy0)]:
+                    if sn == net:
+                        continue
+                    clr_s = clr_cache.get((net, sn))
+                    if clr_s is None:
+                        clr_s = req_clr(net, sn)
+                    if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                        clr_s = pfc
+                    reach = shw + r_check + clr_s
+                    if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
+                        continue
+                    if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < reach:
+                        return False
+            else:
+                ep = self._seg_query_epoch + 1
+                self._seg_query_epoch = ep
+                seen = self._seg_seen_epoch
+                cgx0 = sgx0 if sgx0 >= sg_gx0 else sg_gx0
+                cgx1 = sgx1 if sgx1 <= sg_gx1 else sg_gx1
+                cgy0 = sgy0 if sgy0 >= sg_gy0 else sg_gy0
+                cgy1 = sgy1 if sgy1 <= sg_gy1 else sg_gy1
+                for gx in range(cgx0, cgx1 + 1):
+                    base = (gx - sg_gx0) * nh - sg_gy0
+                    for gy in range(cgy0, cgy1 + 1):
+                        for uid, sn, sx1, sy1, sx2, sy2, shw, min_x, max_x, min_y, max_y, _ in lf[base + gy]:
+                            if seen[uid] == ep:
+                                continue
+                            seen[uid] = ep
+                            if sn == net:
+                                continue
+                            clr_s = clr_cache.get((net, sn))
+                            if clr_s is None:
+                                clr_s = req_clr(net, sn)
+                            if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                                clr_s = pfc
+                            reach = shw + r_check + clr_s
+                            if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
+                                continue
+                            if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < reach:
+                                return False
+                if sov:
+                    for uid, sn, sx1, sy1, sx2, sy2, shw, min_x, max_x, min_y, max_y, _ in sov:
+                        if seen[uid] == ep:
+                            continue
+                        seen[uid] = ep
+                        if sn == net:
+                            continue
+                        clr_s = clr_cache.get((net, sn))
+                        if clr_s is None:
+                            clr_s = req_clr(net, sn)
+                        if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                            clr_s = pfc
+                        reach = shw + r_check + clr_s
+                        if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
+                            continue
+                        if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < reach:
+                            return False
+        return True
+
+    def point_ok(
+        self,
+        net: str,
+        layer: str,
+        x: float,
+        y: float,
+        hw: float,
+        *,
+        is_via: bool = False,
+        allow_ep_pad: dict[str, Any] | None = None,
+        stub_mode: bool = False,
+    ) -> bool:
+        r_check = self.via_radius if is_via else hw
+        if is_via and allow_ep_pad is None and not stub_mode and self._static_via_grid is not None:
+            ix = int(round((x - self.origin_x) / self.grid_mm))
+            iy = int(round((y - self.origin_y) / self.grid_mm))
+            if 0 <= ix < self.nx and 0 <= iy < self.ny and abs(x - self._gx_mm[ix]) <= 1e-4 and abs(y - self._gy_mm[iy]) <= 1e-4:
+                sv = self._static_via_grid[ix * self.ny + iy]
+                if sv == _STATIC_HARD_BLOCKED:
+                    return False
+                if sv == _STATIC_FREE:
+                    return self._dynamic_point_ok(net, layer, x, y, r_check, True, False)
+
+        if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
+            return False
+        if is_via and self._via_hits_ep_interior(
+            x, y, r_check, allow_ep_ref=str(allow_ep_pad["ref"]) if allow_ep_pad else None, net=net
+        ):
+            return False
+        if is_via and allow_ep_pad is None and (not stub_mode) and self._via_hits_fp_corridor(net, x, y):
+            return False
+        npth_req = r_check + self._npth_req
+        for hx, hy, hr in self.npth:
+            if math.hypot(x - hx, y - hy) < hr + npth_req:
+                return False
+
+        # Flat pad scan (layer-filtered when not via)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        pad_reach = r_check + (max(self._max_pclr_nostub, self._via_pad_floor) if is_via else self._max_pclr_nostub)
+        if is_via:
+            pad_reach = max(pad_reach, self._via_drill_min, 0.5 * self.via_drill + 0.5 * self._max_pad_drill + 0.26)
+        q_p = pad_reach - 1.5 + 1e-4
+        if q_p < 0.0:
+            q_p = 0.0
+        gx0 = int((x - q_p) // 2)
+        gx1 = int((x + q_p) // 2)
+        gy0 = int((y - q_p) // 2)
+        gy1 = int((y + q_p) // 2)
+        pf = self._pad_flat_all if is_via else self._pad_flat_by_layer.get(layer)
+        pov = self._pad_overflow_all if is_via else self._pad_overflow_by_layer.get(layer, ())
+        if pf is not None:
+            via_floor = self._via_pad_floor
+            via_drill_min = self._via_drill_min
+            via_drill_h = 0.5 * self.via_drill
+            th_same_clr = max(0.15, self.pad_fanout_clr or 0.15)
+            ep_ids = self.ep_pad_ids
+            if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not pov:
+                cands = pf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]
+            else:
+                ep = self._pad_query_epoch + 1
+                self._pad_query_epoch = ep
+                seen = self._pad_seen_epoch
+                cands_dedup: list[tuple] = []
+                cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+                cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+                cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+                cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+                for gx in range(cgx0, cgx1 + 1):
+                    base = (gx - sg_gx0) * nh - sg_gy0
+                    for gy in range(cgy0, cgy1 + 1):
+                        for tup in pf[base + gy]:
+                            uid = tup[0]
+                            if seen[uid] != ep:
+                                seen[uid] = ep
+                                cands_dedup.append(tup)
+                if pov:
+                    for tup in pov:
+                        uid = tup[0]
+                        if seen[uid] != ep:
+                            seen[uid] = ep
+                            cands_dedup.append(tup)
+                cands = cands_dedup
+            for _, pnet, px, py, phw, phh, p in cands:
+                if allow_ep_pad is not None and p is allow_ep_pad:
+                    continue
+                if abs(px - x) > phw + pad_reach or abs(py - y) > phh + pad_reach:
+                    continue
+                if is_via and p["ptype"] == "smd" and pnet == net:
+                    if id(p) in ep_ids:
+                        continue
+                    if _segment_to_pad_edge_dist((x, y), (x, y), p) < r_check + 0.05:
+                        return False
+                    continue
+                if pnet == net:
+                    if is_via and p["ptype"] == "thru_hole":
+                        if _segment_to_pad_edge_dist((x, y), (x, y), p) < r_check + th_same_clr:
+                            return False
+                        p_drill = float(p.get("drill_mm") or 0.0)
+                        if p_drill > 0.0 and math.hypot(x - px, y - py) < via_drill_h + 0.5 * p_drill + 0.26:
+                            return False
+                    continue
+                d = _segment_to_pad_edge_dist((x, y), (x, y), p)
+                clr = self._pad_clearance(net, p, stub_mode=stub_mode)
+                if is_via:
+                    if clr < via_floor:
+                        clr = via_floor
+                    if d < via_drill_min:
+                        return False
+                    if p["ptype"] == "thru_hole":
+                        p_drill = float(p.get("drill_mm") or 0.0)
+                        if p_drill > 0.0 and math.hypot(x - px, y - py) < via_drill_h + 0.5 * p_drill + 0.26:
+                            return False
+                if d < r_check + clr:
+                    return False
+
+        return self._dynamic_point_ok(net, layer, x, y, r_check, is_via, stub_mode)
+
+    def _seg_ok_exact(
         self,
         net: str,
         layer: str,
@@ -1729,6 +2878,7 @@ class BoardRouter:
         stub_mode: bool = False,
         ignore_pad_ids: set[int] | None = None,
     ) -> bool:
+        """Exact uncached reference segment feasibility check (retained for parity verification)."""
         if self.in_keepout_seg(x1, y1, x2, y2, layer, hw):
             return False
         for hx, hy, hr in self.npth:
@@ -1785,6 +2935,362 @@ class BoardRouter:
             if segment_to_segment_dist((x1, y1), (x2, y2), (sx1, sy1), (sx2, sy2)) < shw + hw + clr:
                 return False
         return True
+
+    def _dynamic_seg_ok(
+        self,
+        net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        hw: float,
+        seg_min_x: float,
+        seg_max_x: float,
+        seg_min_y: float,
+        seg_max_y: float,
+        cx_m: float,
+        cy_m: float,
+        half_dx: float,
+        half_dy: float,
+        stub_mode: bool,
+    ) -> bool:
+        """Zero-allocation flat-grid check against dynamic vias and segments."""
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        max_clr = self._max_net_clr
+        q_v = hw + max_clr - 1.0 + 1e-4
+        if q_v < 0.0:
+            q_v = 0.0
+        gx0 = int((seg_min_x - q_v) // 2)
+        gx1 = int((seg_max_x + q_v) // 2)
+        gy0 = int((seg_min_y - q_v) // 2)
+        gy1 = int((seg_max_y + q_v) // 2)
+        vf = self._via_flat
+        vov = self._via_overflow
+        clr_cache = self._clr_cache
+        req_clr = self.req_clearance
+        is_plane_stub = stub_mode and layer in self.plane_layers
+        v_reach_dx = half_dx + 1.2
+        v_reach_dy = half_dy + 1.2
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not vov:
+            for _, vn, vx, vy, vrad, _ in vf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                if vn == net:
+                    continue
+                if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                    continue
+                clr_v = clr_cache.get((net, vn))
+                if clr_v is None:
+                    clr_v = req_clr(net, vn)
+                if is_plane_stub and clr_v > 0.20:
+                    clr_v = 0.20
+                if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
+                    return False
+        else:
+            ep = self._via_query_epoch + 1
+            self._via_query_epoch = ep
+            seen = self._via_seen_epoch
+            cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+            cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+            cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+            cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+            for gx in range(cgx0, cgx1 + 1):
+                base = (gx - sg_gx0) * nh - sg_gy0
+                for gy in range(cgy0, cgy1 + 1):
+                    for uid, vn, vx, vy, vrad, _ in vf[base + gy]:
+                        if seen[uid] == ep:
+                            continue
+                        seen[uid] = ep
+                        if vn == net:
+                            continue
+                        if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                            continue
+                        clr_v = clr_cache.get((net, vn))
+                        if clr_v is None:
+                            clr_v = req_clr(net, vn)
+                        if is_plane_stub and clr_v > 0.20:
+                            clr_v = 0.20
+                        if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
+                            return False
+            if vov:
+                for uid, vn, vx, vy, vrad, _ in vov:
+                    if seen[uid] == ep:
+                        continue
+                    seen[uid] = ep
+                    if vn == net:
+                        continue
+                    if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                        continue
+                    clr_v = clr_cache.get((net, vn))
+                    if clr_v is None:
+                        clr_v = req_clr(net, vn)
+                    if is_plane_stub and clr_v > 0.20:
+                        clr_v = 0.20
+                    if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
+                        return False
+
+        lf = self._seg_flat.get(layer)
+        if lf is None:
+            return True
+        sov = self._seg_overflow[layer]
+        pfc = self.pad_fanout_clr
+        seg_in_cy = (
+            stub_mode
+            and layer in ("F.Cu", "B.Cu")
+            and pfc is not None
+            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
+        )
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not sov:
+            for _, sn, sx1, sy1, sx2, sy2, shw, smin_x, smax_x, smin_y, smax_y, _ in lf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                if sn == net:
+                    continue
+                clr = clr_cache.get((net, sn))
+                if clr is None:
+                    clr = req_clr(net, sn)
+                if seg_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                    clr = pfc
+                reach = hw + shw + clr + 0.05
+                if seg_max_x + reach < smin_x or seg_min_x - reach > smax_x or seg_max_y + reach < smin_y or seg_min_y - reach > smax_y:
+                    continue
+                if segment_to_segment_dist((x1, y1), (x2, y2), (sx1, sy1), (sx2, sy2)) < shw + hw + clr:
+                    return False
+            return True
+
+        ep = self._seg_query_epoch + 1
+        self._seg_query_epoch = ep
+        seen = self._seg_seen_epoch
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                for uid, sn, sx1, sy1, sx2, sy2, shw, smin_x, smax_x, smin_y, smax_y, _ in lf[base + gy]:
+                    if seen[uid] == ep:
+                        continue
+                    seen[uid] = ep
+                    if sn == net:
+                        continue
+                    clr = clr_cache.get((net, sn))
+                    if clr is None:
+                        clr = req_clr(net, sn)
+                    if seg_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                        clr = pfc
+                    reach = hw + shw + clr + 0.05
+                    if seg_max_x + reach < smin_x or seg_min_x - reach > smax_x or seg_max_y + reach < smin_y or seg_min_y - reach > smax_y:
+                        continue
+                    if segment_to_segment_dist((x1, y1), (x2, y2), (sx1, sy1), (sx2, sy2)) < shw + hw + clr:
+                        return False
+        if sov:
+            for uid, sn, sx1, sy1, sx2, sy2, shw, smin_x, smax_x, smin_y, smax_y, _ in sov:
+                if seen[uid] == ep:
+                    continue
+                seen[uid] = ep
+                if sn == net:
+                    continue
+                clr = clr_cache.get((net, sn))
+                if clr is None:
+                    clr = req_clr(net, sn)
+                if seg_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                    clr = pfc
+                reach = hw + shw + clr + 0.05
+                if seg_max_x + reach < smin_x or seg_min_x - reach > smax_x or seg_max_y + reach < smin_y or seg_min_y - reach > smax_y:
+                    continue
+                if segment_to_segment_dist((x1, y1), (x2, y2), (sx1, sy1), (sx2, sy2)) < shw + hw + clr:
+                    return False
+        return True
+
+    def _seg_ok_static_pads(
+        self,
+        net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        hw: float,
+        seg_min_x: float,
+        seg_max_x: float,
+        seg_min_y: float,
+        seg_max_y: float,
+        cx_m: float,
+        cy_m: float,
+        half_dx: float,
+        half_dy: float,
+        stub_mode: bool,
+        ignore_pad_ids: set[int] | None,
+    ) -> bool:
+        if self.in_keepout_seg(x1, y1, x2, y2, layer, hw):
+            return False
+        npth_req = hw + self._npth_req
+        for hx, hy, hr in self.npth:
+            if point_to_segment_dist((hx, hy), (x1, y1), (x2, y2)) < hr + npth_req:
+                return False
+        pf = self._pad_flat_by_layer.get(layer)
+        if pf is None:
+            return True
+        pov = self._pad_overflow_by_layer[layer]
+        pad_reach = hw + self._seg_pad_reach_extra
+        q_p = max(0.0, hw + self._max_pclr_nostub - 1.5 + 1e-4)
+        gx0 = int((seg_min_x - q_p) // 2)
+        gx1 = int((seg_max_x + q_p) // 2)
+        gy0 = int((seg_min_y - q_p) // 2)
+        gy1 = int((seg_max_y + q_p) // 2)
+        sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh = self._sg_gx0, self._sg_gx1, self._sg_gy0, self._sg_gy1, self._sg_nh
+        dx_lim = half_dx + pad_reach
+        dy_lim = half_dy + pad_reach
+        if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not pov:
+            for _, pnet, px, py, phw, phh, p in pf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
+                if pnet == net:
+                    continue
+                if ignore_pad_ids and id(p) in ignore_pad_ids:
+                    continue
+                if abs(px - cx_m) > dx_lim + phw or abs(py - cy_m) > dy_lim + phh:
+                    continue
+                if _segment_to_pad_edge_dist((x1, y1), (x2, y2), p) < hw + self._pad_clearance(net, p, stub_mode=stub_mode):
+                    return False
+            return True
+        ep = self._pad_query_epoch + 1
+        self._pad_query_epoch = ep
+        seen = self._pad_seen_epoch
+        cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
+        cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
+        cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
+        cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+        for gx in range(cgx0, cgx1 + 1):
+            base = (gx - sg_gx0) * nh - sg_gy0
+            for gy in range(cgy0, cgy1 + 1):
+                for uid, pnet, px, py, phw, phh, p in pf[base + gy]:
+                    if seen[uid] == ep:
+                        continue
+                    seen[uid] = ep
+                    if pnet == net:
+                        continue
+                    if ignore_pad_ids and id(p) in ignore_pad_ids:
+                        continue
+                    if abs(px - cx_m) > dx_lim + phw or abs(py - cy_m) > dy_lim + phh:
+                        continue
+                    if _segment_to_pad_edge_dist((x1, y1), (x2, y2), p) < hw + self._pad_clearance(net, p, stub_mode=stub_mode):
+                        return False
+        if pov:
+            for uid, pnet, px, py, phw, phh, p in pov:
+                if seen[uid] == ep:
+                    continue
+                seen[uid] = ep
+                if pnet == net:
+                    continue
+                if ignore_pad_ids and id(p) in ignore_pad_ids:
+                    continue
+                if abs(px - cx_m) > dx_lim + phw or abs(py - cy_m) > dy_lim + phh:
+                    continue
+                if _segment_to_pad_edge_dist((x1, y1), (x2, y2), p) < hw + self._pad_clearance(net, p, stub_mode=stub_mode):
+                    return False
+        return True
+
+    def _seg_ok_grid(
+        self,
+        net: str,
+        net_idx: int,
+        partner_idx: int,
+        layer: str,
+        ix1: int,
+        iy1: int,
+        ix2: int,
+        iy2: int,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        hw: float,
+        tgrid: bytearray,
+        towner: list[int],
+    ) -> bool:
+        ny = self.ny
+        ia = ix1 * ny + iy1
+        ib = ix2 * ny + iy2
+        sa = tgrid[ia]
+        sb = tgrid[ib]
+        if sa == _STATIC_HARD_BLOCKED or sb == _STATIC_HARD_BLOCKED:
+            return False
+        if sa == _STATIC_PAD_OWNER and towner[ia] != net_idx and towner[ia] != partner_idx:
+            return False
+        if sb == _STATIC_PAD_OWNER and towner[ib] != net_idx and towner[ib] != partner_idx:
+            return False
+        seg_min_x, seg_max_x = (x1, x2) if x1 <= x2 else (x2, x1)
+        seg_min_y, seg_max_y = (y1, y2) if y1 <= y2 else (y2, y1)
+        cx_m = 0.5 * (x1 + x2)
+        cy_m = 0.5 * (y1 + y2)
+        half_dx = 0.5 * (seg_max_x - seg_min_x)
+        half_dy = 0.5 * (seg_max_y - seg_min_y)
+        if sa != _STATIC_FREE or sb != _STATIC_FREE:
+            if not self._seg_ok_static_pads(
+                net, layer, x1, y1, x2, y2, hw, seg_min_x, seg_max_x, seg_min_y, seg_max_y,
+                cx_m, cy_m, half_dx, half_dy, False, None,
+            ):
+                return False
+        if (
+            hw + self._max_net_clr <= 1.0 - 1e-4
+            and not self._via_overflow
+            and not self._seg_overflow[layer]
+        ):
+            gx0 = int(seg_min_x // 2)
+            if gx0 == int(seg_max_x // 2):
+                gy0 = int(seg_min_y // 2)
+                if gy0 == int(seg_max_y // 2) and self._sg_gx0 <= gx0 <= self._sg_gx1 and self._sg_gy0 <= gy0 <= self._sg_gy1:
+                    bidx = (gx0 - self._sg_gx0) * self._sg_nh + (gy0 - self._sg_gy0)
+                    if not self._via_flat[bidx] and not self._seg_flat[layer][bidx]:
+                        return True
+        return self._dynamic_seg_ok(
+            net, layer, x1, y1, x2, y2, hw, seg_min_x, seg_max_x, seg_min_y, seg_max_y,
+            cx_m, cy_m, half_dx, half_dy, False,
+        )
+
+    def seg_ok(
+        self,
+        net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        hw: float,
+        *,
+        stub_mode: bool = False,
+        ignore_pad_ids: set[int] | None = None,
+    ) -> bool:
+        if not stub_mode and ignore_pad_ids is None:
+            cached = self._static_track_cache.get((layer, round(hw, 4)))
+            if cached is not None:
+                ix1 = int(round((x1 - self.origin_x) / self.grid_mm))
+                iy1 = int(round((y1 - self.origin_y) / self.grid_mm))
+                ix2 = int(round((x2 - self.origin_x) / self.grid_mm))
+                iy2 = int(round((y2 - self.origin_y) / self.grid_mm))
+                if (
+                    0 <= ix1 < self.nx and 0 <= iy1 < self.ny and 0 <= ix2 < self.nx and 0 <= iy2 < self.ny
+                    and abs(ix2 - ix1) <= 1 and abs(iy2 - iy1) <= 1
+                    and abs(x1 - self._gx_mm[ix1]) <= 1e-4 and abs(y1 - self._gy_mm[iy1]) <= 1e-4
+                    and abs(x2 - self._gx_mm[ix2]) <= 1e-4 and abs(y2 - self._gy_mm[iy2]) <= 1e-4
+                ):
+                    tgrid, towner = cached
+                    nidx = self._snet_idx(net)
+                    pidx = self._partner_idx.get(nidx, -1)
+                    return self._seg_ok_grid(net, nidx, pidx, layer, ix1, iy1, ix2, iy2, x1, y1, x2, y2, hw, tgrid, towner)
+
+        seg_min_x, seg_max_x = (x1, x2) if x1 <= x2 else (x2, x1)
+        seg_min_y, seg_max_y = (y1, y2) if y1 <= y2 else (y2, y1)
+        cx_m = 0.5 * (x1 + x2)
+        cy_m = 0.5 * (y1 + y2)
+        half_dx = 0.5 * (seg_max_x - seg_min_x)
+        half_dy = 0.5 * (seg_max_y - seg_min_y)
+        if not self._seg_ok_static_pads(
+            net, layer, x1, y1, x2, y2, hw, seg_min_x, seg_max_x, seg_min_y, seg_max_y,
+            cx_m, cy_m, half_dx, half_dy, stub_mode, ignore_pad_ids,
+        ):
+            return False
+        return self._dynamic_seg_ok(
+            net, layer, x1, y1, x2, y2, hw, seg_min_x, seg_max_x, seg_min_y, seg_max_y,
+            cx_m, cy_m, half_dx, half_dy, stub_mode,
+        )
 
     def angle_ok(self, net: str, layer: str, x: float, y: float, vx: float, vy: float, min_deg: float = 94.0) -> bool:
         nv = math.hypot(vx, vy)
@@ -2076,6 +3582,7 @@ class BoardRouter:
                 ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
                 self.node_vecs[(net, layer, round(a[0] * 100), round(a[1] * 100))].append((ux, uy))
                 self.node_vecs[(net, layer, round(b[0] * 100), round(b[1] * 100))].append((-ux, -uy))
+                self._node_vec_nl.add((net, layer))
             self.new_segments.append(
                 {
                     "net": net,
@@ -2441,6 +3948,8 @@ class BoardRouter:
 
         best_v: tuple[float, float, list[tuple[float, float]]] | None = None
         best_score = float("inf")
+        seen_vxy: set[tuple[float, float]] = set()
+        ex_in, ey_in = entry_in
         for ax, ay in (esc1, esc2, esc3, entry_in):
             for r in (0.0, 0.3, 0.6, 0.95, 1.35, 1.85):
                 steps = 1 if r == 0.0 else 16
@@ -2450,6 +3959,12 @@ class BoardRouter:
                         vx = _rf(round((ax + r * math.cos(ang)) / gstep) * gstep)
                         vy = _rf(round((ay + r * math.sin(ang)) / gstep) * gstep)
                         if not (ix0 <= vx <= ix1 and iy0 <= vy <= iy1):
+                            continue
+                        vk = (vx, vy)
+                        if vk in seen_vxy:
+                            continue
+                        seen_vxy.add(vk)
+                        if math.hypot(vx - ex_in, vy - ey_in) >= best_score:
                             continue
                         if not self.point_ok(net, target_layer, vx, vy, hw_stub, is_via=True, stub_mode=True):
                             continue
@@ -2761,6 +4276,8 @@ class BoardRouter:
                 cands = [(p["x"], p["y"])] if is_ep else [(esc_out[0], esc_out[1]), entry_out]
                 best_v: tuple[float, float, list[tuple[float, float]]] | None = None
                 best_score = float("inf")
+                seen_vxy: set[tuple[float, float]] = set()
+                ex_out, ey_out = entry_out
                 radii = (0.0, 0.3, 0.6) if is_ep else (0.0, 0.4, 0.75, 1.15, 1.55, 1.95)
                 for bx, by in cands:
                     for r in radii:
@@ -2770,6 +4287,12 @@ class BoardRouter:
                             for gstep in (0.2, 0.1):
                                 vx = _rf(round((bx + r * math.cos(ang)) / gstep) * gstep)
                                 vy = _rf(round((by + r * math.sin(ang)) / gstep) * gstep)
+                                vk = (vx, vy)
+                                if vk in seen_vxy:
+                                    continue
+                                seen_vxy.add(vk)
+                                if math.hypot(vx - ex_out, vy - ey_out) >= best_score:
+                                    continue
                                 if not self.point_ok(
                                     net, target_layer, vx, vy, hw_p_stub, is_via=True, allow_ep_pad=p if is_ep else None
                                 ):
@@ -3593,6 +5116,7 @@ class BoardRouter:
         is_gnd: bool = False,
         is_critical: bool = False,
         ignore_congestion: bool = False,
+        attempt: int = 0,
     ) -> int:
         """Compute default A* expansion budget, scaling up for <=0.50 mm ultra-fine-pitch boards."""
         if self.max_expansions_override is not None:
@@ -3600,8 +5124,14 @@ class BoardRouter:
         if self.has_ultra_fine_pitch and len(self.layers) >= 2:
             if is_gnd:
                 return 7000
-            if (not ignore_congestion) and len(self.failed_connections) >= 3:
+            if ignore_congestion:
+                return min(80000, max(60000, int(dist_est * 1200)))
+            if len(self.failed_connections) >= 3:
                 return min(18000, max(10000, int(dist_est * 450)))
+            if attempt == 0 and (not is_critical) and dist_est < 35.0:
+                return min(25000, max(15000, int(dist_est * 750)))
+            if attempt <= 1:
+                return min(45000, max(35000, int(dist_est * 1000)))
             return min(80000, max(60000, int(dist_est * 1200)))
         return 7000 if is_gnd else min(11000, max(4000, int(dist_est * 350)))
 
@@ -4370,11 +5900,55 @@ class BoardRouter:
             if (ly, ix, iy) not in goal_set:
                 goal_set[(ly, ix, iy)] = (d, via_flag, ga, stub_lg, g_vec, can_merge_g)
 
-        pq: list[tuple[float, float, tuple[str, int, int], tuple[float, float]]] = []
-        best_g: dict[tuple[str, int, int], float] = {}
-        parent: dict[tuple[str, int, int], tuple[str, int, int] | None] = {}
+        allowed_layers_t = tuple(allowed_layers)
+        n_ly = len(allowed_layers_t)
+        ly_to_i = {ly_a: i for i, ly_a in enumerate(allowed_layers_t)}
+        ny = self.ny
+        total_cells = self.nx * ny
+        best_g_arr = [[1e18] * total_cells for _ in range(n_ly)]
+        parent_arr = [[-1] * total_cells for _ in range(n_ly)]
+        goal_by_li: list[dict[int, tuple]] = [{} for _ in range(n_ly)]
+        for (gly, gix_k, giy_k), gmeta in goal_set.items():
+            goal_by_li[ly_to_i[gly]][gix_k * ny + giy_k] = gmeta
+
+        pq: list[tuple[float, float, int, int, int, float, float]] = []
         start_meta: dict[tuple[str, int, int], tuple] = {}
         seen_s: set[tuple[str, int, int]] = set()
+
+        via_cost = float(self.hparams.via_cost)
+        turn_pen_45 = float(self.hparams.turn_pen_45)
+        grid_mm = self.grid_mm
+        origin_x = self.origin_x
+        origin_y = self.origin_y
+        nx_lim = self.nx - 1
+        ny_lim = ny - 1
+        gx_mm = self._gx_mm
+        gy_mm = self._gy_mm
+        node_vecs = self.node_vecs
+        node_vec_nl = self._node_vec_nl
+        history_cost = self.history_cost
+        has_hist = bool(history_cost)
+        has_comp = bool(companion_field and companion_field.get("layers"))
+        has_fp_corr = bool(self.fp_corridor_bins)
+        nidx = self._snet_idx(net)
+        pidx = self._partner_idx.get(nidx, -1)
+        tgrids = [self._get_static_track_grid(ly_a, hw) for ly_a in allowed_layers_t]
+        other_li_all = [tuple(j for j in range(n_ly) if j != i) for i in range(n_ly)]
+        has_nvec_by_li = [(net, ly_a) in node_vec_nl for ly_a in allowed_layers_t]
+        step_factor_by_li = [1.0 + (0.0 if (prefer_layer is None or ly_a == prefer_layer) else 0.15) for ly_a in allowed_layers_t]
+        corr_on_by_li = [has_fp_corr and ly_a in ("F.Cu", "B.Cu") for ly_a in allowed_layers_t]
+        comp_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
+        corr_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
+        vgrid = self._get_static_via_grid() if eff_allow_vias else None
+        via_ok_cache: dict[int, bool] = {}
+        seg_ok_grid = self._seg_ok_grid
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        hypot = math.hypot
+        comp_step_pen = self._companion_step_penalty
+        corr_step_pen = self._fp_corridor_step_penalty
+        via_corr_fn = self._fp_any_via_corridor_penalty
+        min_goal_dot_base = 0.0523 if strict_angles else -0.05
 
         for ly, ix, iy, d, via_flag, sa, stub_ls, s_vec, can_merge_s in start_cands[:40]:
             st = (ly, ix, iy)
@@ -4382,110 +5956,148 @@ class BoardRouter:
                 continue
             seen_s.add(st)
             start_meta[st] = (via_flag, sa, stub_ls, can_merge_s)
-            px, py = self.pt_mm(ix, iy)
-            h = math.hypot(px - gx, py - gy)
-            if companion_field and companion_field.get("layers"):
+            px, py = gx_mm[ix], gy_mm[iy]
+            h = hypot(px - gx, py - gy)
+            if has_comp and companion_field is not None:
                 l_pen = 0.0 if ly in companion_field["layers"] else 2.5
             else:
                 l_pen = 0.0 if (prefer_layer is None or ly == prefer_layer) else 1.5
             g0 = d + l_pen
-            best_g[st] = g0
-            parent[st] = None
-            heapq.heappush(pq, (g0 + h * h_weight, g0, st, s_vec))
+            li = ly_to_i[ly]
+            cidx = ix * ny + iy
+            best_g_arr[li][cidx] = g0
+            parent_arr[li][cidx] = -1
+            heappush(pq, (g0 + h * h_weight, g0, li, ix, iy, s_vec[0], s_vec[1]))
 
         expansions = 0
-        found_goal = None
+        found_goal: tuple[str, int, int] | None = None
+        found_li = -1
+        found_cidx = -1
         while pq and expansions < max_expansions:
-            _, g, st, prev_dir = heapq.heappop(pq)
-            if g > best_g.get(st, 1e18) + 1e-6:
+            _, g, li, ix, iy, pdx, pdy = heappop(pq)
+            cidx = ix * ny + iy
+            bg_ly = best_g_arr[li]
+            if g > bg_ly[cidx] + 1e-6:
                 continue
-            if st in goal_set:
-                _, _, _, _, g_vec_st, _ = goal_set[st]
-                min_goal_dot = 0.0523 if strict_angles else -0.05
-                if prev_dir == (0.0, 0.0) or g_vec_st == (0.0, 0.0) or (prev_dir[0] * g_vec_st[0] + prev_dir[1] * g_vec_st[1]) >= min_goal_dot:
-                    found_goal = st
+            goal_li = goal_by_li[li]
+            no_prev = (pdx == 0.0 and pdy == 0.0)
+            if cidx in goal_li:
+                g_vec_st = goal_li[cidx][4]
+                if no_prev or g_vec_st == (0.0, 0.0) or (pdx * g_vec_st[0] + pdy * g_vec_st[1]) >= min_goal_dot_base:
+                    found_li = li
+                    found_cidx = cidx
+                    found_goal = (allowed_layers_t[li], ix, iy)
                     break
             expansions += 1
-            ly, ix, iy = st
-            px, py = self.pt_mm(ix, iy)
+            ly = allowed_layers_t[li]
+            px, py = gx_mm[ix], gy_mm[iy]
+            tgrid, towner = tgrids[li]
+            has_nvec = has_nvec_by_li[li]
+            step_factor = step_factor_by_li[li]
+            par_ly = parent_arr[li]
+            is_root = par_ly[cidx] == -1
+            k_cur = (net, ly, round(px * 100), round(py * 100)) if has_nvec else None
+            has_k_cur = has_nvec and (k_cur in node_vecs)
+            min_a_cur = (93.0 if len(node_vecs[k_cur]) == 1 else 86.0) if (has_k_cur and (strict_angles or is_root)) else 50.0
+            min_dot_cur = 0.0523 if (strict_angles and is_root) else -0.05
+            corr_on_cur = corr_on_by_li[li]
+            comp_rate_ly = comp_rate_by_li[li]
+            corr_rate_ly = corr_rate_by_li[li]
+            cur_sid = li * total_cells + cidx
 
             for dx, dy, step_mul, ux, uy in _DIRS_NORM:
                 nx_i, ny_i = ix + dx, iy + dy
-                if not (1 <= nx_i < self.nx - 1 and 1 <= ny_i < self.ny - 1):
+                if not (1 <= nx_i < nx_lim and 1 <= ny_i < ny_lim):
                     continue
                 turn_pen = 0.0
-                if prev_dir != (0.0, 0.0):
-                    dot = prev_dir[0] * ux + prev_dir[1] * uy
-                    min_dot = 0.0523 if (strict_angles and parent[st] is None) else -0.05
-                    if dot < min_dot:
+                if not no_prev:
+                    dot = pdx * ux + pdy * uy
+                    if dot < min_dot_cur:
                         continue
                     if dot <= 0.5:
                         turn_pen = 0.65
                     elif dot < 0.999:
-                        turn_pen = float(self.hparams.turn_pen_45)
-                npx, npy = self.pt_mm(nx_i, ny_i)
-                k_cur = (net, ly, round(px * 100), round(py * 100))
-                if k_cur in self.node_vecs:
-                    if strict_angles or parent[st] is None:
-                        min_a = 93.0 if len(self.node_vecs[k_cur]) == 1 else 86.0
-                    else:
-                        min_a = 50.0
-                    if not self.angle_ok(net, ly, px, py, ux, uy, min_a):
+                        turn_pen = turn_pen_45
+                step_len = step_mul * grid_mm
+                base_ng = g + step_len * step_factor + turn_pen
+                ncidx = nx_i * ny + ny_i
+                if base_ng >= bg_ly[ncidx] - 1e-6:
+                    continue
+                npx, npy = gx_mm[nx_i], gy_mm[ny_i]
+                ng = base_ng
+                if has_hist:
+                    ng += history_cost.get((ly, int(npx - origin_x), int(npy - origin_y)), 0.0) * step_len
+                    if ng >= bg_ly[ncidx] - 1e-6:
                         continue
-                k_nxt = (net, ly, round(npx * 100), round(npy * 100))
-                if k_nxt in self.node_vecs:
-                    if strict_angles or (ly, nx_i, ny_i) in goal_set:
-                        min_a = 93.0 if len(self.node_vecs[k_nxt]) == 1 else 86.0
-                    else:
-                        min_a = 50.0
-                    if not self.angle_ok(net, ly, npx, npy, -ux, -uy, min_a):
+                if has_comp:
+                    cr = comp_rate_ly.get(ncidx)
+                    if cr is None:
+                        cr = comp_step_pen(companion_field, ly, npx, npy, 1.0)
+                        comp_rate_ly[ncidx] = cr
+                    ng += cr * step_len
+                    if ng >= bg_ly[ncidx] - 1e-6:
                         continue
-                l_pen = 0.0 if (prefer_layer is None or ly == prefer_layer) else 0.15
-                step_len = step_mul * self.grid_mm
-                hist_pen = (
-                    self.history_cost.get((ly, int(npx - self.origin_x), int(npy - self.origin_y)), 0.0) * step_len
-                    if self.history_cost
-                    else 0.0
-                )
-                comp_pen = self._companion_step_penalty(companion_field, ly, npx, npy, step_len)
-                corr_pen = self._fp_corridor_step_penalty(net, ly, npx, npy, step_len)
-                ng = g + step_len * (1.0 + l_pen) + turn_pen + hist_pen + comp_pen + corr_pen
-                nst = (ly, nx_i, ny_i)
-                if nst in goal_set:
-                    _, _, _, _, g_vec, _ = goal_set[nst]
+                if corr_on_cur:
+                    kr = corr_rate_ly.get(ncidx)
+                    if kr is None:
+                        kr = corr_step_pen(net, ly, npx, npy, 1.0)
+                        corr_rate_ly[ncidx] = kr
+                    ng += kr * step_len
+                    if ng >= bg_ly[ncidx] - 1e-6:
+                        continue
+                if ncidx in goal_li:
+                    g_vec = goal_li[ncidx][4]
                     if g_vec != (0.0, 0.0) and (ux * g_vec[0] + uy * g_vec[1]) < 0.0523:
                         continue
-                if ng >= best_g.get(nst, 1e18) - 1e-6:
+                if has_k_cur and not self.angle_ok(net, ly, px, py, ux, uy, min_a_cur):
                     continue
-                if not self.seg_ok(net, ly, px, py, npx, npy, hw):
+                if has_nvec:
+                    k_nxt = (net, ly, round(npx * 100), round(npy * 100))
+                    if k_nxt in node_vecs:
+                        min_a = (93.0 if len(node_vecs[k_nxt]) == 1 else 86.0) if (strict_angles or ncidx in goal_li) else 50.0
+                        if not self.angle_ok(net, ly, npx, npy, -ux, -uy, min_a):
+                            continue
+                if not seg_ok_grid(net, nidx, pidx, ly, ix, iy, nx_i, ny_i, px, py, npx, npy, hw, tgrid, towner):
                     continue
-                best_g[nst] = ng
-                parent[nst] = st
-                h = math.hypot(npx - gx, npy - gy)
-                heapq.heappush(pq, (ng + h * h_weight, ng, nst, (ux, uy)))
+                bg_ly[ncidx] = ng
+                par_ly[ncidx] = cur_sid
+                h = hypot(npx - gx, npy - gy)
+                heappush(pq, (ng + h * h_weight, ng, li, nx_i, ny_i, ux, uy))
 
             if eff_allow_vias:
-                if self.point_ok(net, ly, px, py, hw, is_via=True):
-                    via_corr_pen = self._fp_any_via_corridor_penalty(net, px, py)
-                    for nl in allowed_layers:
-                        if nl == ly:
-                            continue
-                        ng = g + float(self.hparams.via_cost) + via_corr_pen
-                        nst = (nl, ix, iy)
-                        if ng < best_g.get(nst, 1e18) - 1e-6:
-                            best_g[nst] = ng
-                            parent[nst] = st
-                            h = math.hypot(px - gx, py - gy)
-                            heapq.heappush(pq, (ng + h * h_weight, ng, nst, (0.0, 0.0)))
+                other_lis = other_li_all[li]
+                if other_lis:
+                    base_via_ng = g + via_cost
+                    if any(base_via_ng < best_g_arr[nli][cidx] - 1e-6 for nli in other_lis):
+                        vok = via_ok_cache.get(cidx)
+                        if vok is None:
+                            if vgrid is not None and vgrid[cidx] == _STATIC_HARD_BLOCKED:
+                                vok = False
+                            else:
+                                vok = self.point_ok(net, ly, px, py, hw, is_via=True)
+                            via_ok_cache[cidx] = vok
+                        if vok:
+                            ng_v = base_via_ng + (via_corr_fn(net, px, py) if has_fp_corr else 0.0)
+                            f_v = ng_v + hypot(px - gx, py - gy) * h_weight
+                            for nli in other_lis:
+                                bg_n = best_g_arr[nli]
+                                if ng_v < bg_n[cidx] - 1e-6:
+                                    bg_n[cidx] = ng_v
+                                    parent_arr[nli][cidx] = cur_sid
+                                    heappush(pq, (f_v, ng_v, nli, ix, iy, 0.0, 0.0))
 
         if found_goal is None:
             return False
 
         chain: list[tuple[str, int, int]] = []
-        cur: tuple[str, int, int] | None = found_goal
-        while cur is not None:
-            chain.append(cur)
-            cur = parent[cur]
+        cur_li, cur_cidx = found_li, found_cidx
+        while True:
+            c_ix, c_iy = divmod(cur_cidx, ny)
+            chain.append((allowed_layers_t[cur_li], c_ix, c_iy))
+            par_sid = parent_arr[cur_li][cur_cidx]
+            if par_sid == -1:
+                break
+            cur_li, cur_cidx = divmod(par_sid, total_cells)
         chain.reverse()
 
         sl, six, siy = chain[0]
@@ -4813,6 +6425,7 @@ class BoardRouter:
                 ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
                 self.node_vecs[(net, layer, round(a[0] * 100), round(a[1] * 100))].append((ux, uy))
                 self.node_vecs[(net, layer, round(b[0] * 100), round(b[1] * 100))].append((-ux, -uy))
+                self._node_vec_nl.add((net, layer))
             self.new_segments.append(
                 {
                     "net": net,
@@ -5867,9 +7480,7 @@ def _run_pathfinder_reroute(
     ripup_rounds = 0
     rr_t0 = time.monotonic()
     prev_max_exp = router.max_expansions_override
-    min_rr_exp = 65000 if (router.has_ultra_fine_pitch and len(router.layers) >= 2) else 12000
-    if router.max_expansions_override is None or router.max_expansions_override < min_rr_exp:
-        router.max_expansions_override = min_rr_exp
+    is_ufp_ml = router.has_ultra_fine_pitch and len(router.layers) >= 2
     hist_step = float((hparams or router.hparams).history_cost_step)
 
     def _ensure_single_cfg(net_name: str) -> dict[str, Any]:
@@ -5935,11 +7546,15 @@ def _run_pathfinder_reroute(
             if not failed_items:
                 break
             congested_rr = len(failed_items) > 4
-            router.max_expansions_override = (
-                15000
-                if congested_rr
-                else max(prev_max_exp or 0, min_rr_exp)
-            )
+            if is_ufp_ml:
+                round_cap = (
+                    (15000, 40000, 80000)[min(rr_round - 1, 2)]
+                    if congested_rr
+                    else (40000, 65000, 80000)[min(rr_round - 1, 2)]
+                )
+                router.max_expansions_override = max(prev_max_exp or 0, round_cap)
+            else:
+                router.max_expansions_override = max(prev_max_exp or 0, 12000)
             victim_cap = 4 if congested_rr else 8
             for x0, y0, x1, y1 in aabbs:
                 for ly in sig_layers:

@@ -98,6 +98,103 @@ def resolve_symbol_file(lib_name: str, search_dirs: list[Path]) -> Path | None:
     return None
 
 
+def _extract_symbol_slice(text: str, sym_name: str) -> str | None:
+    """Slice a single top-level `(symbol "<sym_name>" ...)` block without parsing the whole library file."""
+    needle = f'(symbol "{sym_name}"'
+    pos = 0
+    n_len = len(text)
+    while True:
+        idx = text.find(needle, pos)
+        if idx < 0:
+            return None
+        after = idx + len(needle)
+        if after < n_len and text[after] not in " \t\r\n)":
+            pos = after
+            continue
+        # Only match top-level symbols (preceded solely by whitespace on its line)
+        line_start = text.rfind("\n", 0, idx) + 1
+        prefix = text[line_start:idx]
+        if prefix.strip(" \t"):
+            pos = after
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        i = idx
+        while i < n_len:
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return text[idx : i + 1]
+            i += 1
+        return None
+
+
+class _LazySymLib(dict):
+    """Dict-like symbol table that lazily parses individual `(symbol ...)` blocks on demand."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+        self._text: str | None = None
+        self._fully_parsed = False
+
+    def _ensure_loaded(self, key: Any) -> None:
+        if dict.__contains__(self, key) or self._fully_parsed:
+            return
+        if self._text is None:
+            try:
+                self._text = self.path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                self._fully_parsed = True
+                return
+        sym_name = str(key)
+        raw_slice = _extract_symbol_slice(self._text, sym_name)
+        if raw_slice is not None:
+            try:
+                ast = parse_sexp(raw_slice)
+                if isinstance(ast, list) and len(ast) >= 2 and ast[0] == "symbol":
+                    dict.__setitem__(self, str(ast[1]), ast)
+                    return
+            except ValueError:
+                pass
+        # Fallback: parse full file once for non-quoted/unusual formatting or missing entries
+        self._fully_parsed = True
+        try:
+            root = parse_sexp(self._text)
+        except ValueError:
+            return
+        if isinstance(root, list) and root and root[0] == "kicad_symbol_lib":
+            for child in root[1:]:
+                if isinstance(child, list) and len(child) >= 2 and child[0] == "symbol":
+                    dict.__setitem__(self, str(child[1]), child)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._ensure_loaded(key)
+        return dict.get(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        self._ensure_loaded(key)
+        return dict.__contains__(self, key)
+
+    def __getitem__(self, key: Any) -> Any:
+        self._ensure_loaded(key)
+        return dict.__getitem__(self, key)
+
+
 def _parse_sym_lib_file(
     sym_path: Path,
     file_cache: dict[Path, dict[str, list]] | None = None,
@@ -105,22 +202,10 @@ def _parse_sym_lib_file(
     resolved = sym_path.resolve()
     if file_cache is not None and resolved in file_cache:
         return file_cache[resolved]
-    try:
-        root = parse_sexp(resolved.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, ValueError):
-        mapping: dict[str, list] = {}
-        if file_cache is not None:
-            file_cache[resolved] = mapping
-        return mapping
-
-    mapping = {}
-    if isinstance(root, list) and root and root[0] == "kicad_symbol_lib":
-        for child in root[1:]:
-            if isinstance(child, list) and len(child) >= 2 and child[0] == "symbol":
-                mapping[str(child[1])] = child
+    lazy_map = _LazySymLib(resolved)
     if file_cache is not None:
-        file_cache[resolved] = mapping
-    return mapping
+        file_cache[resolved] = lazy_map
+    return lazy_map
 
 
 def _flatten_extends(

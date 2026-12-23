@@ -928,6 +928,11 @@ class RoutingRules:
                         self._assignments[nname.strip()].add(nc_name)
 
         self._patterns: list[tuple[str, str]] = list(self.pro_data.get("netclass_patterns") or [])
+        self._explicit_cls_cache: dict[str, frozenset[str]] = {}
+        self._pro_field_cache: dict[tuple[str, str], float | None] = {}
+        self._dru_cache: dict[tuple[str, str, str | None], float | None] = {}
+        self._tw_cache: dict[tuple[str, float], float] = {}
+        self._clr_mm_cache: dict[tuple[str, str | None, float], float] = {}
 
     @classmethod
     def from_sources(
@@ -956,23 +961,31 @@ class RoutingRules:
             contract=contract,
         )
 
-    def _explicit_classes(self, net_name: str) -> set[str]:
+    def _explicit_classes(self, net_name: str) -> frozenset[str]:
+        cached = self._explicit_cls_cache.get(net_name)
+        if cached is not None:
+            return cached
         out: set[str] = set()
         if net_name in self._assignments:
             out.update(self._assignments[net_name])
         for pat, nc in self._patterns:
             if fnmatch.fnmatchcase(net_name, pat):
                 out.add(nc)
-        return out
+        res = frozenset(out)
+        self._explicit_cls_cache[net_name] = res
+        return res
 
     def net_classes(self, net_name: str) -> set[str]:
         """Return resolved NetClasses for `net_name`, always including 'Default' / 'DEFAULT'."""
-        classes = self._explicit_classes(net_name)
+        classes = set(self._explicit_classes(net_name))
         classes.add("Default")
         classes.add("DEFAULT")
         return classes
 
     def _pro_class_field(self, net_name: str, field: str) -> float | None:
+        ckey = (net_name, field)
+        if ckey in self._pro_field_cache:
+            return self._pro_field_cache[ckey]
         explicit = self._explicit_classes(net_name)
         explicit_vals: list[float] = []
         for cname in explicit:
@@ -980,14 +993,18 @@ class RoutingRules:
             if cfg and field in cfg:
                 explicit_vals.append(cfg[field])
         if explicit_vals:
-            return max(explicit_vals)
+            res: float | None = max(explicit_vals)
+            self._pro_field_cache[ckey] = res
+            return res
 
         fallback_vals: list[float] = []
         for dname in ("Default", "DEFAULT"):
             cfg = self._classes.get(dname)
             if cfg and field in cfg:
                 fallback_vals.append(cfg[field])
-        return max(fallback_vals) if fallback_vals else None
+        res = max(fallback_vals) if fallback_vals else None
+        self._pro_field_cache[ckey] = res
+        return res
 
     def _dru_constraint_max(
         self,
@@ -995,6 +1012,9 @@ class RoutingRules:
         net_a: str,
         net_b: str | None = None,
     ) -> float | None:
+        ckey = (ctype, net_a, net_b)
+        if ckey in self._dru_cache:
+            return self._dru_cache[ckey]
         classes_a = self.net_classes(net_a)
         classes_b = self.net_classes(net_b) if net_b is not None else None
         vals: list[float] = []
@@ -1035,10 +1055,16 @@ class RoutingRules:
                 val = cbounds.get("opt")
             if val is not None:
                 vals.append(val)
-        return max(vals) if vals else None
+        res = max(vals) if vals else None
+        self._dru_cache[ckey] = res
+        return res
 
     def track_width_mm(self, net_name: str, default: float = 0.25) -> float:
         """Return the minimum required track width (mm) combining DRU and `.kicad_pro` rules."""
+        ckey = (net_name, default)
+        cached = self._tw_cache.get(ckey)
+        if cached is not None:
+            return cached
         cands: list[float] = []
         dru_w = self._dru_constraint_max("track_width", net_name)
         if dru_w is not None:
@@ -1046,10 +1072,16 @@ class RoutingRules:
         pro_w = self._pro_class_field(net_name, "track_width")
         if pro_w is not None:
             cands.append(pro_w)
-        return _rf(max(cands)) if cands else _rf(default)
+        res = _rf(max(cands)) if cands else _rf(default)
+        self._tw_cache[ckey] = res
+        return res
 
     def clearance_mm(self, net_a: str, net_b: str | None = None, default: float = 0.2) -> float:
         """Return the minimum required clearance (mm) between `net_a` and `net_b`."""
+        ckey = (net_a, net_b, default)
+        cached = self._clr_mm_cache.get(ckey)
+        if cached is not None:
+            return cached
         cands: list[float] = []
         dru_c = self._dru_constraint_max("clearance", net_a, net_b)
         if dru_c is not None:
@@ -1061,7 +1093,9 @@ class RoutingRules:
             pro_b = self._pro_class_field(net_b, "clearance")
             if pro_b is not None:
                 cands.append(pro_b)
-        return _rf(max(cands)) if cands else _rf(default)
+        res = _rf(max(cands)) if cands else _rf(default)
+        self._clr_mm_cache[ckey] = res
+        return res
 
     def center_pitch_mm(
         self,
@@ -1147,7 +1181,20 @@ def point_to_segment_dist(
     b: tuple[float, float],
 ) -> float:
     """Return minimum Euclidean distance from point `pt` to segment `(a, b)`."""
-    return _dist_point_to_segment(pt, a, b)
+    px, py = pt
+    ax, ay = a
+    bx, by = b
+    vx = bx - ax
+    vy = by - ay
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * vx + (py - ay) * vy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
 
 
 def _point_on_seg(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float], eps: float = 1e-9) -> bool:
@@ -1319,8 +1366,15 @@ def _board_to_pad_local(
 ) -> tuple[float, float]:
     dx = pt[0] - px
     dy = pt[1] - py
-    if abs(rot_deg % 360.0) <= 1e-9:
+    r = rot_deg % 360.0
+    if r <= 1e-9 or r >= 360.0 - 1e-9:
         return dx, dy
+    if abs(r - 90.0) <= 1e-9:
+        return -dy, dx
+    if abs(r - 180.0) <= 1e-9:
+        return -dx, -dy
+    if abs(r - 270.0) <= 1e-9:
+        return dy, -dx
     rad = math.radians(rot_deg)
     ca, sa = math.cos(rad), math.sin(rad)
     return dx * ca - dy * sa, dx * sa + dy * ca
@@ -1332,15 +1386,45 @@ def _dist_segment_to_aabb(
     hw: float,
     hh: float,
 ) -> float:
+    x1, y1 = lp1
+    x2, y2 = lp2
+    if x1 == x2:
+        dx = (x1 if x1 >= 0.0 else -x1) - hw
+        y_lo, y_hi = (y1, y2) if y1 <= y2 else (y2, y1)
+        if y_lo <= hh and y_hi >= -hh:
+            return 0.0 if dx <= 0.0 else dx
+        dy = (y_lo - hh) if y_lo > hh else (-hh - y_hi)
+        return dy if dx <= 0.0 else math.hypot(dx, dy)
+    if y1 == y2:
+        dy = (y1 if y1 >= 0.0 else -y1) - hh
+        x_lo, x_hi = (x1, x2) if x1 <= x2 else (x2, x1)
+        if x_lo <= hw and x_hi >= -hw:
+            return 0.0 if dy <= 0.0 else dy
+        dx = (x_lo - hw) if x_lo > hw else (-hw - x_hi)
+        return dx if dy <= 0.0 else math.hypot(dx, dy)
     if _segment_intersects_box_liang_barsky(lp1, lp2, -hw, -hh, hw, hh):
         return 0.0
-    d1 = math.hypot(max(0.0, abs(lp1[0]) - hw), max(0.0, abs(lp1[1]) - hh))
-    d2 = math.hypot(max(0.0, abs(lp2[0]) - hw), max(0.0, abs(lp2[1]) - hh))
-    best = min(d1, d2)
-    for corner in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
-        dc = point_to_segment_dist(corner, lp1, lp2)
-        if dc < best:
-            best = dc
+    dx1 = (x1 if x1 >= 0.0 else -x1) - hw
+    dy1 = (y1 if y1 >= 0.0 else -y1) - hh
+    dx2 = (x2 if x2 >= 0.0 else -x2) - hw
+    dy2 = (y2 if y2 >= 0.0 else -y2) - hh
+    d1 = math.hypot(dx1 if dx1 > 0.0 else 0.0, dy1 if dy1 > 0.0 else 0.0)
+    d2 = math.hypot(dx2 if dx2 > 0.0 else 0.0, dy2 if dy2 > 0.0 else 0.0)
+    best = d1 if d1 <= d2 else d2
+    vx = x2 - x1
+    vy = y2 - y1
+    l2 = vx * vx + vy * vy
+    if l2 > 1e-12:
+        inv_l2 = 1.0 / l2
+        for cx, cy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+            t = ((cx - x1) * vx + (cy - y1) * vy) * inv_l2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            dc = math.hypot(cx - (x1 + t * vx), cy - (y1 + t * vy))
+            if dc < best:
+                best = dc
     return best
 
 
@@ -1351,25 +1435,38 @@ def _segment_to_pad_edge_dist(
 ) -> float:
     px = float(pad["x_mm"])
     py = float(pad["y_mm"])
+    is_pt = (p1[0] == p2[0]) and (p1[1] == p2[1])
     if pad.get("is_npth"):
         r_hole = 0.5 * max(
             float(pad.get("drill_mm", 0.0)),
             float(pad.get("size_w_mm", 0.0)),
             float(pad.get("size_h_mm", 0.0)),
         )
-        return point_to_segment_dist((px, py), p1, p2) - r_hole
+        return (math.hypot(p1[0] - px, p1[1] - py) if is_pt else point_to_segment_dist((px, py), p1, p2)) - r_hole
 
     sw = float(pad.get("size_w_mm", 0.0))
     sh = float(pad.get("size_h_mm", 0.0))
     shape = str(pad.get("shape", "")).lower()
     if shape == "circle" or (sw <= 0.0 and sh <= 0.0):
         r_pad = 0.5 * max(sw, sh, float(pad.get("drill_mm", 0.0)))
-        return point_to_segment_dist((px, py), p1, p2) - r_pad
+        return (math.hypot(p1[0] - px, p1[1] - py) if is_pt else point_to_segment_dist((px, py), p1, p2)) - r_pad
 
     rot_deg = float(pad.get("rot_deg", 0.0))
     lp1 = _board_to_pad_local(p1, px, py, rot_deg)
-    lp2 = _board_to_pad_local(p2, px, py, rot_deg)
+    if is_pt:
+        if shape == "oval" and abs(sw - sh) > 1e-6:
+            if sw > sh:
+                half_span = 0.5 * (sw - sh)
+                return point_to_segment_dist(lp1, (-half_span, 0.0), (half_span, 0.0)) - 0.5 * sh
+            half_span = 0.5 * (sh - sw)
+            return point_to_segment_dist(lp1, (0.0, -half_span), (0.0, half_span)) - 0.5 * sw
+        dx_a = abs(lp1[0]) - 0.5 * sw
+        dy_a = abs(lp1[1]) - 0.5 * sh
+        if dx_a <= 0.0 and dy_a <= 0.0:
+            return 0.0
+        return math.hypot(dx_a if dx_a > 0.0 else 0.0, dy_a if dy_a > 0.0 else 0.0)
 
+    lp2 = _board_to_pad_local(p2, px, py, rot_deg)
     if shape == "oval" and abs(sw - sh) > 1e-6:
         if sw > sh:
             half_span = 0.5 * (sw - sh)

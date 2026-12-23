@@ -8,6 +8,7 @@ from typing import Any
 from ._validate_circuits import _parse_cap_uf, validate_circuits
 from ._validate_geometry import validate_geometry
 from ._validate_schema import (
+    _extract_footprint_courtyard,
     _extract_footprint_pads,
     _identify_ep_pads,
     check_ref_identifiers,
@@ -17,6 +18,7 @@ from .footprints import find_footprint_dirs
 from .symbols import find_symbol_dirs
 
 __all__ = [
+    "_extract_footprint_courtyard",
     "_extract_footprint_pads",
     "_identify_ep_pads",
     "_parse_cap_uf",
@@ -83,7 +85,14 @@ def run_deep_validation(
         errors=errors,
         raw_warnings=raw_warnings,
     )
-    validate_geometry(contract, errors, raw_warnings)
+    validate_geometry(
+        contract,
+        errors,
+        raw_warnings,
+        world_pads_by_ref=schema_res.get("world_pads_by_ref"),
+        world_courtyards_by_ref=schema_res.get("world_courtyards_by_ref"),
+        raw_infos=raw_infos,
+    )
     validate_circuits(
         contract,
         schema_res["resolved_comp_pins"],

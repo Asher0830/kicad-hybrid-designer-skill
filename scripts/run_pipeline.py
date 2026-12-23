@@ -27,12 +27,19 @@ if __package__ == "scripts":
     from ._eco import run_forward_eco, write_utf8_no_bom
     from ._kicad_env import detect_drc_refill_flag, find_kicad_python
     from ._pipeline import (
+        VALID_RESUME_STAGES,
+        apply_cached_poses_to_pcb,
         build_fab_pack,
         build_repair_suggestions,
         check_pcb_connectivity,
+        compute_pipeline_hashes,
         evaluate_iron_laws,
+        load_placement_cache,
         parse_drc_report,
         parse_erc_report,
+        save_placement_cache,
+        save_stage_snapshot,
+        try_restore_stage_snapshot,
     )
     from ._routing.astar import detect_exposed_pad, route_pcb_astar
     from ._routing.common import RoutingRules, extract_routing_context, is_item_locked
@@ -50,12 +57,19 @@ else:
     from _eco import run_forward_eco, write_utf8_no_bom
     from _kicad_env import detect_drc_refill_flag, find_kicad_python
     from _pipeline import (
+        VALID_RESUME_STAGES,
+        apply_cached_poses_to_pcb,
         build_fab_pack,
         build_repair_suggestions,
         check_pcb_connectivity,
+        compute_pipeline_hashes,
         evaluate_iron_laws,
+        load_placement_cache,
         parse_drc_report,
         parse_erc_report,
+        save_placement_cache,
+        save_stage_snapshot,
+        try_restore_stage_snapshot,
     )
     from _routing.astar import detect_exposed_pad, route_pcb_astar
     from _routing.common import RoutingRules, extract_routing_context, is_item_locked
@@ -73,6 +87,8 @@ VALID_MODES = (
     "jlcpcb-6l-highspeed",
     "power-motor-emc",
 )
+VALID_PREVIEW_MODES = ("on-pass", "always", "never")
+_TOP_ONLY_PREVIEW_CODES = frozenset({"REOPTIMIZE_PLACEMENT", "PLACEMENT_LOCKED_CONGESTION"})
 
 
 def _infer_fab_mode(contract: dict[str, Any], override_mode: str | None) -> str:
@@ -521,6 +537,17 @@ def _stage_preflight(
         "out_dir": str(out_dir),
         "files": {},
         "stages": {"validate_deep": stage_meta},
+        "stage_timings_s": {
+            "validate_deep": round(time.monotonic() - t0, 3),
+            "fab_rules": 0.0,
+            "project_sync": 0.0,
+            "placement": 0.0,
+            "routing": 0.0,
+            "zone_refill": 0.0,
+            "verification": 0.0,
+            "preview": 0.0,
+            "export": 0.0,
+        },
         "iron_laws": {
             "erc_zero_errors": {"passed": None, "skipped": True, "error_count": 0, "warning_count": 0, "symbol_fallbacks": []},
             "routed_100_percent": {"passed": False, "require_routed": require_routed, "drc_unconnected_count": None, "ast_incomplete_nets": 0, "same_layer_shorts": 0},
@@ -625,8 +652,11 @@ def _stage_place(
     reoptimize_placement: bool,
     placement_mode: str | None,
     seed: int | None,
+    cache_dir: Path | None = None,
+    placement_sha256: str | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Stage 2C: In-process constraint-aware placement optimization."""
+    """Stage 2C: In-process constraint-aware placement optimization with SHA-256 cache."""
     has_movable = any(not c.get("locked", False) for c in eff_contract["components"])
     should_place = has_movable and (
         (not is_existing_pcb and not skip_placement)
@@ -634,12 +664,38 @@ def _stage_place(
     )
     if not should_place:
         reason = "no_unlocked_components" if not has_movable else ("skip_placement" if skip_placement else "eco_preserved_existing_layout")
-        return {"status": "skipped", "reason": reason}
+        return {"status": "skipped", "reason": reason, "cache_hit": False}
 
     place_cfg = eff_contract.get("placement") if isinstance(eff_contract.get("placement"), dict) else {}
     eff_place_mode = placement_mode or place_cfg.get("mode") or ("zero-jumper" if fab_mode == "diy-water-wash" else "balanced")
     eff_seed = seed if seed is not None else int(place_cfg.get("seed", 42))
     place_json = reports_dir / "placement_report.json"
+
+    if use_cache and cache_dir is not None and placement_sha256:
+        cached = load_placement_cache(cache_dir, placement_sha256)
+        if cached is not None:
+            applied = apply_cached_poses_to_pcb(pcb_path, cached["poses"])
+            hit_report = {
+                "pcb": str(pcb_path),
+                "mode": eff_place_mode,
+                "seed": eff_seed,
+                "winner": cached.get("winner"),
+                "cache_hit": True,
+                "cache_sha256": placement_sha256,
+                "applied_count": applied,
+            }
+            write_utf8_no_bom(place_json, json.dumps(hit_report, indent=2) + "\n")
+            return {
+                "status": "passed",
+                "mode": eff_place_mode,
+                "seed": eff_seed,
+                "winner": cached.get("winner"),
+                "deltas_count": int(cached.get("deltas_count", 0)),
+                "cache_hit": True,
+                "cache_sha256": placement_sha256,
+                "report_path": str(place_json),
+            }
+
     place_argv = [
         "--pcb", str(pcb_path),
         "--contract", str(spec_path),
@@ -652,14 +708,20 @@ def _stage_place(
         place_argv.append("--no-backup")
     rc, output = _run_placement_in_process(place_argv)
     if rc != 0:
-        return {"status": "failed", "mode": eff_place_mode, "seed": eff_seed, "error": output}
+        return {"status": "failed", "mode": eff_place_mode, "seed": eff_seed, "error": output, "cache_hit": False}
     p_data = json.loads(place_json.read_text(encoding="utf-8")) if place_json.is_file() else {}
+    if use_cache and cache_dir is not None and placement_sha256:
+        save_placement_cache(
+            cache_dir, placement_sha256, pcb_path=pcb_path, place_report=p_data, mode=str(eff_place_mode), seed=eff_seed
+        )
     return {
         "status": "passed",
         "mode": eff_place_mode,
         "seed": eff_seed,
         "winner": p_data.get("winner"),
         "deltas_count": len(p_data.get("deltas") or []),
+        "cache_hit": False,
+        "cache_sha256": placement_sha256,
         "report_path": str(place_json),
     }
 
@@ -963,52 +1025,50 @@ def _stage_refill_and_recover(
     return _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
 
 
+def _resolve_preview_mode(preview_mode: str | None, skip_preview: bool) -> str:
+    if skip_preview:
+        return "never"
+    eff = (preview_mode or "on-pass").strip().lower()
+    if eff not in VALID_PREVIEW_MODES:
+        raise ValueError(f"Invalid preview_mode {preview_mode!r}; allowed: {', '.join(VALID_PREVIEW_MODES)}")
+    return eff
+
+
 def _stage_preview(
     *,
     pcb_path: Path,
     sch_path: Path,
     reports_dir: Path,
     kicad_cli: str | None,
-    skip_preview: bool,
+    skip_preview: bool = False,
+    preview_mode: str | None = None,
+    all_passed: bool = True,
+    repair_suggestions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Non-fatal visual preview export: top/bottom PCB PNG renders + schematic SVG."""
-    if skip_preview:
-        return {
-            "status": "skipped",
-            "reason": "skip_preview enabled",
-            "pcb_top_png": None,
-            "pcb_bottom_png": None,
-            "sch_svg": None,
-            "warnings": [],
-        }
+    """Non-fatal visual preview export respecting `--preview-mode {on-pass,always,never}`."""
+    eff_mode = _resolve_preview_mode(preview_mode, skip_preview)
+    if eff_mode == "never":
+        return {"status": "skipped", "mode": "never", "reason": "skip_preview enabled", "pcb_top_png": None, "pcb_bottom_png": None, "sch_svg": None, "warnings": []}
+
+    top_only = False
+    if eff_mode == "on-pass" and not all_passed:
+        codes = {str(s.get("code") or "") for s in (repair_suggestions or ())}
+        if codes & _TOP_ONLY_PREVIEW_CODES:
+            top_only = True
+        else:
+            return {"status": "skipped_on_fail", "mode": "on-pass", "reason": "preview_mode=on-pass deferred until all Iron Laws pass", "pcb_top_png": None, "pcb_bottom_png": None, "sch_svg": None, "warnings": []}
+
     if not kicad_cli:
-        return {
-            "status": "skipped_no_kicad_cli",
-            "reason": "kicad-cli unavailable",
-            "pcb_top_png": None,
-            "pcb_bottom_png": None,
-            "sch_svg": None,
-            "warnings": [],
-        }
+        return {"status": "skipped_no_kicad_cli", "mode": eff_mode, "reason": "kicad-cli unavailable", "pcb_top_png": None, "pcb_bottom_png": None, "sch_svg": None, "warnings": []}
 
     top_png = reports_dir / "preview_pcb_top.png"
     bot_png = reports_dir / "preview_pcb_bottom.png"
     sch_svg = reports_dir / "preview_sch.svg"
-    warnings: list[str] = []
-    attempted = 2 + (1 if sch_path.is_file() else 0)
-    succeeded = 0
 
     def _render_side(side: str, out_file: Path) -> tuple[str | None, str | None]:
         out_file.unlink(missing_ok=True)
         proc = _run_subprocess(
-            [
-                kicad_cli, "pcb", "render",
-                "--side", side,
-                "-w", "1600", "-h", "1000",
-                "--background", "opaque",
-                "-o", str(out_file),
-                str(pcb_path),
-            ],
+            [kicad_cli, "pcb", "render", "--side", side, "-w", "1600", "-h", "1000", "--background", "opaque", "-o", str(out_file), str(pcb_path)],
             timeout=90.0,
         )
         if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
@@ -1021,10 +1081,7 @@ def _stage_preview(
             return None, None
         sch_svg.unlink(missing_ok=True)
         with tempfile.TemporaryDirectory(prefix="kicad_sch_svg_") as tmp_dir:
-            proc = _run_subprocess(
-                [kicad_cli, "sch", "export", "svg", "-o", tmp_dir, str(sch_path)],
-                timeout=60.0,
-            )
+            proc = _run_subprocess([kicad_cli, "sch", "export", "svg", "-o", tmp_dir, str(sch_path)], timeout=60.0)
             tmp_root = Path(tmp_dir)
             cand = tmp_root / f"{sch_path.stem}.svg"
             if not cand.is_file():
@@ -1036,6 +1093,11 @@ def _stage_preview(
             detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             return None, f"Schematic SVG export failed: {detail}"
 
+    if top_only:
+        top_out, top_warn = _render_side("top", top_png)
+        return {"status": "diagnostic_top_only" if top_out else "failed", "mode": eff_mode, "pcb_top_png": top_out, "pcb_bottom_png": None, "sch_svg": None, "warnings": [top_warn] if top_warn else []}
+
+    attempted = 2 + (1 if sch_path.is_file() else 0)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         fut_top = pool.submit(_render_side, "top", top_png)
         fut_bot = pool.submit(_render_side, "bottom", bot_png)
@@ -1044,20 +1106,10 @@ def _stage_preview(
         bot_out, bot_warn = fut_bot.result()
         sch_out, sch_warn = fut_sch.result()
 
-    for res_path, warn in ((top_out, top_warn), (bot_out, bot_warn), (sch_out, sch_warn)):
-        if res_path is not None:
-            succeeded += 1
-        if warn:
-            warnings.append(warn)
-
+    warnings = [w for w in (top_warn, bot_warn, sch_warn) if w]
+    succeeded = sum(1 for r in (top_out, bot_out, sch_out) if r is not None)
     status = "passed" if succeeded == attempted else ("partial" if succeeded > 0 else "failed")
-    return {
-        "status": status,
-        "pcb_top_png": top_out,
-        "pcb_bottom_png": bot_out,
-        "sch_svg": sch_out,
-        "warnings": warnings,
-    }
+    return {"status": status, "mode": eff_mode, "pcb_top_png": top_out, "pcb_bottom_png": bot_out, "sch_svg": sch_out, "warnings": warnings}
 
 
 def _stage_export(
@@ -1130,10 +1182,16 @@ def _finalize_pipeline_report(
     preview_stage: dict[str, Any],
     skip_kicad_cli: bool,
     t0: float,
+    stage_timings_s: dict[str, float] | None = None,
+    resume_meta: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     fr_adv = _compute_freerouting_advisory(eff_contract or contract, stages.get("routing"), v_res.get("connectivity"))
     if isinstance(stages.get("routing"), dict):
         stages["routing"]["freerouting_advisory"] = fr_adv
+    timings = {
+        k: round(float((stage_timings_s or {}).get(k, 0.0)), 3)
+        for k in ("validate_deep", "fab_rules", "project_sync", "placement", "routing", "zone_refill", "verification", "preview", "export")
+    }
     payload: dict[str, Any] = {
         "schema_version": "1.0", "project": contract["project"], "project_stem": contract["project_stem"], "mode": fab_mode,
         "spec": str(spec_path), "out_dir": str(out_dir),
@@ -1143,14 +1201,190 @@ def _finalize_pipeline_report(
             "pcb_bottom_png": preview_stage.get("pcb_bottom_png"),
             "sch_svg": preview_stage.get("sch_svg"),
         },
-        "stages": stages, "iron_laws": iron_laws,
+        "stages": stages, "stage_timings_s": timings, "iron_laws": iron_laws,
         "freerouting_advisory": fr_adv,
         "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
     }
+    if resume_meta is not None:
+        payload["resume"] = resume_meta
     write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
     exit_code = 1 if export_errors else (0 if (iron_laws["all_passed"] or (skip_kicad_cli and iron_laws["status"] == "partial_no_kicad")) else 1)
     return exit_code, payload
+
+
+def _prepare_resume_state(
+    resume_from: str | None,
+    *,
+    cache_dir: Path,
+    pcb_path: Path,
+    pro_path: Path,
+    dru_path: Path,
+    hashes: dict[str, str],
+    eff_contract: dict[str, Any],
+) -> tuple[str | None, dict[str, Any]]:
+    if not resume_from:
+        return None, {"requested": None, "active": False}
+    ok, reason, info = try_restore_stage_snapshot(
+        cache_dir, resume_from, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, hashes=hashes, eff_contract=eff_contract
+    )
+    if ok:
+        return resume_from, {"requested": resume_from, "active": True, "reason": reason, **info}
+    return None, {"requested": resume_from, "active": False, "fallback_reason": reason}
+
+
+def _execute_build_stages(
+    *,
+    spec_path: Path, out_dir: Path, sch_path: Path, pcb_path: Path, pro_path: Path, dru_path: Path,
+    reports_dir: Path, cache_dir: Path, eff_contract: dict[str, Any], fab_rules: dict[str, Any], fab_mode: str,
+    hashes: dict[str, str], active_resume: str | None, force_scaffold: bool, preserve_sch: bool,
+    sync_poses: bool, skip_placement: bool, reoptimize_placement: bool, placement_mode: str | None,
+    seed: int | None, use_cache: bool, routing_strategy: str | None, java_exe: str | None, jar_path: str | None,
+    forbid_diff_vias: bool, skip_kicad_cli: bool, footprints_dirs: list[Path] | None, symbols_dirs: list[Path] | None,
+    no_kicad_lib: bool, stages: dict[str, Any], timings: dict[str, float],
+) -> tuple[Path, Path, Path, bool, list[str], dict[str, Any], str | None]:
+    skip_order = ("placement", "routing", "pour", "verify")
+    r_idx = skip_order.index(active_resume) if active_resume in skip_order else -1
+    symbol_fallbacks: list[str] = []
+    is_existing_pcb = pcb_path.is_file() and not force_scaffold
+
+    t_s = time.monotonic()
+    if r_idx >= 0:
+        stages["project_sync"] = {"status": "resumed_skipped", "action": "resume"}
+    else:
+        sync_res = _stage_sync(
+            spec_path=spec_path, pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, eff_contract=eff_contract,
+            fab_rules=fab_rules, force_scaffold=force_scaffold, preserve_sch=preserve_sch, sync_poses=sync_poses,
+            footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib,
+        )
+        sch_path, pro_path, dru_path = sync_res["sch_path"], sync_res["pro_path"], sync_res["dru_path"]
+        is_existing_pcb, symbol_fallbacks = sync_res["is_existing_pcb"], sync_res["symbol_fallbacks"]
+        stages["project_sync"] = sync_res["stage_meta"]
+        save_stage_snapshot(cache_dir, "sync", pcb_path, hashes)
+    timings["project_sync"] = round(time.monotonic() - t_s, 3)
+
+    t_s = time.monotonic()
+    if r_idx >= 1:
+        stages["placement"] = {"status": "resumed_skipped", "cache_hit": True}
+    else:
+        stages["placement"] = _stage_place(
+            spec_path=spec_path, pcb_path=pcb_path, reports_dir=reports_dir, eff_contract=eff_contract, fab_mode=fab_mode,
+            is_existing_pcb=is_existing_pcb, skip_placement=skip_placement, reoptimize_placement=reoptimize_placement,
+            placement_mode=placement_mode, seed=seed, cache_dir=cache_dir, placement_sha256=hashes["placement_sha256"], use_cache=use_cache,
+        )
+        save_stage_snapshot(cache_dir, "placement", pcb_path, hashes)
+    timings["placement"] = round(time.monotonic() - t_s, 3)
+
+    freerouting_skipped = False
+    t_s = time.monotonic()
+    if r_idx >= 2:
+        stages["routing"] = {"status": "resumed_skipped"}
+    else:
+        stages["routing"], freerouting_skipped = _stage_route(
+            spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
+            eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=is_existing_pcb, routing_strategy=routing_strategy,
+            java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
+        )
+        save_stage_snapshot(cache_dir, "routing", pcb_path, hashes)
+    timings["routing"] = round(time.monotonic() - t_s, 3)
+
+    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
+    t_s = time.monotonic()
+    if r_idx >= 3:
+        refill_stage: dict[str, Any] = {"status": "resumed_skipped", "unfilled_after": 0, "drc_refill_flag": None, "ast_unfilled_zones_skipped": False}
+    else:
+        refill_stage = _stage_refill_and_recover(
+            pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, eff_contract=eff_contract, fab_mode=fab_mode,
+            routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, forbid_diff_vias=forbid_diff_vias,
+        )
+        save_stage_snapshot(cache_dir, "pour", pcb_path, hashes)
+    stages["zone_refill"] = refill_stage
+    timings["zone_refill"] = round(time.monotonic() - t_s, 3)
+    return sch_path, pro_path, dru_path, freerouting_skipped, symbol_fallbacks, refill_stage, kicad_cli
+
+
+def _run_post_build_stages(
+    *,
+    contract: dict[str, Any],
+    eff_contract: dict[str, Any],
+    fab_mode: str,
+    spec_path: Path,
+    out_dir: Path,
+    sch_path: Path,
+    pcb_path: Path,
+    pro_path: Path,
+    dru_path: Path,
+    reports_dir: Path,
+    final_report_path: Path,
+    export_dir: Path | None,
+    export_anyway: bool,
+    require_routed: bool,
+    si_strict: bool,
+    forbid_diff_vias: bool,
+    skip_kicad_cli: bool,
+    skip_preview: bool,
+    eff_preview_mode: str,
+    kicad_cli: str | None,
+    freerouting_skipped: bool,
+    symbol_fallbacks: list[dict[str, Any]],
+    refill_stage: dict[str, Any],
+    stages: dict[str, Any],
+    timings: dict[str, float],
+    deep_res: dict[str, Any],
+    resume_meta: dict[str, Any],
+    t0: float,
+) -> tuple[int, dict[str, Any]]:
+    t_s = time.monotonic()
+    v_res = _stage_verify_parallel(
+        pcb_path=pcb_path, sch_path=sch_path, pro_path=pro_path, reports_dir=reports_dir, eff_contract=eff_contract,
+        fab_mode=fab_mode, si_strict=si_strict, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
+        kicad_cli=kicad_cli, drc_refill_flag=refill_stage.get("drc_refill_flag"),
+    )
+    iron_laws = evaluate_iron_laws(
+        erc_report=v_res["erc_report"], drc_report=v_res["drc_report"], connectivity=v_res["connectivity"],
+        diy_errors=v_res["diy_errors"], si_report=v_res["si_report"], require_routed=require_routed,
+        si_strict=v_res["eff_si_strict"], kicad_cli_used=bool(v_res["kicad_cli"]),
+        pcb_only=not sch_path.is_file(), symbol_fallbacks=symbol_fallbacks,
+    )
+    repair_suggestions = build_repair_suggestions(
+        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
+        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
+        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
+        routing_stage=stages["routing"], contract=eff_contract,
+    )
+    stages["verification"] = {
+        "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],
+        "erc_report_path": str(v_res["erc_out"]) if v_res["erc_report"]["present"] else None,
+        "drc_report_path": str(v_res["drc_out"]) if v_res["drc_report"]["present"] else None,
+        "si_audit_path": str(v_res["si_out"]) if v_res["si_out"].is_file() else None,
+    }
+    timings["verification"] = round(time.monotonic() - t_s, 3)
+
+    t_s = time.monotonic()
+    exports_manifest, export_stage, export_errors = _stage_export(
+        export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
+        kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
+        spec_path=spec_path, eff_contract=eff_contract,
+    )
+    if export_stage is not None:
+        stages["export"] = export_stage
+    timings["export"] = round(time.monotonic() - t_s, 3)
+
+    t_s = time.monotonic()
+    preview_stage = _stage_preview(
+        pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, kicad_cli=v_res["kicad_cli"],
+        skip_preview=skip_preview, preview_mode=eff_preview_mode, all_passed=bool(iron_laws["all_passed"]),
+        repair_suggestions=repair_suggestions,
+    )
+    stages["preview"] = preview_stage
+    timings["preview"] = round(time.monotonic() - t_s, 3)
+    return _finalize_pipeline_report(
+        contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
+        pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, final_report_path=final_report_path,
+        stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
+        repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,
+        preview_stage=preview_stage, skip_kicad_cli=skip_kicad_cli, t0=t0, stage_timings_s=timings, resume_meta=resume_meta,
+    )
 
 
 def run_pipeline(
@@ -1175,6 +1409,9 @@ def run_pipeline(
     forbid_diff_vias: bool = False,
     skip_kicad_cli: bool = False,
     skip_preview: bool = False,
+    preview_mode: str | None = None,
+    resume_from: str | None = None,
+    use_cache: bool = True,
     export_dir: Path | None = None,
     export_anyway: bool = False,
     report_path: Path | None = None,
@@ -1184,8 +1421,9 @@ def run_pipeline(
 ) -> tuple[int, dict[str, Any]]:
     """Run the full closed-loop KiCad design pipeline and return `(exit_code, report_dict)`."""
     t0 = time.monotonic()
+    eff_preview_mode = _resolve_preview_mode(preview_mode, skip_preview)
     spec_path, out_dir = spec_path.resolve(), out_dir.resolve()
-    reports_dir = out_dir / "reports"
+    reports_dir, cache_dir = out_dir / "reports", out_dir / ".cache"
     reports_dir.mkdir(parents=True, exist_ok=True)
     final_report_path = report_path.resolve() if report_path else (reports_dir / "pipeline_report.json")
 
@@ -1194,78 +1432,52 @@ def run_pipeline(
     eff_contract = _effective_contract_for_fab(contract, fab_mode)
     stem = contract["project_stem"]
     sch_path, pcb_path = out_dir / f"{stem}.kicad_sch", out_dir / f"{stem}.kicad_pcb"
+    pro_path, dru_path = pcb_path.with_suffix(".kicad_pro"), pcb_path.with_suffix(".kicad_dru")
     stages: dict[str, Any] = {}
+    timings: dict[str, float] = {}
+
+    t_s = time.monotonic()
     pre_stage, deep_res, fail_payload = _stage_preflight(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
         final_report_path=final_report_path, skip_deep_validate=skip_deep_validate, strict_validate=strict_validate,
         require_routed=require_routed, si_strict=si_strict, footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, t0=t0,
     )
+    timings["validate_deep"] = round(time.monotonic() - t_s, 3)
     stages["validate_deep"] = pre_stage
     if fail_payload is not None:
         return 1, fail_payload
+
+    t_s = time.monotonic()
     fab_rules, stages["fab_rules"] = _stage_rules(eff_contract)
-    sync_res = _stage_sync(
-        spec_path=spec_path, pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, eff_contract=eff_contract,
-        fab_rules=fab_rules, force_scaffold=force_scaffold, preserve_sch=preserve_sch, sync_poses=sync_poses,
-        footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib,
+    timings["fab_rules"] = round(time.monotonic() - t_s, 3)
+
+    eff_preserve_sch = bool(preserve_sch or str(eff_contract.get("source_of_truth") or "").lower() == "schematic")
+    hashes = compute_pipeline_hashes(
+        eff_contract, fab_mode=fab_mode, placement_mode=placement_mode, seed=seed,
+        routing_strategy=routing_strategy, forbid_diff_vias=forbid_diff_vias,
+        no_kicad_lib=no_kicad_lib, preserve_sch=eff_preserve_sch,
     )
-    sch_path, pro_path, dru_path = sync_res["sch_path"], sync_res["pro_path"], sync_res["dru_path"]
-    stages["project_sync"] = sync_res["stage_meta"]
-    stages["placement"] = _stage_place(
-        spec_path=spec_path, pcb_path=pcb_path, reports_dir=reports_dir, eff_contract=eff_contract, fab_mode=fab_mode,
-        is_existing_pcb=sync_res["is_existing_pcb"], skip_placement=skip_placement, reoptimize_placement=reoptimize_placement, placement_mode=placement_mode, seed=seed,
+    active_resume, resume_meta = _prepare_resume_state(
+        None if force_scaffold else resume_from, cache_dir=cache_dir, pcb_path=pcb_path,
+        pro_path=pro_path, dru_path=dru_path, hashes=hashes, eff_contract=eff_contract,
     )
-    stages["routing"], freerouting_skipped = _stage_route(
-        spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir, eff_contract=eff_contract,
-        fab_mode=fab_mode, is_existing_pcb=sync_res["is_existing_pcb"], routing_strategy=routing_strategy, java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
+    sch_path, pro_path, dru_path, freerouting_skipped, symbol_fallbacks, refill_stage, kicad_cli = _execute_build_stages(
+        spec_path=spec_path, out_dir=out_dir, sch_path=sch_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path,
+        reports_dir=reports_dir, cache_dir=cache_dir, eff_contract=eff_contract, fab_rules=fab_rules, fab_mode=fab_mode,
+        hashes=hashes, active_resume=active_resume, force_scaffold=force_scaffold, preserve_sch=preserve_sch,
+        sync_poses=sync_poses, skip_placement=skip_placement, reoptimize_placement=reoptimize_placement,
+        placement_mode=placement_mode, seed=seed, use_cache=use_cache, routing_strategy=routing_strategy,
+        java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
+        footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, stages=stages, timings=timings,
     )
-    kicad_cli = None if skip_kicad_cli else kicad_gate.find_kicad_cli()
-    refill_stage = _stage_refill_and_recover(
-        pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, eff_contract=eff_contract, fab_mode=fab_mode,
-        routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, forbid_diff_vias=forbid_diff_vias,
-    )
-    stages["zone_refill"] = refill_stage
-    v_res = _stage_verify_parallel(
-        pcb_path=pcb_path, sch_path=sch_path, pro_path=pro_path, reports_dir=reports_dir, eff_contract=eff_contract,
-        fab_mode=fab_mode, si_strict=si_strict, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
-        kicad_cli=kicad_cli, drc_refill_flag=refill_stage.get("drc_refill_flag"),
-    )
-    iron_laws = evaluate_iron_laws(
-        erc_report=v_res["erc_report"], drc_report=v_res["drc_report"], connectivity=v_res["connectivity"],
-        diy_errors=v_res["diy_errors"], si_report=v_res["si_report"], require_routed=require_routed,
-        si_strict=v_res["eff_si_strict"], kicad_cli_used=bool(v_res["kicad_cli"]),
-        pcb_only=not sch_path.is_file(), symbol_fallbacks=sync_res["symbol_fallbacks"],
-    )
-    repair_suggestions = build_repair_suggestions(
-        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
-        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
-        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
-        routing_stage=stages["routing"], contract=eff_contract,
-    )
-    stages["verification"] = {
-        "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],
-        "erc_report_path": str(v_res["erc_out"]) if v_res["erc_report"]["present"] else None,
-        "drc_report_path": str(v_res["drc_out"]) if v_res["drc_report"]["present"] else None,
-        "si_audit_path": str(v_res["si_out"]) if v_res["si_out"].is_file() else None,
-    }
-    exports_manifest, export_stage, export_errors = _stage_export(
-        export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
-        kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
-        spec_path=spec_path, eff_contract=eff_contract,
-    )
-    if export_stage is not None:
-        stages["export"] = export_stage
-    preview_stage = _stage_preview(
-        pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir,
-        kicad_cli=v_res["kicad_cli"], skip_preview=skip_preview,
-    )
-    stages["preview"] = preview_stage
-    return _finalize_pipeline_report(
-        contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
-        pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, final_report_path=final_report_path,
-        stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
-        repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,
-        preview_stage=preview_stage, skip_kicad_cli=skip_kicad_cli, t0=t0,
+    return _run_post_build_stages(
+        contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
+        sch_path=sch_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
+        final_report_path=final_report_path, export_dir=export_dir, export_anyway=export_anyway,
+        require_routed=require_routed, si_strict=si_strict, forbid_diff_vias=forbid_diff_vias,
+        skip_kicad_cli=skip_kicad_cli, skip_preview=skip_preview, eff_preview_mode=eff_preview_mode,
+        kicad_cli=kicad_cli, freerouting_skipped=freerouting_skipped, symbol_fallbacks=symbol_fallbacks,
+        refill_stage=refill_stage, stages=stages, timings=timings, deep_res=deep_res, resume_meta=resume_meta, t0=t0,
     )
 
 
@@ -1285,6 +1497,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reoptimize-placement", action="store_true", help="Re-run optimize_placement.py even in ECO mode")
     parser.add_argument("--placement-mode", choices=["balanced", "zero-jumper", "compact"], default=None)
     parser.add_argument("--seed", type=int, default=None, help="Deterministic placement PRNG seed")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass Placement SHA-256 cache")
+    parser.add_argument(
+        "--resume-from",
+        choices=VALID_RESUME_STAGES,
+        default=None,
+        help="Resume pipeline from cached stage snapshot (falls back safely if upstream hashes changed)",
+    )
     parser.add_argument(
         "--routing-strategy",
         choices=["auto", "astar", "corridor", "freerouting", "hybrid", "skip"],
@@ -1297,7 +1516,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--si-strict", action="store_true", help="Fail Iron Law #4 on any unwaived SI/EMC warning")
     parser.add_argument("--forbid-diff-vias", action="store_true", help="Enable SI-006 diff-pair via check")
     parser.add_argument("--skip-kicad-cli", action="store_true", help="Run offline AST/SI checks only without calling kicad-cli")
-    parser.add_argument("--skip-preview", action="store_true", help="Skip automatic top/bottom PCB PNG and schematic SVG preview renders")
+    parser.add_argument(
+        "--preview-mode",
+        choices=VALID_PREVIEW_MODES,
+        default=None,
+        help="Preview render mode: on-pass (default), always, or never",
+    )
+    parser.add_argument("--skip-preview", action="store_true", help="Equivalent to --preview-mode never")
     parser.add_argument("--export-dir", default=None, help="Optional directory for lightweight JLCPCB or DIY fab pack")
     parser.add_argument("--export-anyway", action="store_true", help="Export fab pack even if Iron Laws did not all pass")
     parser.add_argument("--report", default=None, help="Optional path for pipeline_report.json (default <out-dir>/reports/pipeline_report.json)")
@@ -1339,6 +1564,9 @@ def main(argv: list[str] | None = None) -> int:
             forbid_diff_vias=bool(args.forbid_diff_vias),
             skip_kicad_cli=bool(args.skip_kicad_cli),
             skip_preview=bool(args.skip_preview),
+            preview_mode=args.preview_mode,
+            resume_from=args.resume_from,
+            use_cache=not bool(args.no_cache),
             export_dir=Path(args.export_dir) if args.export_dir else None,
             export_anyway=bool(args.export_anyway),
             report_path=Path(args.report) if args.report else None,

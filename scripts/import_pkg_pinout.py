@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fnmatch
 import json
 import math
 import os
@@ -587,10 +588,227 @@ def import_pkg_to_kicad_sym(
     }
 
 
+def _load_io_map_csv(path: Path) -> dict[str, str]:
+    """Load optional ball->net CSV override map (empty/NC forces no-connect)."""
+    text = _read_pkg_text(path)
+    out: dict[str, str] = {}
+    reader = csv.reader(text.splitlines())
+    first_data = True
+    for raw_row in reader:
+        row = [c.strip() for c in raw_row]
+        if not row or not row[0] or row[0].startswith("#"):
+            continue
+        ball_raw = row[0]
+        net_raw = row[1] if len(row) >= 2 else ""
+        if first_data and ball_raw.lower() in {"ball", "pin", "pad"} and net_raw.lower() in {
+            "net",
+            "net_name",
+            "signal",
+            "name",
+            "",
+        }:
+            first_data = False
+            continue
+        first_data = False
+        out[ball_raw.upper()] = net_raw
+    return out
+
+
+def _load_power_map_json(path: Path) -> dict[str, str]:
+    """Load optional JSON power-rail override map (exact, canonical group, or wildcard)."""
+    raw = json.loads(_read_pkg_text(path))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Power map JSON '{path}' must be an object mapping group/pin names to net names")
+    out: dict[str, str] = {}
+    for key, val in raw.items():
+        k = str(key).strip().upper()
+        v = str(val).strip() if val is not None else ""
+        if k and v:
+            out[k] = v
+    return out
+
+
+def _canonical_power_group(pin_name: str) -> str:
+    up = pin_name.strip().upper()
+    if up == "GND" or up.startswith("GNDADC"):
+        return "GND"
+    m_vcco = _VCCO_BANK_RE.match(up)
+    if m_vcco:
+        return f"VCCO_{m_vcco.group(1)}"
+    for pfx in _MGT_POWER_PREFIXES:
+        if up.startswith(pfx):
+            return pfx
+    for pfx in ("VCCINT", "VCCBRAM", "VCCAUX", "VCCADC", "VCCBATT", "VBATT"):
+        if up.startswith(pfx):
+            return pfx
+    return up
+
+
+def _resolve_default_power_rail(pin_name: str, power_map: dict[str, str] | None = None) -> str:
+    """Resolve default power rail net name for a power_in pin, applying optional overrides."""
+    up = pin_name.strip().upper()
+    canon = _canonical_power_group(up)
+    if power_map:
+        if up in power_map:
+            return power_map[up]
+        if canon in power_map:
+            return power_map[canon]
+        for pat, rail in power_map.items():
+            if any(ch in pat for ch in ("*", "?", "[")):
+                if fnmatch.fnmatchcase(up, pat) or fnmatch.fnmatchcase(canon, pat):
+                    return rail
+    return canon
+
+
+def _extract_diff_pair_hints(pins: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Pair differential I/O pins by (bank, pair index) using AMD/Xilinx IO_L<n>[PN] naming."""
+    pairs: dict[tuple[str, int], dict[str, tuple[str, str]]] = {}
+    for rec in pins:
+        name = rec["pin_name"].strip()
+        m = _DIFF_PAIR_RE.match(name.upper())
+        if not m:
+            continue
+        pidx = int(m.group(1))
+        pol = m.group(2).upper()
+        bank = str(rec.get("bank", "NA")).strip()
+        pairs.setdefault((bank, pidx), {})[pol] = (rec["pin"], name)
+
+    hints: list[dict[str, str]] = []
+    for (bank, pidx), sides in sorted(
+        pairs.items(),
+        key=lambda item: (0 if item[0][0].isdigit() else 1, int(item[0][0]) if item[0][0].isdigit() else 9999, item[0][1]),
+    ):
+        if "P" in sides and "N" in sides:
+            hints.append(
+                {
+                    "bank": bank,
+                    "pair": f"IO_L{pidx}",
+                    "p_ball": sides["P"][0],
+                    "p_name": sides["P"][1],
+                    "n_ball": sides["N"][0],
+                    "n_name": sides["N"][1],
+                }
+            )
+    return hints
+
+
+def build_contract_component_stub(
+    parsed: dict[str, Any],
+    *,
+    ref: str = "U1",
+    value: str | None = None,
+    lib_id: str | None = None,
+    footprint: str = "",
+    io_map: dict[str, str] | None = None,
+    power_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a Contract v2 component stub JSON object from parsed *pkg.txt data."""
+    dev_pkg = str(parsed["device_package"]).strip()
+    eff_value = (value or dev_pkg).strip()
+    eff_lib_id = (lib_id or f"FPGA:{dev_pkg}").strip()
+    io_norm = {k.strip().upper(): v.strip() for k, v in (io_map or {}).items()}
+    pwr_norm = {k.strip().upper(): v.strip() for k, v in (power_map or {}).items() if v and str(v).strip()}
+
+    pins_out: dict[str, str] = {}
+    nc_out: list[str] = []
+    power_groups: dict[str, list[str]] = {}
+    sorted_pins = sorted(parsed["pins"], key=_ball_sort_key)
+
+    for rec in sorted_pins:
+        ball = rec["pin"].strip()
+        ball_up = ball.upper()
+        etype = classify_pin_electrical_type(
+            rec["pin_name"], rec.get("io_type", "NA"), rec.get("no_connect", "NA")
+        )
+        if ball_up in io_norm:
+            net_override = io_norm[ball_up]
+            if not net_override or net_override.upper() == "NC":
+                nc_out.append(ball)
+            else:
+                pins_out[ball] = net_override
+        elif etype == "power_in":
+            rail = _resolve_default_power_rail(rec["pin_name"], pwr_norm)
+            pins_out[ball] = rail
+            power_groups.setdefault(rail, []).append(ball)
+        else:
+            nc_out.append(ball)
+
+    return {
+        "ref": ref.strip() or "U1",
+        "value": eff_value,
+        "lib_id": eff_lib_id,
+        "footprint": footprint,
+        "x_mm": 0.0,
+        "y_mm": 0.0,
+        "rot_deg": 0.0,
+        "layer": "F.Cu",
+        "locked": True,
+        "pins": pins_out,
+        "nc": nc_out,
+        "power_groups": {k: power_groups[k] for k in sorted(power_groups)},
+        "diff_pair_hints": _extract_diff_pair_hints(sorted_pins),
+    }
+
+
+def emit_pkg_contract_stub(
+    pkg_path: Path,
+    out_stub_path: Path,
+    *,
+    ref: str = "U1",
+    value: str | None = None,
+    lib_id: str | None = None,
+    symbol_name: str | None = None,
+    footprint: str = "",
+    io_map_path: Path | None = None,
+    power_map_path: Path | None = None,
+) -> dict[str, Any]:
+    """Parse `*pkg.txt` and write a Contract v2 component stub JSON file."""
+    parsed = parse_xilinx_pkg_txt(pkg_path)
+    sym_name = (symbol_name or parsed["device_package"]).strip()
+    io_map = _load_io_map_csv(io_map_path) if io_map_path is not None else None
+    power_map = _load_power_map_json(power_map_path) if power_map_path is not None else None
+    stub = build_contract_component_stub(
+        parsed,
+        ref=ref,
+        value=value or sym_name,
+        lib_id=lib_id or f"FPGA:{sym_name}",
+        footprint=footprint,
+        io_map=io_map,
+        power_map=power_map,
+    )
+    _write_utf8_no_bom(out_stub_path, json.dumps(stub, indent=2) + "\n")
+    return {
+        "pkg_path": str(pkg_path),
+        "stub_path": str(out_stub_path),
+        "device_package": parsed["device_package"],
+        "symbol_name": sym_name,
+        "ref": stub["ref"],
+        "pin_count": len(parsed["pins"]),
+        "connected_count": len(stub["pins"]),
+        "nc_count": len(stub["nc"]),
+        "power_group_counts": {k: len(v) for k, v in stub["power_groups"].items()},
+        "diff_pair_hint_count": len(stub["diff_pair_hints"]),
+        "stub": stub,
+    }
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Import AMD/Xilinx *pkg.txt pinout to multi-unit .kicad_sym")
+    ap = argparse.ArgumentParser(
+        description="Import AMD/Xilinx *pkg.txt pinout to multi-unit .kicad_sym and/or Contract v2 stub JSON"
+    )
     ap.add_argument("--pkg", type=Path, required=True, help="Path to AMD/Xilinx *pkg.txt pinout file")
-    ap.add_argument("--out", type=Path, required=True, help="Output .kicad_sym library path")
+    ap.add_argument("--out", type=Path, default=None, help="Output .kicad_sym library path")
+    ap.add_argument(
+        "--emit-contract-stub",
+        type=Path,
+        default=None,
+        help="Output Contract v2 component stub JSON path",
+    )
+    ap.add_argument("--ref", type=str, default="U1", help="Component reference for --emit-contract-stub (default: U1)")
+    ap.add_argument("--value", type=str, default=None, help="Component value for --emit-contract-stub")
+    ap.add_argument("--lib-id", type=str, default=None, help="Component lib_id for --emit-contract-stub")
+    ap.add_argument("--io-map", type=Path, default=None, help="Optional CSV (ball,net_name) overrides for stub")
+    ap.add_argument("--power-map", type=Path, default=None, help="Optional JSON power-rail override map for stub")
     ap.add_argument("--symbol-name", type=str, default=None, help="Symbol name (defaults to Device/Package header)")
     ap.add_argument("--footprint", type=str, default="", help="Default Footprint property string")
     ap.add_argument("--datasheet", type=str, default="", help="Default Datasheet URL or reference")
@@ -600,22 +818,63 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_arg_parser().parse_args(argv)
-    summary = import_pkg_to_kicad_sym(
-        args.pkg,
-        args.out,
-        symbol_name=args.symbol_name,
-        footprint=args.footprint,
-        datasheet=args.datasheet,
-        max_gnd_per_unit=args.max_gnd_per_unit,
-    )
-    if args.json:
-        print(json.dumps(summary, indent=2))
-    else:
-        print(
-            f"Generated {summary['out_path']} ({summary['symbol_name']}: "
-            f"{summary['pin_count']} pins across {summary['unit_count']} units)"
+    ap = _build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.out is None and args.emit_contract_stub is None:
+        ap.error("At least one of --out or --emit-contract-stub is required")
+
+    sym_summary: dict[str, Any] | None = None
+    stub_summary: dict[str, Any] | None = None
+    if args.out is not None:
+        sym_summary = import_pkg_to_kicad_sym(
+            args.pkg,
+            args.out,
+            symbol_name=args.symbol_name,
+            footprint=args.footprint,
+            datasheet=args.datasheet,
+            max_gnd_per_unit=args.max_gnd_per_unit,
         )
+    if args.emit_contract_stub is not None:
+        eff_sym_name = (
+            sym_summary["symbol_name"]
+            if sym_summary is not None
+            else args.symbol_name
+        )
+        eff_lib_id = args.lib_id
+        if eff_lib_id is None and args.out is not None and sym_summary is not None:
+            eff_lib_id = f"{args.out.stem}:{sym_summary['symbol_name']}"
+        stub_summary = emit_pkg_contract_stub(
+            args.pkg,
+            args.emit_contract_stub,
+            ref=args.ref,
+            value=args.value,
+            lib_id=eff_lib_id,
+            symbol_name=eff_sym_name,
+            footprint=args.footprint,
+            io_map_path=args.io_map,
+            power_map_path=args.power_map,
+        )
+
+    if args.json:
+        if sym_summary is not None and stub_summary is not None:
+            payload = {**sym_summary, "contract_stub": {k: v for k, v in stub_summary.items() if k != "stub"}}
+        elif sym_summary is not None:
+            payload = sym_summary
+        else:
+            payload = {k: v for k, v in (stub_summary or {}).items() if k != "stub"}
+        print(json.dumps(payload, indent=2))
+    else:
+        if sym_summary is not None:
+            print(
+                f"Generated {sym_summary['out_path']} ({sym_summary['symbol_name']}: "
+                f"{sym_summary['pin_count']} pins across {sym_summary['unit_count']} units)"
+            )
+        if stub_summary is not None:
+            print(
+                f"Generated contract stub {stub_summary['stub_path']} ({stub_summary['ref']}: "
+                f"{stub_summary['connected_count']} mapped, {stub_summary['nc_count']} nc, "
+                f"{stub_summary['diff_pair_hint_count']} diff-pair hints)"
+            )
     return 0
 
 

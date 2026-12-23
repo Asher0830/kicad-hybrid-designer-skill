@@ -407,10 +407,13 @@ def build_repair_suggestions(
                     "priority": "high",
                     "source": "deep_validate",
                     "code": str(err.get("rule_id") or "VAL-ERR"),
-                    "at_mm": None,
-                    "target": str(err.get("ref") or ""),
+                    "at_mm": err.get("at_mm"),
+                    "target": str(err.get("target") or err.get("ref") or ""),
                     "message": str(err.get("message") or ""),
-                    "suggested_action": "Fix component pins, footprint pad mapping, or DIY package size in design.json.",
+                    "suggested_action": str(
+                        err.get("suggested_action")
+                        or "Fix component pins, footprint pad mapping, geometry preflight error, or DIY package size in design.json."
+                    ),
                 }
             )
 
