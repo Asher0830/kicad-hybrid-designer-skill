@@ -23,7 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
-    from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting
+    from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting, validate_gerbers
     from ._eco import run_forward_eco, write_utf8_no_bom
     from ._kicad_env import detect_drc_refill_flag, find_kicad_python
     from ._pipeline import (
@@ -31,6 +31,7 @@ if __package__ == "scripts":
         apply_cached_poses_to_pcb,
         build_fab_pack,
         build_repair_suggestions,
+        build_review_bundle,
         check_pcb_connectivity,
         compute_pipeline_hashes,
         evaluate_iron_laws,
@@ -42,6 +43,7 @@ if __package__ == "scripts":
         try_restore_stage_snapshot,
     )
     from ._routing.astar import detect_exposed_pad, route_pcb_astar
+    from ._routing.auto_island import generate_auto_islands
     from ._routing.common import RoutingRules, extract_routing_context, is_item_locked
     from ._routing.corridor import route_corridors_on_ast
     from ._routing.polish import polish_pcb_ast
@@ -54,6 +56,7 @@ else:
     import kicad_gate
     import optimize_placement
     import route_freerouting
+    import validate_gerbers
     from _eco import run_forward_eco, write_utf8_no_bom
     from _kicad_env import detect_drc_refill_flag, find_kicad_python
     from _pipeline import (
@@ -61,6 +64,7 @@ else:
         apply_cached_poses_to_pcb,
         build_fab_pack,
         build_repair_suggestions,
+        build_review_bundle,
         check_pcb_connectivity,
         compute_pipeline_hashes,
         evaluate_iron_laws,
@@ -72,6 +76,7 @@ else:
         try_restore_stage_snapshot,
     )
     from _routing.astar import detect_exposed_pad, route_pcb_astar
+    from _routing.auto_island import generate_auto_islands
     from _routing.common import RoutingRules, extract_routing_context, is_item_locked
     from _routing.corridor import route_corridors_on_ast
     from _routing.polish import polish_pcb_ast
@@ -591,6 +596,7 @@ def _stage_sync(
     footprints_dirs: list[Path] | None,
     symbols_dirs: list[Path] | None,
     no_kicad_lib: bool,
+    sch_multipage: bool | str | None = None,
 ) -> dict[str, Any]:
     """Stage 2A/2B: Resolve --preserve-sch and run fresh scaffold or Forward ECO."""
     eff_preserve_sch = bool(preserve_sch or str(eff_contract.get("source_of_truth") or "").lower() == "schematic")
@@ -607,11 +613,14 @@ def _stage_sync(
         scaffold_meta: dict[str, Any] = {}
         scaffold_from_contract(
             spec_path, out_sch=sch_path, out_pcb=pcb_path, footprints_dirs=footprints_dirs,
-            symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, preserve_sch=eff_preserve_sch, meta_out=scaffold_meta,
+            symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, preserve_sch=eff_preserve_sch,
+            sch_multipage=sch_multipage, meta_out=scaffold_meta,
         )
         symbol_fallbacks = list(scaffold_meta.get("symbol_fallbacks") or [])
         pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
         stage_meta = {"status": "passed", "action": "scaffold", "symbol_fallbacks": symbol_fallbacks}
+        if scaffold_meta.get("sub_sheets"):
+            stage_meta["sub_sheets"] = list(scaffold_meta["sub_sheets"])
     else:
         eco_diff = run_forward_eco(
             spec_path, pcb_path, sch_path=sch_path if sch_path.is_file() else None, preserve_sch=eff_preserve_sch,
@@ -987,8 +996,17 @@ def _stage_refill_and_recover(
     skip_kicad_cli: bool,
     forbid_diff_vias: bool,
 ) -> dict[str, Any]:
-    """Run Stage 3.5 zone refill and bridge any plane nets left split into isolated copper islands."""
+    """Run Stage 3.5 auto_island generation, zone refill, and split-plane recovery."""
+    ai_res: dict[str, Any] | None = None
+    if any(bool(p.get("auto_island")) for p in (eff_contract.get("pours") or ())):
+        pcb_root_ai = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        ai_res = generate_auto_islands(pcb_root_ai, eff_contract)
+        if ai_res.get("islands"):
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root_ai) + "\n")
+        routing_stage["auto_island"] = ai_res
     refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli)
+    if ai_res is not None:
+        refill_stage["auto_island"] = ai_res
     astar_res = routing_stage.get("astar")
     plane_nets = set(astar_res.get("plane_nets_via_only") or ()) if isinstance(astar_res, dict) else set()
     if not plane_nets or refill_stage.get("unfilled_after", 1) != 0 or refill_stage.get("ast_unfilled_zones_skipped"):
@@ -1022,7 +1040,10 @@ def _stage_refill_and_recover(
     )
     write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
     routing_stage["plane_island_recovery"] = {"recovered_nets": split_nets, "astar_recovery": rec_res}
-    return _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
+    final_refill = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
+    if ai_res is not None:
+        final_refill["auto_island"] = ai_res
+    return final_refill
 
 
 def _resolve_preview_mode(preview_mode: str | None, skip_preview: bool) -> str:
@@ -1144,12 +1165,19 @@ def _stage_export(
             spec_path=spec_path,
             out_pack_info=pack_info,
         )
+        gerber_val: dict[str, Any] | None = None
+        if (export_dir / "gerbers").is_dir() or (export_dir / "gerbers_and_drill.zip").is_file():
+            gerber_val = validate_gerbers.validate_gerbers(export_dir, contract=eff_contract)
+            write_utf8_no_bom(export_dir / "gerber_validation.json", json.dumps(gerber_val, indent=2) + "\n")
+            if not gerber_val["passed"]:
+                export_errors = [*export_errors, *(f"GERBER: {e}" for e in gerber_val["errors"])]
         manifest = {
             "export_dir": str(export_dir),
             "kicad_cli_used": True,
             "errors": export_errors,
             "files": sorted(str(p.relative_to(export_dir)) for p in export_dir.rglob("*") if p.is_file()),
             "fab_pack": pack_info or None,
+            "gerber_validation": gerber_val,
         }
         return manifest, {"status": "failed" if export_errors else "passed", **manifest}, export_errors
     pack_info = build_fab_pack(
@@ -1184,6 +1212,7 @@ def _finalize_pipeline_report(
     t0: float,
     stage_timings_s: dict[str, float] | None = None,
     resume_meta: dict[str, Any] | None = None,
+    export_review_bundle: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     fr_adv = _compute_freerouting_advisory(eff_contract or contract, stages.get("routing"), v_res.get("connectivity"))
     if isinstance(stages.get("routing"), dict):
@@ -1192,20 +1221,40 @@ def _finalize_pipeline_report(
         k: round(float((stage_timings_s or {}).get(k, 0.0)), 3)
         for k in ("validate_deep", "fab_rules", "project_sync", "placement", "routing", "zone_refill", "verification", "preview", "export")
     }
+    elapsed = round(time.monotonic() - t0, 3)
+    files_map: dict[str, Any] = {
+        "sch": str(sch_path) if sch_path.is_file() else None,
+        "pcb": str(pcb_path),
+        "pro": str(pro_path),
+        "dru": str(dru_path),
+    }
+    previews_map = {
+        "pcb_top_png": preview_stage.get("pcb_top_png"),
+        "pcb_bottom_png": preview_stage.get("pcb_bottom_png"),
+        "sch_svg": preview_stage.get("sch_svg"),
+    }
     payload: dict[str, Any] = {
         "schema_version": "1.0", "project": contract["project"], "project_stem": contract["project_stem"], "mode": fab_mode,
         "spec": str(spec_path), "out_dir": str(out_dir),
-        "files": {"sch": str(sch_path) if sch_path.is_file() else None, "pcb": str(pcb_path), "pro": str(pro_path), "dru": str(dru_path)},
-        "previews": {
-            "pcb_top_png": preview_stage.get("pcb_top_png"),
-            "pcb_bottom_png": preview_stage.get("pcb_bottom_png"),
-            "sch_svg": preview_stage.get("sch_svg"),
-        },
+        "files": files_map,
+        "previews": previews_map,
         "stages": stages, "stage_timings_s": timings, "iron_laws": iron_laws,
         "freerouting_advisory": fr_adv,
         "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
-        "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": round(time.monotonic() - t0, 3),
+        "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": elapsed,
     }
+    if export_review_bundle:
+        rb_path = out_dir / "reports" / "review_bundle.json"
+        bundle = build_review_bundle(
+            contract=contract, eff_contract=eff_contract or contract, fab_mode=fab_mode,
+            files=files_map, previews=previews_map, stages=stages, iron_laws=iron_laws,
+            connectivity=v_res.get("connectivity"), si_report=v_res.get("si_report"),
+            exports_manifest=exports_manifest, repair_suggestions=repair_suggestions,
+            stage_timings_s=timings, elapsed_sec=elapsed,
+        )
+        write_utf8_no_bom(rb_path, json.dumps(bundle, indent=2) + "\n")
+        files_map["review_bundle"] = str(rb_path)
+        payload["review_bundle_path"] = str(rb_path)
     if resume_meta is not None:
         payload["resume"] = resume_meta
     write_utf8_no_bom(final_report_path, json.dumps(payload, indent=2) + "\n")
@@ -1242,6 +1291,7 @@ def _execute_build_stages(
     seed: int | None, use_cache: bool, routing_strategy: str | None, java_exe: str | None, jar_path: str | None,
     forbid_diff_vias: bool, skip_kicad_cli: bool, footprints_dirs: list[Path] | None, symbols_dirs: list[Path] | None,
     no_kicad_lib: bool, stages: dict[str, Any], timings: dict[str, float],
+    sch_multipage: bool | str | None = None,
 ) -> tuple[Path, Path, Path, bool, list[str], dict[str, Any], str | None]:
     skip_order = ("placement", "routing", "pour", "verify")
     r_idx = skip_order.index(active_resume) if active_resume in skip_order else -1
@@ -1256,6 +1306,7 @@ def _execute_build_stages(
             spec_path=spec_path, pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, eff_contract=eff_contract,
             fab_rules=fab_rules, force_scaffold=force_scaffold, preserve_sch=preserve_sch, sync_poses=sync_poses,
             footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib,
+            sch_multipage=sch_multipage,
         )
         sch_path, pro_path, dru_path = sync_res["sch_path"], sync_res["pro_path"], sync_res["dru_path"]
         is_existing_pcb, symbol_fallbacks = sync_res["is_existing_pcb"], sync_res["symbol_fallbacks"]
@@ -1333,6 +1384,7 @@ def _run_post_build_stages(
     deep_res: dict[str, Any],
     resume_meta: dict[str, Any],
     t0: float,
+    export_review_bundle: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     t_s = time.monotonic()
     v_res = _stage_verify_parallel(
@@ -1384,6 +1436,7 @@ def _run_post_build_stages(
         stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
         repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,
         preview_stage=preview_stage, skip_kicad_cli=skip_kicad_cli, t0=t0, stage_timings_s=timings, resume_meta=resume_meta,
+        export_review_bundle=export_review_bundle,
     )
 
 
@@ -1418,6 +1471,8 @@ def run_pipeline(
     footprints_dirs: list[Path] | None = None,
     symbols_dirs: list[Path] | None = None,
     no_kicad_lib: bool = False,
+    sch_multipage: bool | str | None = None,
+    export_review_bundle: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the full closed-loop KiCad design pipeline and return `(exit_code, report_dict)`."""
     t0 = time.monotonic()
@@ -1469,6 +1524,7 @@ def run_pipeline(
         placement_mode=placement_mode, seed=seed, use_cache=use_cache, routing_strategy=routing_strategy,
         java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
         footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, stages=stages, timings=timings,
+        sch_multipage=sch_multipage,
     )
     return _run_post_build_stages(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
@@ -1478,6 +1534,7 @@ def run_pipeline(
         skip_kicad_cli=skip_kicad_cli, skip_preview=skip_preview, eff_preview_mode=eff_preview_mode,
         kicad_cli=kicad_cli, freerouting_skipped=freerouting_skipped, symbol_fallbacks=symbol_fallbacks,
         refill_stage=refill_stage, stages=stages, timings=timings, deep_res=deep_res, resume_meta=resume_meta, t0=t0,
+        export_review_bundle=export_review_bundle,
     )
 
 
@@ -1529,6 +1586,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--footprints-dir", action="append", dest="footprints_dirs", help="Optional KiCad footprint library directory")
     parser.add_argument("--symbols-dir", action="append", dest="symbols_dirs", help="Optional KiCad symbol library directory")
     parser.add_argument("--no-kicad-lib", action="store_true", help="Use parametric fallback symbols/footprints")
+    parser.add_argument("--sch-multipage", action="store_true", default=None, help="Generate multi-page hierarchical schematics")
+    parser.add_argument("--export-review-bundle", action="store_true", help="Write structured reports/review_bundle.json")
     parser.add_argument("--json", action="store_true", help="Print full pipeline_report.json to stdout")
     return parser
 
@@ -1573,6 +1632,8 @@ def main(argv: list[str] | None = None) -> int:
             footprints_dirs=[Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None,
             symbols_dirs=[Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None,
             no_kicad_lib=bool(args.no_kicad_lib),
+            sch_multipage=True if args.sch_multipage else None,
+            export_review_bundle=bool(args.export_review_bundle),
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"[FAIL] Pipeline error: {exc}", file=sys.stderr)

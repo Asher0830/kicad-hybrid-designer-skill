@@ -10,7 +10,7 @@ Run `scripts/optimize_placement.py` to benchmark the current layout against **Fo
 Lock fixed mechanical connectors and mounting holes (`--lock J_PWR,H1,H2,H3,H4`), then apply the winner's move/rotation deltas in your Python PCB generator (or edit in KiCad GUI and pull back via `sync_eco.py --direction reverse`).
 
 ## 2. Pin-Order Alignment (Pin Swapping)
-For swappable MCU GPIOs (`STEP/DIR`, `PWM`, `LIMIT`, `LED`), assign GPIO pins in the exact physical top-to-bottom / left-to-right order of their target headers/drivers. This alone eliminates most crossings and cuts wirelength by 30–50%. Assign all nets to the canonical NetClasses in `SKILL.md` (`DEFAULT`, `POWER`, `RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `HS_CLK`, `SPI`, `LOGIC`).
+For swappable MCU GPIOs (`STEP/DIR`, `PWM`, `LIMIT`, `LED`), assign GPIO pins in the exact physical top-to-bottom / left-to-right order of their target headers/drivers. This alone eliminates most crossings and cuts wirelength by 30–50%. Assign all nets to the canonical NetClasses in `SKILL.md` (`DEFAULT`, `POWER`, `RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `TMDS_DIFF`, `CAN_DIFF`, `LVDS`, `HS_CLK`, `SPI`, `LOGIC`).
 
 ## 3. Single-Sided DIY "Zero Extra Jumper" Tricks
 - **Under-Component Routing**: Route `0.8 mm` signals through the `25.4 mm` belly gap between 30-pin ESP32/DevKit rows or under `10 mm`-pitch THT resistors instead of looping around the board perimeter.

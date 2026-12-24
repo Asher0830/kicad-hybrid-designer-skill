@@ -1,8 +1,17 @@
 """Modular KiCad scaffolding internals for scripts/scaffold_kicad.py."""
 
-from .contract import (
+from .netclasses import (
     CANONICAL_NETCLASSES,
     CANONICAL_NETCLASS_SET,
+    DEFAULT_HYBRID_LOCK_CLASSES,
+    DIFF_PAIR_NETCLASSES,
+    DIFF_SKEW_DEFAULT_BY_NETCLASS,
+    HS_3W_NETCLASSES,
+    HS_90DEG_NETCLASSES,
+    HS_RETURN_VIA_NETCLASSES,
+    NETCLASS_REGISTRY,
+)
+from .contract import (
     PLACEMENT_MODES,
     UUID4_RE,
     _KEEPOUT_KEYS,
@@ -41,6 +50,7 @@ from .generators import (
     build_kicad_pcb,
     build_kicad_pro,
     build_kicad_sch,
+    build_kicad_sch_multipage,
     scaffold_from_contract,
 )
 from .symbols import (
@@ -54,12 +64,20 @@ from .symbols import (
 __all__ = [
     "CANONICAL_NETCLASSES",
     "CANONICAL_NETCLASS_SET",
+    "DEFAULT_HYBRID_LOCK_CLASSES",
+    "DIFF_PAIR_NETCLASSES",
+    "DIFF_SKEW_DEFAULT_BY_NETCLASS",
+    "HS_3W_NETCLASSES",
+    "HS_90DEG_NETCLASSES",
+    "HS_RETURN_VIA_NETCLASSES",
+    "NETCLASS_REGISTRY",
     "PLACEMENT_MODES",
     "UUID4_RE",
     "adapt_footprint_ast",
     "build_kicad_pcb",
     "build_kicad_pro",
     "build_kicad_sch",
+    "build_kicad_sch_multipage",
     "build_parametric_footprint_ast",
     "build_pwr_flag_symbol_ast",
     "find_footprint_dirs",

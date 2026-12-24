@@ -34,17 +34,7 @@ from scripts import kicad_gate  # noqa: E402
 from scripts import optimize_placement  # noqa: E402
 from scripts import scaffold_kicad  # noqa: E402
 
-CANONICAL_NETCLASSES: tuple[str, ...] = (
-    "DEFAULT",
-    "POWER",
-    "RF_50",
-    "DIFF_PAIR",
-    "USB_DIFF",
-    "ETH_DIFF",
-    "HS_CLK",
-    "SPI",
-    "LOGIC",
-)
+from scripts._scaffold.netclasses import CANONICAL_NETCLASSES  # noqa: E402
 
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"

@@ -285,6 +285,8 @@ def sync_contract_pours_to_pcb_file(pcb_path: Path, eff_contract: dict[str, Any]
         if not (isinstance(item, list) and item and item[0] == "zone" and find_sub(item, "keepout") is None)
     ]
     for pour in pours:
+        if pour.get("auto_island") and len(pour.get("points_mm") or ()) < 3:
+            continue
         new_root.append(_build_pour_zone_node(pour, net_to_id))
     write_utf8_no_bom(pcb_path, dump_sexp(new_root) + "\n")
     return True

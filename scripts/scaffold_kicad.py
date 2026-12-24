@@ -25,6 +25,10 @@ if __package__ == "scripts":
     from ._scaffold import (  # noqa: F401
         CANONICAL_NETCLASSES,
         CANONICAL_NETCLASS_SET,
+        DEFAULT_HYBRID_LOCK_CLASSES,
+        DIFF_PAIR_NETCLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS,
+        NETCLASS_REGISTRY,
         UUID4_RE,
         _KEEPOUT_KEYS,
         _REF_LIB_DEFAULTS,
@@ -77,6 +81,10 @@ else:
     from _scaffold import (  # noqa: F401
         CANONICAL_NETCLASSES,
         CANONICAL_NETCLASS_SET,
+        DEFAULT_HYBRID_LOCK_CLASSES,
+        DIFF_PAIR_NETCLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS,
+        NETCLASS_REGISTRY,
         UUID4_RE,
         _KEEPOUT_KEYS,
         _REF_LIB_DEFAULTS,
@@ -232,6 +240,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip local KiCad .kicad_mod/.kicad_sym lookup and generate parametric fallback footprints/symbols",
     )
+    parser.add_argument(
+        "--sch-multipage",
+        action="store_true",
+        default=None,
+        help="Generate multi-page hierarchical schematics (root + power/banks/peripherals sub-sheets)",
+    )
     return parser
 
 
@@ -356,15 +370,19 @@ def main(argv: list[str] | None = None) -> int:
             footprints_dirs=fp_dirs,
             symbols_dirs=sym_dirs,
             no_kicad_lib=bool(args.no_kicad_lib),
+            sch_multipage=True if args.sch_multipage else None,
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"[FAIL] {exc}")
         return 1
 
     if args.json:
-        print(json.dumps({k: str(v) for k, v in outputs.items()}, indent=2))
+        serialized = {k: ([str(p) for p in v] if isinstance(v, list) else str(v)) for k, v in outputs.items()}
+        print(json.dumps(serialized, indent=2))
     else:
         extras = "".join(f", {k}={outputs[k]}" for k in ("pro", "dru") if k in outputs)
+        if "sub_sheets" in outputs:
+            extras += f", sub_sheets={len(outputs['sub_sheets'])}"
         print(f"[PASS] Scaffolded KiCad project: sch={outputs['sch']}, pcb={outputs['pcb']}{extras}")
     return 0
 

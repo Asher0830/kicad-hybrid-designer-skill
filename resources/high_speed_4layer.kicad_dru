@@ -8,7 +8,7 @@
 )
 
 (rule "High-Speed 3W Crosstalk Clearance"
-  (condition "A.NetClass == 'HS_CLK' || A.NetClass == 'SPI' || A.NetClass == 'RF_50' || A.NetClass == 'DIFF_PAIR' || A.NetClass == 'USB_DIFF' || A.NetClass == 'ETH_DIFF'")
+  (condition "A.NetClass == 'HS_CLK' || A.NetClass == 'SPI' || A.NetClass == 'RF_50' || A.NetClass == 'DIFF_PAIR' || A.NetClass == 'USB_DIFF' || A.NetClass == 'ETH_DIFF' || A.NetClass == 'TMDS_DIFF' || A.NetClass == 'LVDS'")
   (constraint clearance (min 0.45mm))
 )
 
@@ -22,13 +22,28 @@
   (constraint skew (max 1.0mm))
 )
 
+(rule "TMDS Differential Pair Skew Limit"
+  (condition "A.NetClass == 'TMDS_DIFF'")
+  (constraint skew (max 0.15mm))
+)
+
+(rule "LVDS Differential Pair Skew Limit"
+  (condition "A.NetClass == 'LVDS'")
+  (constraint skew (max 0.25mm))
+)
+
+(rule "CAN Differential Pair Skew Limit"
+  (condition "A.NetClass == 'CAN_DIFF'")
+  (constraint skew (max 1.0mm))
+)
+
 (rule "RF 50-Ohm Keepout Zone Disallow"
   (condition "A.insideArea('RF_KEEPOUT')")
   (constraint disallow track zone)
 )
 
 (rule "Power Rail Separation from High-Speed"
-  (condition "A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF')")
+  (condition "A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF' || B.NetClass == 'TMDS_DIFF' || B.NetClass == 'LVDS')")
   (constraint clearance (min 0.6mm))
 )
 

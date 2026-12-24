@@ -6,8 +6,10 @@ import math
 import re
 from typing import Any, Callable
 
-_HS_DIFF_CLASSES = frozenset({"RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF", "HS_CLK", "SPI"})
-_DIFF_CLASSES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
+from .netclasses import (
+    DIFF_PAIR_NETCLASSES as _DIFF_CLASSES,
+    HS_RETURN_VIA_NETCLASSES as _HS_DIFF_CLASSES,
+)
 _EDGE_PART_REF_RE = re.compile(r"^(?:J|CN|CON|P|USB|HDMI|ANT|RF|H|MH)\d*", re.IGNORECASE)
 _EDGE_PART_FP_TOKENS = ("RF_MODULE", "ANTENNA", "CONNECTOR", "USB", "HDMI", "RJ45", "MOUNTINGHOLE", "PINHEADER")
 
@@ -587,6 +589,8 @@ def _resolve_pour_polys(contract: dict[str, Any]) -> dict[str, list[dict[str, An
     by_layer: dict[str, list[dict[str, Any]]] = {}
     for pr in contract.get("pours") or ():
         raw_pts = pr.get("points_mm") or []
+        if pr.get("auto_island") and len(raw_pts) < 3:
+            continue
         is_custom = len(raw_pts) >= 3
         poly = [[float(p[0]), float(p[1])] for p in raw_pts] if is_custom else full_poly
         if is_custom and len(poly) == 4:

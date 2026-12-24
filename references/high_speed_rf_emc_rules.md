@@ -11,17 +11,20 @@ Use this reference whenever a board includes USB, SPI (> 10 MHz), Ethernet, CAN,
   - **Unbroken `L2 GND` + Spatial Partitioning**: Maintain a **single continuous, unbroken `L2 GND` plane** across the digital board and control return currents via **spatial component partitioning** (grouping RF, SMPS, PHY, and MCU cleanly into separate board zones). Do **not** cut slots or isolated islands into `L2 GND` under crystals or digital ICs, and never route high-speed traces across any split in `L2`.
 
 ## 2. Controlled Impedance, Differential Skew & Ethernet Isolation
-Run `scripts/calc_impedance.py` for the target fab stackup (e.g., `jlc-4l-3313`, `jlc-4l-7628`) before creating canonical NetClasses (`RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`). Include solder-mask loading via `--solder-mask-thickness-mm` (default `0.025` mm, `0.0` for uncoated) and `--solder-mask-er` (default `3.5`), and use `--mode cpwg --coplanar-gap-mm <gap>` for coplanar-waveguide RF lines:
-- **Differential Skew Tiers**: Target **`<= 0.5 mm`** intra-pair skew as the strict design objective; respect protocol specification ceilings (**`1.0 mm`** for USB 2.0 `USB_DIFF`, **`1.5 mm`** for 100M Ethernet `ETH_DIFF`, **`0.5 mm`** for `DIFF_PAIR`). Use uniform-amplitude (`>= 0.40 mm`), uniform-pitch 45° trombone meanders only where skew exceeds target—avoid fragmented micro-bumps.
+Run `scripts/calc_impedance.py` for the target fab stackup (e.g., `jlc-4l-3313`, `jlc-4l-2116`, `jlc-4l-7628`, `jlc-6l-3313`, `jlc-6l-2116`, `jlc-6l-7628`) before creating canonical NetClasses (`RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `TMDS_DIFF`, `CAN_DIFF`, `LVDS`). Include solder-mask loading via `--solder-mask-thickness-mm` (default `0.025` mm, `0.0` for uncoated) and `--solder-mask-er` (default `3.5`), and use `--mode cpwg --coplanar-gap-mm <gap>` for coplanar-waveguide RF lines:
+- **Differential Skew Tiers**: Target **`<= 0.5 mm`** intra-pair skew as the general design objective; respect protocol specification ceilings (**`0.15 mm`** for HDMI/DVI `TMDS_DIFF`, **`0.25 mm`** for `LVDS`, **`1.0 mm`** for USB 2.0 `USB_DIFF` and `CAN_DIFF`, **`1.5 mm`** for 100M Ethernet `ETH_DIFF`, **`0.5 mm`** for `DIFF_PAIR`). Use uniform-amplitude (`>= 0.40 mm`), uniform-pitch 45° trombone meanders only where skew exceeds target—avoid fragmented micro-bumps.
 - **USB 2.0 (`90 Ω` diff, `USB_DIFF`)**: `<= 0.5 mm` target (`1.0 mm` ceiling), maintain `>= 3W` clearance to adjacent traces, avoid stubs and vias where possible.
 - **100BASE-TX / 1000BASE-T Ethernet (`100 Ω` diff, `ETH_DIFF`)**:
   - Route TX/RX pairs symmetrically with `<= 0.5 mm` target (`1.5 mm` ceiling).
   - **MagJack / Transformer Isolation Moat**: Enforce a **`>= 1.5–2.0 mm` all-layer copper-free isolation moat** between primary line side (`RJ45` cable side / Chassis `GND`) and secondary `PHY` digital `GND` (`1500 Vrms` RMS isolation withstand). Forbid extending internal `L2`/`L3`/`L4` `GND` planes under RJ45 MagJack primary pins.
-- **Generic Differential Pairs (`DIFF_PAIR`)**: Use for LVDS/CAN-FD/MIPI interfaces requiring controlled differential impedance and `<= 0.5 mm` skew.
+- **HDMI / DVI (`100 Ω` diff, `TMDS_DIFF`)**: `<= 0.15 mm` intra-pair skew, monotonic lane ordering, `>= 3W` isolation.
+- **CAN / CAN-FD (`120 Ω` diff, `CAN_DIFF`)**: `<= 1.0 mm` skew, prioritize common-mode symmetry and short stubs to TVS/choke protection.
+- **LVDS (`100 Ω` diff, `LVDS`)**: `<= 0.25 mm` skew, `>= 3W` isolation.
+- **Generic Differential Pairs (`DIFF_PAIR`)**: Use for general impedance-controlled differential pairs requiring `<= 0.5 mm` skew.
 - **50 Ω RF Feed (`RF_50`, ESP32 external antenna / u.FL / SMA)**: Compute width with `--mode microstrip` or `--mode cpwg --coplanar-gap-mm 0.2` and stitch with `GND` fence vias along both sides.
 
 ## 3. Return Path & 2.4 GHz Stitching Vias
-- Every time a high-speed signal (`HS_CLK`, `SPI`, `USB_DIFF`, `ETH_DIFF`, `RF_50`) transitions between layers via a signal via, place a **`GND` return stitching via within `1.5–2.0 mm`** connecting the reference planes.
+- Every time a high-speed signal (`HS_CLK`, `SPI`, `USB_DIFF`, `ETH_DIFF`, `TMDS_DIFF`, `LVDS`, `RF_50`) transitions between layers via a signal via, place a **`GND` return stitching via within `1.5–2.0 mm`** connecting the reference planes.
 - **2.4 GHz RF Fence & Perimeter Stitching**: Account for FR-4 dielectric constant ($\varepsilon_r \approx$ 4.2–4.4 $\Rightarrow \lambda_g \approx 60\text{ mm}$ at 2.4 GHz); space `GND` stitching vias around RF feeds and board perimeter at **`3–6 mm`** ($\lambda_g / 20$ to $\lambda_g / 10$).
 
 ## 4. RF Antenna & Crystal Placement

@@ -109,6 +109,9 @@
           "DIFF_PAIR",
           "USB_DIFF",
           "ETH_DIFF",
+          "TMDS_DIFF",
+          "CAN_DIFF",
+          "LVDS",
           "HS_CLK",
           "SPI",
           "LOGIC"
@@ -634,6 +637,22 @@
             "default": false,
             "description": "Force-emit this pour even on fine-pitch 4-layer F.Cu boards."
           },
+          "auto_island": {
+            "type": "boolean",
+            "default": false,
+            "description": "Automatically generate split power island polygon after routing and before zone refill."
+          },
+          "background": {
+            "type": "boolean",
+            "default": false,
+            "description": "Mark this pour as the background plane rail on its layer."
+          },
+          "keepout_margin_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.35,
+            "description": "Minimum clearance margin around foreign-rail vias when auto_island generates polygons."
+          },
           "points_mm": {
             "type": [
               "array",
@@ -827,6 +846,35 @@
                 "null"
               ],
               "minimum": 100
+            },
+            "enable_vip": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": false
+            }
+          }
+        },
+        "bga": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "enable": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": true
+            },
+            "enable_vip": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": false
             }
           }
         },
@@ -1227,6 +1275,28 @@
     "source_schematic": {
       "type": "string",
       "description": "Optional path to source .kicad_sch imported via import_schematic.py."
+    },
+    "schematic": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Optional schematic generation options (e.g., multi-page hierarchical sheets).",
+      "properties": {
+        "multipage": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto"
+              ]
+            }
+          ]
+        }
+      }
     },
     "includes": {
       "type": "array",

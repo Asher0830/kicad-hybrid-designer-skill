@@ -23,17 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts import calc_impedance as ci  # noqa: E402
 from scripts._sexp import dump_sexp_all, parse_sexp_all  # noqa: E402
 
-CANONICAL_NETCLASSES = {
-    "DEFAULT",
-    "POWER",
-    "RF_50",
-    "DIFF_PAIR",
-    "USB_DIFF",
-    "ETH_DIFF",
-    "HS_CLK",
-    "SPI",
-    "LOGIC",
-}
+from scripts._scaffold.netclasses import CANONICAL_NETCLASS_SET as CANONICAL_NETCLASSES  # noqa: E402
 
 KICAD_CLI_CANDIDATES = (
     shutil.which("kicad-cli"),
@@ -119,7 +109,13 @@ class TestNetClassContractAndDru(unittest.TestCase):
         dru_files = sorted(dru_dir.glob("*.kicad_dru"))
         self.assertEqual(
             [p.name for p in dru_files],
-            ["diy_water_wash.kicad_dru", "high_speed_4layer.kicad_dru", "power_motor_emc.kicad_dru"],
+            [
+                "diy_water_wash.kicad_dru",
+                "high_speed_4layer.kicad_dru",
+                "high_voltage_creepage.kicad_dru",
+                "power_motor_emc.kicad_dru",
+                "rf_50ohm.kicad_dru",
+            ],
         )
 
         for dru_path in dru_files:

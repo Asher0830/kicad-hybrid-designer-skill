@@ -8,8 +8,10 @@ from typing import Any
 
 if __package__ == "scripts._pipeline":
     from .._scaffold.contract import _rf
+    from .._scaffold.netclasses import DIFF_PAIR_NETCLASSES
 else:
     from _scaffold.contract import _rf
+    from _scaffold.netclasses import DIFF_PAIR_NETCLASSES
 
 
 def _extract_pos_mm(entry: dict[str, Any]) -> list[float] | None:
@@ -287,7 +289,7 @@ def _build_replacement_advisory_suggestion(
             if net and net not in unfilled_nets:
                 stalled_nets.add(net)
 
-    diff_classes = {"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"}
+    diff_classes = DIFF_PAIR_NETCLASSES
     net_to_class = dict(contract.get("net_to_class") or {})
     if not net_to_class and isinstance(contract.get("netclasses"), dict):
         for nc_name, nets in contract["netclasses"].items():

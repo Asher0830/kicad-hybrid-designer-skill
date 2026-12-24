@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 
 if __package__ == "scripts._routing":
+    from .._scaffold.netclasses import (
+        DEFAULT_HYBRID_LOCK_CLASSES as _DEFAULT_HYBRID_LOCK_CLASSES,
+        DIFF_PAIR_NETCLASSES as _DIFF_CLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS as _DIFF_SKEW_DEFAULT,
+        HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
+    )
     from .._sexp import find_all_sub, find_sub, is_gnd_name, parse_xy
     from .common import (
         RoutingRules,
@@ -28,6 +34,12 @@ if __package__ == "scripts._routing":
         segment_to_segment_dist,
     )
 else:
+    from _scaffold.netclasses import (
+        DEFAULT_HYBRID_LOCK_CLASSES as _DEFAULT_HYBRID_LOCK_CLASSES,
+        DIFF_PAIR_NETCLASSES as _DIFF_CLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS as _DIFF_SKEW_DEFAULT,
+        HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
+    )
     from _sexp import find_all_sub, find_sub, is_gnd_name, parse_xy
     from _routing.common import (
         RoutingRules,
@@ -155,16 +167,9 @@ def point_in_outlines(pt: tuple[float, float], polys: list[list[tuple[float, flo
     return False
 
 
-_HS_RETURN_CLASSES = frozenset({"HS_CLK", "SPI", "RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
-_DIFF_CLASSES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
-_DIFF_SKEW_DEFAULT: dict[str, float] = {
-    "USB_DIFF": 1.0,
-    "ETH_DIFF": 1.5,
-    "DIFF_PAIR": 0.5,
-}
 _HS_KEYWORDS = (
     "CLK", "SCK", "SCLK", "SPI", "QSPI", "USB", "D+", "D-", "DP", "DM",
-    "MOSI", "MISO", "ETH", "LVDS", "CAN", "MIPI", "TX", "RX", "RF", "ANT",
+    "MOSI", "MISO", "ETH", "TMDS", "LVDS", "CAN", "MIPI", "TX", "RX", "RF", "ANT",
 )
 _NON_DIFF_BASE_NO_SEP = frozenset({"E", "I", "VI", "CS", "BT", "PI", "O", "R", "S", "T"})
 _NON_DIFF_BASE_TOKENS = frozenset({"LED", "BTN", "DIS", "KEY", "SW"})
@@ -218,18 +223,24 @@ def _extract_diff_pairs(
     """Identify differential pairs dynamically using NetClasses (or fallback suffix heuristics)."""
     candidates: dict[str, dict[str, str]] = defaultdict(dict)
     has_sep: dict[str, bool] = {}
+    can_candidates: dict[str, dict[str, str]] = defaultdict(dict)
     for name in sorted(str(n) for n in net_names if str(n).strip()):
         m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
-        if not m:
-            continue
-        base = m.group(1)
-        if not base:
-            continue
-        explicit_sep = bool(m.group(2) or m.group(4))
-        pol = (m.group(3) or m.group(4) or m.group(5)).upper()
-        pol_norm = "P" if pol in ("P", "+") else "N"
-        candidates[base][pol_norm] = name
-        has_sep[base] = has_sep.get(base, False) or explicit_sep
+        if m:
+            base = m.group(1)
+            if base:
+                explicit_sep = bool(m.group(2) or m.group(4))
+                pol = (m.group(3) or m.group(4) or m.group(5)).upper()
+                pol_norm = "P" if pol in ("P", "+") else "N"
+                candidates[base][pol_norm] = name
+                has_sep[base] = has_sep.get(base, False) or explicit_sep
+                continue
+        mc = re.match(r"^(.*?)(?:(_)(H|L)|(H|L))$", name, re.IGNORECASE)
+        if mc and mc.group(1):
+            c_base = mc.group(1)
+            if mc.group(2) or "CAN" in c_base.upper():
+                pol = (mc.group(3) or mc.group(4)).upper()
+                can_candidates[c_base]["P" if pol == "H" else "N"] = name
 
     has_explicit_nc = bool(getattr(rules, "_assignments", None) or getattr(rules, "_patterns", None))
     pairs: dict[str, dict[str, str]] = {}
@@ -244,6 +255,14 @@ def _extract_diff_pairs(
         elif _is_non_diff_base(base, has_sep.get(base, False)):
             continue
         pairs[base] = sides
+    if has_explicit_nc:
+        for base, sides in can_candidates.items():
+            if "P" not in sides or "N" not in sides or base in pairs:
+                continue
+            cls_p = {c.upper() for c in rules.net_classes(sides["P"])}
+            cls_n = {c.upper() for c in rules.net_classes(sides["N"])}
+            if "CAN_DIFF" in cls_p or "CAN_DIFF" in cls_n:
+                pairs[base] = sides
     return pairs
 
 
@@ -345,14 +364,20 @@ def _resolve_diff_skew_limit(base: str, sides: dict[str, str], rules: RoutingRul
         return float(dru_val)
 
     classes = {c.upper() for c in (rules.net_classes(sides["P"]) | rules.net_classes(sides["N"]))}
-    for nc in ("ETH_DIFF", "USB_DIFF", "DIFF_PAIR"):
+    for nc in ("TMDS_DIFF", "LVDS", "ETH_DIFF", "USB_DIFF", "CAN_DIFF", "DIFF_PAIR"):
         if nc in classes:
             return _DIFF_SKEW_DEFAULT[nc]
     up = base.upper()
+    if up.startswith("TMDS"):
+        return _DIFF_SKEW_DEFAULT["TMDS_DIFF"]
+    if up.startswith("LVDS"):
+        return _DIFF_SKEW_DEFAULT["LVDS"]
     if up.startswith("ETH") or "RGMII" in up or "MDI" in up:
         return _DIFF_SKEW_DEFAULT["ETH_DIFF"]
     if up.startswith("USB"):
         return _DIFF_SKEW_DEFAULT["USB_DIFF"]
+    if up.startswith("CAN"):
+        return _DIFF_SKEW_DEFAULT["CAN_DIFF"]
     return _DIFF_SKEW_DEFAULT["DIFF_PAIR"]
 
 
@@ -771,7 +796,7 @@ class BoardRouter:
                 bool(zone.get("disallow_vias", True)),
             ))
 
-        # Copper pours (for inner-layer plane detection)
+        # Copper pours (for inner-layer plane detection, including auto_island placeholders)
         self.pours_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.plane_layers: set[str] = set()
         for _, pour_meta in extract_pcb_pours(pcb_root, self.id_to_name):
@@ -781,10 +806,36 @@ class BoardRouter:
                 self.pours_by_net[p_net].append(pour_meta)
                 if p_layer not in ("F.Cu", "B.Cu"):
                     self.plane_layers.add(p_layer)
+        for c_pour in ((contract or {}).get("pours") or ()):
+            if not isinstance(c_pour, dict) or not c_pour.get("auto_island"):
+                continue
+            p_net = str(c_pour.get("net") or "").strip()
+            p_layer = str(c_pour.get("layer") or "").strip()
+            if _is_routable_net(p_net) and p_layer in self.layers:
+                existing_ly = {str(pr.get("layer") or "") for pr in self.pours_by_net.get(p_net, ())}
+                if p_layer not in existing_ly:
+                    self.pours_by_net[p_net].append({
+                        "net": p_net,
+                        "layer": p_layer,
+                        "auto_island": True,
+                        "priority": int(c_pour.get("priority", 1)),
+                        "points_mm": [
+                            [self.origin_x, self.origin_y],
+                            [self.max_x, self.origin_y],
+                            [self.max_x, self.max_y],
+                            [self.origin_x, self.max_y],
+                        ],
+                    })
+                if p_layer not in ("F.Cu", "B.Cu"):
+                    self.plane_layers.add(p_layer)
 
         self.signal_layers = [ly for ly in self.layers if ly not in self.plane_layers]
         if not self.signal_layers:
             self.signal_layers = list(self.layers)
+
+        self.vip_pad_ids: set[int] = set()
+        self.bga_fanned_pad_ids: set[int] = set()
+        self.bga_escape_anchors: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
 
         # Via spec & pad-fanout rule detection
         self.via_size, self.via_drill = rules.via_spec("")
@@ -2326,11 +2377,12 @@ class BoardRouter:
         th_hard_thr = r_via + min(th_same_clr, min_via_clr) - 1e-6
         via_drill_min = self._via_drill_min
         ep_ids = self.ep_pad_ids
+        vip_ids = self.vip_pad_ids
         for p in self.pads:
             px_p, py_p, phw, phh = p["x"], p["y"], p["hw"], p["hh"]
             p_drill = float(p.get("drill_mm") or 0.0)
             p_reach = max(r_via + max_via_clr, via_drill_min, (0.5 * self.via_drill + 0.5 * p_drill + 0.26) if p["ptype"] == "thru_hole" else 0.0) + 0.05
-            is_ep = id(p) in ep_ids
+            is_ep = (id(p) in ep_ids) or (id(p) in vip_ids)
             is_smd = p["ptype"] == "smd"
             is_th = p["ptype"] == "thru_hole"
             drill_th = 0.5 * self.via_drill + 0.5 * p_drill + 0.26 - 1e-6
@@ -2537,7 +2589,7 @@ class BoardRouter:
             if allow_ep_pad is not None and p is allow_ep_pad:
                 continue
             if is_via and p["ptype"] == "smd" and p["net"] == net:
-                if id(p) in self.ep_pad_ids:
+                if id(p) in self.ep_pad_ids or id(p) in self.vip_pad_ids:
                     continue
                 if _segment_to_pad_edge_dist((x, y), (x, y), p) < r_check + 0.05:
                     return False
@@ -2567,30 +2619,33 @@ class BoardRouter:
             if d < r_check + clr:
                 return False
 
+        pfc = self.pad_fanout_clr
+        pt_in_cy = (
+            (not is_via)
+            and layer in ("F.Cu", "B.Cu")
+            and pfc is not None
+            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
+        )
         for vn, vx, vy, vrad in self._near_vias(x, y, x, y):
             d_via = math.hypot(x - vx, y - vy)
             if vn == net:
                 if is_via and 1e-4 < d_via < vrad + r_check + 0.15:
                     return False
                 continue
-            if d_via < vrad + r_check + self.req_clearance(net, vn):
+            clr_v = self.req_clearance(net, vn)
+            if pt_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                clr_v = pfc
+            if d_via < vrad + r_check + clr_v:
                 return False
 
         chk_layers = self.layers if is_via else [layer]
-        pt_in_cy = (
-            stub_mode
-            and (not is_via)
-            and layer in ("F.Cu", "B.Cu")
-            and self.pad_fanout_clr is not None
-            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
-        )
         for cl in chk_layers:
             for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(cl, x, y, x, y):
                 if sn == net:
                     continue
                 clr_s = self.req_clearance(net, sn)
-                if pt_in_cy and clr_s > self.pad_fanout_clr and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
-                    clr_s = self.pad_fanout_clr
+                if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                    clr_s = pfc
                 if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < shw + r_check + clr_s:
                     return False
         return True
@@ -2610,6 +2665,13 @@ class BoardRouter:
         vov = self._via_overflow
         clr_cache = self._clr_cache
         req_clr = self.req_clearance
+        pfc = self.pad_fanout_clr
+        pt_in_cy = (
+            (not is_via)
+            and layer in ("F.Cu", "B.Cu")
+            and pfc is not None
+            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
+        )
         if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not vov:
             for _, vn, vx, vy, vrad, _ in vf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
                 if vn == net:
@@ -2621,6 +2683,8 @@ class BoardRouter:
                 clr = clr_cache.get((net, vn))
                 if clr is None:
                     clr = req_clr(net, vn)
+                if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                    clr = pfc
                 if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                     return False
         else:
@@ -2647,6 +2711,8 @@ class BoardRouter:
                         clr = clr_cache.get((net, vn))
                         if clr is None:
                             clr = req_clr(net, vn)
+                        if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                            clr = pfc
                         if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                             return False
             if vov:
@@ -2663,18 +2729,12 @@ class BoardRouter:
                     clr = clr_cache.get((net, vn))
                     if clr is None:
                         clr = req_clr(net, vn)
+                    if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                        clr = pfc
                     if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                         return False
 
         chk_layers = self.layers if is_via else (layer,)
-        pt_in_cy = (
-            stub_mode
-            and (not is_via)
-            and layer in ("F.Cu", "B.Cu")
-            and self.pad_fanout_clr is not None
-            and self._seg_in_any_courtyard(layer, x, y, x, y, fine_pitch_only=False)
-        )
-        pfc = self.pad_fanout_clr
         q_s = r_check + max_clr - 1.0 + 1e-4
         if q_s < 0.0:
             q_s = 0.0
@@ -2804,6 +2864,7 @@ class BoardRouter:
             via_drill_h = 0.5 * self.via_drill
             th_same_clr = max(0.15, self.pad_fanout_clr or 0.15)
             ep_ids = self.ep_pad_ids
+            vip_ids = self.vip_pad_ids
             if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not pov:
                 cands = pf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]
             else:
@@ -2836,7 +2897,7 @@ class BoardRouter:
                 if abs(px - x) > phw + pad_reach or abs(py - y) > phh + pad_reach:
                     continue
                 if is_via and p["ptype"] == "smd" and pnet == net:
-                    if id(p) in ep_ids:
+                    if id(p) in ep_ids or id(p) in vip_ids:
                         continue
                     if _segment_to_pad_edge_dist((x, y), (x, y), p) < r_check + 0.05:
                         return False
@@ -2902,6 +2963,12 @@ class BoardRouter:
             if d < hw + clr:
                 return False
 
+        pfc = self.pad_fanout_clr
+        seg_in_cy = (
+            layer in ("F.Cu", "B.Cu")
+            and pfc is not None
+            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
+        )
         for vn, vx, vy, vrad in self._near_vias(x1, y1, x2, y2):
             if vn == net:
                 continue
@@ -2910,23 +2977,19 @@ class BoardRouter:
             clr_v = self.req_clearance(net, vn)
             if stub_mode and layer in self.plane_layers:
                 clr_v = min(clr_v, 0.20)
+            if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                clr_v = pfc
             if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                 return False
 
         seg_min_x, seg_max_x = min(x1, x2), max(x1, x2)
         seg_min_y, seg_max_y = min(y1, y2), max(y1, y2)
-        seg_in_cy = (
-            stub_mode
-            and layer in ("F.Cu", "B.Cu")
-            and self.pad_fanout_clr is not None
-            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
-        )
         for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(layer, x1, y1, x2, y2):
             if sn == net:
                 continue
             clr = self.req_clearance(net, sn)
-            if seg_in_cy and clr > self.pad_fanout_clr and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
-                clr = self.pad_fanout_clr
+            if seg_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, sx1, sy1, sx2, sy2, fine_pitch_only=False):
+                clr = pfc
             reach = hw + shw + clr + 0.05
             if seg_max_x + reach < min(sx1, sx2) or seg_min_x - reach > max(sx1, sx2):
                 continue
@@ -2972,6 +3035,12 @@ class BoardRouter:
         is_plane_stub = stub_mode and layer in self.plane_layers
         v_reach_dx = half_dx + 1.2
         v_reach_dy = half_dy + 1.2
+        pfc = self.pad_fanout_clr
+        seg_in_cy = (
+            layer in ("F.Cu", "B.Cu")
+            and pfc is not None
+            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
+        )
         if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not vov:
             for _, vn, vx, vy, vrad, _ in vf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
                 if vn == net:
@@ -2983,6 +3052,8 @@ class BoardRouter:
                     clr_v = req_clr(net, vn)
                 if is_plane_stub and clr_v > 0.20:
                     clr_v = 0.20
+                if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                    clr_v = pfc
                 if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                     return False
         else:
@@ -3009,6 +3080,8 @@ class BoardRouter:
                             clr_v = req_clr(net, vn)
                         if is_plane_stub and clr_v > 0.20:
                             clr_v = 0.20
+                        if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                            clr_v = pfc
                         if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                             return False
             if vov:
@@ -3025,6 +3098,8 @@ class BoardRouter:
                         clr_v = req_clr(net, vn)
                     if is_plane_stub and clr_v > 0.20:
                         clr_v = 0.20
+                    if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+                        clr_v = pfc
                     if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                         return False
 
@@ -3032,13 +3107,6 @@ class BoardRouter:
         if lf is None:
             return True
         sov = self._seg_overflow[layer]
-        pfc = self.pad_fanout_clr
-        seg_in_cy = (
-            stub_mode
-            and layer in ("F.Cu", "B.Cu")
-            and pfc is not None
-            and self._seg_in_any_courtyard(layer, x1, y1, x2, y2, fine_pitch_only=False)
-        )
         if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not sov:
             for _, sn, sx1, sy1, sx2, sy2, shw, smin_x, smax_x, smin_y, smax_y, _ in lf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
                 if sn == net:
@@ -3489,6 +3557,7 @@ class BoardRouter:
         vias: list[tuple[float, float]] | None = None,
         role: str = "signal",
         skip_checks_for_bridge: bool = False,
+        preserve_geometry: bool = False,
     ) -> None:
         if (not _is_routable_net(net)) or (len(pts) < 2 and not vias):
             return
@@ -3516,7 +3585,7 @@ class BoardRouter:
             clean2.append(clean[-1])
             clean = clean2
 
-        if len(clean) >= 3 and not skip_checks_for_bridge:
+        if len(clean) >= 3 and not skip_checks_for_bridge and not preserve_geometry:
             via_set = {(round(vx, 3), round(vy, 3)) for vx, vy in (vias or ())}
             clean = self._tighten_octilinear_path(net, layer, clean, hw, via_set)
             # Re-collapse any collinear vertices produced by tightening
@@ -4187,6 +4256,8 @@ class BoardRouter:
                     if vxy not in seen_locked_vxy:
                         seen_locked_vxy.add(vxy)
                         plane_nodes.append(lvnode)
+                elif id(p) in self.bga_fanned_pad_ids:
+                    plane_nodes.append(p)
                 else:
                     smd_remaining.append(p)
             smd_remaining = self._bridge_adjacent_same_side_pads(net, smd_remaining, w_stub, hw_stub, role="plane_via")
@@ -4364,12 +4435,19 @@ class BoardRouter:
 
             # Check if all nodes fall inside pour outline(s) -> eligible for zone-only fill
             if self.skip_plane_trunks and plane_nodes:
+                has_auto_island = any(bool(pr.get("auto_island")) for pr in inner_pours)
                 polys_for_net = [
                     [(float(pt[0]), float(pt[1])) for pt in pr.get("points_mm") or []]
                     for pr in inner_pours
                     if len(pr.get("points_mm") or []) >= 3
                 ]
-                if polys_for_net and all(point_in_outlines((n["x"], n["y"]), polys_for_net) for n in plane_nodes):
+                all_reaches_plane = all(
+                    (n.get("ptype") == "thru_hole") or (id(n) in self.bga_fanned_pad_ids)
+                    for n in plane_nodes
+                )
+                if has_auto_island and all_reaches_plane:
+                    self.plane_nets_via_only.add(net)
+                elif polys_for_net and all(point_in_outlines((n["x"], n["y"]), polys_for_net) for n in plane_nodes):
                     self.plane_nets_via_only.add(net)
 
         return plane_nodes_by_net
@@ -4528,7 +4606,7 @@ class BoardRouter:
             if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
                 continue
             w_trunk = self.net_track_width(net)
-            if w_trunk < 0.40:
+            if w_trunk < 0.30:
                 continue
             w_neck = min(w_trunk, max(0.20, float(self.power_neckdown_width or 0.25)))
             hw_neck = 0.5 * w_neck
@@ -4543,7 +4621,11 @@ class BoardRouter:
                 smd_cnt = sum(1 for q in (ep_info.get("periph_pads") or ()) if q.get("ptype") == "smd")
                 if (
                     p["ptype"] == "smd" and id(p) not in self.ep_pad_ids
-                    and pitch is not None and float(pitch) <= 1.05 and (smd_cnt >= 4 or float(pitch) <= 0.65)
+                    and pitch is not None
+                    and (
+                        (w_trunk >= 0.40 and float(pitch) <= 1.05 and (smd_cnt >= 4 or float(pitch) <= 0.65))
+                        or (w_trunk >= 0.30 and float(pitch) <= 0.65)
+                    )
                 ):
                     fp_power.append(p)
                 else:
@@ -5998,7 +6080,7 @@ class BoardRouter:
             is_root = par_ly[cidx] == -1
             k_cur = (net, ly, round(px * 100), round(py * 100)) if has_nvec else None
             has_k_cur = has_nvec and (k_cur in node_vecs)
-            min_a_cur = (93.0 if len(node_vecs[k_cur]) == 1 else 86.0) if (has_k_cur and (strict_angles or is_root)) else 50.0
+            min_a_cur = (93.0 if len(node_vecs[k_cur]) == 1 else 86.0) if (has_k_cur and (strict_angles or is_root)) else 86.0
             min_dot_cur = 0.0523 if (strict_angles and is_root) else -0.05
             corr_on_cur = corr_on_by_li[li]
             comp_rate_ly = comp_rate_by_li[li]
@@ -6054,7 +6136,7 @@ class BoardRouter:
                 if has_nvec:
                     k_nxt = (net, ly, round(npx * 100), round(npy * 100))
                     if k_nxt in node_vecs:
-                        min_a = (93.0 if len(node_vecs[k_nxt]) == 1 else 86.0) if (strict_angles or ncidx in goal_li) else 50.0
+                        min_a = (93.0 if len(node_vecs[k_nxt]) == 1 else 86.0) if (strict_angles or ncidx in goal_li) else 86.0
                         if not self.angle_ok(net, ly, npx, npy, -ux, -uy, min_a):
                             continue
                 if not seg_ok_grid(net, nidx, pidx, ly, ix, iy, nx_i, ny_i, px, py, npx, npy, hw, tgrid, towner):
@@ -6509,8 +6591,9 @@ class BoardRouter:
         y2: float,
         diff: float,
         width: float,
+        min_amp_mm: float = _MIN_MEANDER_AMP_MM,
     ) -> list[tuple[float, float]] | None:
-        """Build a uniform-amplitude, uniform-pitch 45-deg trombone meander train (amplitude >= 0.40 mm)."""
+        """Build a uniform-amplitude, uniform-pitch 45-deg trombone meander train (default amp >= 0.40 mm)."""
         L = math.hypot(x2 - x1, y2 - y1)
         if L < 1.35 or diff <= 0.02:
             return None
@@ -6528,7 +6611,7 @@ class BoardRouter:
         gain_per_mm = 2.0 * (math.sqrt(2.0) - 1.0)
 
         avail = L - 2.0 * end_margin
-        min_lobe_span = 2.0 * _MIN_MEANDER_AMP_MM + flat_top
+        min_lobe_span = 2.0 * min_amp_mm + flat_top
         max_n = min(12, int((avail + pitch_gap + 1e-9) // (min_lobe_span + pitch_gap)))
         if max_n < 1:
             return None
@@ -6536,13 +6619,13 @@ class BoardRouter:
         scored_n: list[tuple[int, float, int]] = []
         for n in range(1, max_n + 1):
             max_h_n = ((avail - (n - 1) * pitch_gap) / n - flat_top) * 0.5
-            if max_h_n < _MIN_MEANDER_AMP_MM - 1e-6:
+            if max_h_n < min_amp_mm - 1e-6:
                 continue
             h_ideal = diff / (gain_per_mm * n)
-            if 0.45 <= h_ideal <= 1.25 and h_ideal <= max_h_n + 1e-6:
+            if max(0.45, min_amp_mm) <= h_ideal <= 1.25 and h_ideal <= max_h_n + 1e-6:
                 tier = 0
                 err = abs(h_ideal - 0.75)
-            elif _MIN_MEANDER_AMP_MM <= h_ideal <= min(2.40, max_h_n + 1e-6):
+            elif min_amp_mm <= h_ideal <= min(2.40, max_h_n + 1e-6):
                 tier = 1
                 err = abs(h_ideal - 0.85)
             elif h_ideal > min(2.40, max_h_n):
@@ -6551,7 +6634,7 @@ class BoardRouter:
                 err = -max_gain
             else:
                 tier = 3
-                err = abs(0.40 - h_ideal) + 0.2 * n
+                err = abs(min_amp_mm - h_ideal) + 0.2 * n
             scored_n.append((tier, err, n))
         scored_n.sort()
 
@@ -6561,12 +6644,12 @@ class BoardRouter:
             max_h_fit = ((avail - (n - 1) * pitch_gap) / n - flat_top) * 0.5
             h_ideal = diff / (gain_per_mm * n)
             h_top = min(h_ideal, max_h_fit, 2.20)
-            raw_h_cands = [h_top, 0.85 * h_top, 0.70 * h_top, 0.55 * h_top, _MIN_MEANDER_AMP_MM]
+            raw_h_cands = [h_top, 0.85 * h_top, 0.70 * h_top, 0.55 * h_top, min_amp_mm]
             h_cands: list[float] = []
             for hc in raw_h_cands:
                 hc_r = round(float(hc), 3)
-                if hc_r >= _MIN_MEANDER_AMP_MM - 1e-6 and hc_r <= max_h_fit + 1e-6:
-                    hc_clamped = max(_MIN_MEANDER_AMP_MM, min(max_h_fit, hc_r))
+                if hc_r >= min_amp_mm - 1e-6 and hc_r <= max_h_fit + 1e-6:
+                    hc_clamped = max(min_amp_mm, min(max_h_fit, hc_r))
                     if all(abs(hc_clamped - prev) > 0.035 for prev in h_cands):
                         h_cands.append(hc_clamped)
 
@@ -6601,8 +6684,8 @@ class BoardRouter:
                             pts_inner.extend((pA, pB, pC, pD))
                         if self._check_meander_polyline_ok(short_net, layer, x1, y1, x2, y2, pts_inner, hw):
                             gain = n * gain_per_mm * h_try
-                            cand_score = (round(abs(diff - gain), 4), 0 if 0.45 <= h_try <= 1.30 else 1, abs(h_try - 0.80))
-                            if abs(diff - gain) <= 0.08 and 0.45 <= h_try <= 1.35:
+                            cand_score = (round(abs(diff - gain), 4), 0 if min_amp_mm <= h_try <= 1.30 else 1, abs(h_try - 0.80))
+                            if abs(diff - gain) <= 0.08 and min_amp_mm <= h_try <= 1.35:
                                 return pts_inner
                             if best_score is None or cand_score < best_score:
                                 best_score = cand_score
@@ -6610,9 +6693,81 @@ class BoardRouter:
                             break
         return best_pts
 
+    def _try_chamfered_trombone_on_segment(
+        self,
+        short_net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        diff: float,
+        width: float,
+    ) -> list[tuple[float, float]] | None:
+        """Build a 45-degree chamfered U-trombone (135-deg interior bends) for large skews (>= 0.6 mm)."""
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 1.8 or diff < 0.6:
+            return None
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        is_axis = abs(ux) > 0.999 or abs(uy) > 0.999
+        is_diag = abs(abs(ux) - 0.70710678) < 0.02 and abs(abs(uy) - 0.70710678) < 0.02
+        if not (is_axis or is_diag):
+            return None
+        nx_u, ny_u = -uy, ux
+        hw = 0.5 * width
+        c = 0.25
+        min_self_sep = width + max(0.16, self.base_clearance) + 0.02
+        flat_top = max(0.28, min_self_sep)
+        end_margin = max(0.14, 0.85 * width)
+        span = 4.0 * c + flat_top
+        avail = L - 2.0 * end_margin
+        if span > avail + 1e-6:
+            return None
+        base_gain = 4.0 * (math.sqrt(2.0) - 1.0) * c
+        leg_ideal = max(0.25, 0.5 * (diff - base_gain))
+        leg_cap = min(leg_ideal, 6.0)
+        leg_cands: list[float] = []
+        for mult in (1.0, 0.85, 0.70, 0.55, 0.40, 0.25):
+            lv = round(round(leg_cap * mult / 0.05) * 0.05, 4)
+            if lv >= 0.25 and all(abs(lv - prev) > 0.04 for prev in leg_cands):
+                leg_cands.append(lv)
+        if not leg_cands:
+            leg_cands = [0.25]
+
+        best_err: float | None = None
+        best_pts: list[tuple[float, float]] | None = None
+        for leg in leg_cands:
+            seen_starts: list[float] = []
+            for frac in (0.5, 0.35, 0.65):
+                s0 = max(end_margin, min(L - end_margin - span, frac * L - 0.5 * span))
+                if any(abs(s0 - ss) < 0.15 for ss in seen_starts):
+                    continue
+                seen_starts.append(s0)
+                for sign in (1.0, -1.0):
+                    pA = (_rf(x1 + ux * s0), _rf(y1 + uy * s0))
+                    pB = (_rf(x1 + ux * (s0 + c) + sign * nx_u * c), _rf(y1 + uy * (s0 + c) + sign * ny_u * c))
+                    pB2 = (_rf(pB[0] + sign * nx_u * leg), _rf(pB[1] + sign * ny_u * leg))
+                    pC1 = (_rf(pB2[0] + ux * c + sign * nx_u * c), _rf(pB2[1] + uy * c + sign * ny_u * c))
+                    pC2 = (_rf(pC1[0] + ux * flat_top), _rf(pC1[1] + uy * flat_top))
+                    pD1 = (_rf(pC2[0] + ux * c - sign * nx_u * c), _rf(pC2[1] + uy * c - sign * ny_u * c))
+                    pD2 = (_rf(pD1[0] - sign * nx_u * leg), _rf(pD1[1] - sign * ny_u * leg))
+                    pE = (_rf(x1 + ux * (s0 + span)), _rf(y1 + uy * (s0 + span)))
+                    pts_inner = [pA, pB, pB2, pC1, pC2, pD1, pD2, pE]
+                    if self._check_meander_polyline_ok(short_net, layer, x1, y1, x2, y2, pts_inner, hw):
+                        gain = 2.0 * leg + base_gain
+                        err = abs(diff - gain)
+                        if err <= 0.15:
+                            return pts_inner
+                        if best_err is None or err < best_err:
+                            best_err = err
+                            best_pts = pts_inner
+                        break
+        return best_pts
+
     def equalize_diff_pair(self, p_net: str, n_net: str, max_skew_mm: float = 0.5) -> dict[str, Any]:
-        """Insert collision-checked uniform 45-deg trombone meander trains (amp >= 0.40 mm)."""
+        """Insert collision-checked uniform 45-deg trombone meander trains (amp >= 0.40 mm for >= 0.35 mm limits)."""
         target_diff = min(0.35, max_skew_mm * 0.70)
+        eff_min_amp = min(_MIN_MEANDER_AMP_MM, max(0.08, max_skew_mm * 0.60)) if max_skew_mm < 0.35 else _MIN_MEANDER_AMP_MM
         rejected_main: set[tuple[str, str, int, int, int, int]] = set()
         rejected_raw: set[tuple[str, str, int, int, int, int]] = set()
         for _ in range(20):
@@ -6636,36 +6791,34 @@ class BoardRouter:
             else:
                 break
             added = False
-
             cand_routes = [r for r in self.routes_out if r["net"] == short_net and r["layer"] in ("F.Cu", "B.Cu")]
-            for r in cand_routes:
-                layer = r["layer"]
-                pts = r["points_mm"]
-                if len(pts) < 2:
-                    continue
-                width = float(r["width_mm"])
-                cand_idxs = sorted(
-                    range(len(pts) - 1),
-                    key=lambda k: -math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]),
-                )
-                for i in cand_idxs:
+
+            def _try_trombone_pass() -> bool:
+                seg_refs: list[tuple[float, dict[str, Any], int]] = []
+                for r in cand_routes:
+                    pts = r["points_mm"]
+                    for i in range(len(pts) - 1):
+                        seg_refs.append((math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]), r, i))
+                seg_refs.sort(key=lambda item: -item[0])
+                for _, r, i in seg_refs:
+                    layer = r["layer"]
+                    pts = r["points_mm"]
+                    width = float(r["width_mm"])
                     x1, y1 = float(pts[i][0]), float(pts[i][1])
                     x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
                     seg_key = (short_net, layer, round(x1 * 100), round(y1 * 100), round(x2 * 100), round(y2 * 100))
                     if seg_key in active_rejected:
                         continue
-                    meander_pts = self._try_uniform_meander_on_segment(
+                    tromb_pts = self._try_chamfered_trombone_on_segment(
                         short_net, layer, x1, y1, x2, y2, diff, width
                     )
-                    if not meander_pts:
+                    if not tromb_pts:
                         continue
-
                     snap_m = self._snapshot_router_state()
                     pts_before = list(pts)
-                    new_chain = [(x1, y1), *meander_pts, (x2, y2)]
+                    new_chain = [(x1, y1), *tromb_pts, (x2, y2)]
                     self._replace_new_segment(short_net, layer, (x1, y1), (x2, y2), new_chain, width)
-                    r["points_mm"] = pts[: i + 1] + [list(pt) for pt in meander_pts] + pts[i + 1 :]
-
+                    r["points_mm"] = pts[: i + 1] + [list(pt) for pt in tromb_pts] + pts[i + 1 :]
                     rp2_s, _, lp2 = self.net_elec_length(p_net)
                     rn2_s, _, ln2 = self.net_elec_length(n_net)
                     diff_main_new = abs(lp2 - ln2)
@@ -6681,10 +6834,62 @@ class BoardRouter:
                         r["points_mm"] = pts_before
                         active_rejected.add(seg_key)
                         continue
-                    added = True
-                    break
-                if added:
-                    break
+                    return True
+                return False
+
+            if diff > 2.5:
+                added = _try_trombone_pass()
+
+            if not added:
+                for r in cand_routes:
+                    layer = r["layer"]
+                    pts = r["points_mm"]
+                    if len(pts) < 2:
+                        continue
+                    width = float(r["width_mm"])
+                    cand_idxs = sorted(
+                        range(len(pts) - 1),
+                        key=lambda k: -math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]),
+                    )
+                    for i in cand_idxs:
+                        x1, y1 = float(pts[i][0]), float(pts[i][1])
+                        x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
+                        seg_key = (short_net, layer, round(x1 * 100), round(y1 * 100), round(x2 * 100), round(y2 * 100))
+                        if seg_key in active_rejected:
+                            continue
+                        meander_pts = self._try_uniform_meander_on_segment(
+                            short_net, layer, x1, y1, x2, y2, diff, width, min_amp_mm=eff_min_amp
+                        )
+                        if not meander_pts:
+                            continue
+
+                        snap_m = self._snapshot_router_state()
+                        pts_before = list(pts)
+                        new_chain = [(x1, y1), *meander_pts, (x2, y2)]
+                        self._replace_new_segment(short_net, layer, (x1, y1), (x2, y2), new_chain, width)
+                        r["points_mm"] = pts[: i + 1] + [list(pt) for pt in meander_pts] + pts[i + 1 :]
+
+                        rp2_s, _, lp2 = self.net_elec_length(p_net)
+                        rn2_s, _, ln2 = self.net_elec_length(n_net)
+                        diff_main_new = abs(lp2 - ln2)
+                        diff_raw_new = abs((rp2_s + self._net_via_z_sum(p_net)) - (rn2_s + self._net_via_z_sum(n_net)))
+                        if mode == "main":
+                            improved = (diff_main_new < diff_main - 0.02) and (
+                                diff_raw_new <= max(diff_raw + 0.25, max_skew_mm * 0.90)
+                            )
+                        else:
+                            improved = (diff_raw_new < diff_raw - 0.02) and (diff_main_new <= max(max_skew_mm * 0.90, diff_main + 0.05))
+                        if not improved:
+                            self._restore_router_state(snap_m)
+                            r["points_mm"] = pts_before
+                            active_rejected.add(seg_key)
+                            continue
+                        added = True
+                        break
+                    if added:
+                        break
+            if (not added) and diff > max(target_diff, 0.55) and diff <= 2.5:
+                added = _try_trombone_pass()
             if not added:
                 break
 
@@ -6909,7 +7114,8 @@ class BoardRouter:
             return True
 
         existing_net_vias = [(vx, vy, vrad) for vn, vx, vy, vrad in self.vias if vn == net]
-        if existing_net_vias:
+        esc_anchors = list(self.bga_escape_anchors.get(net) or ())
+        if existing_net_vias or esc_anchors:
             via_nodes: list[dict[str, Any]] = []
             for idx_v, (vx, vy, vrad) in enumerate(existing_net_vias):
                 if any(math.hypot(vx - q["x"], vy - q["y"]) < 0.05 for q in uniq):
@@ -6929,6 +7135,25 @@ class BoardRouter:
                         "y": vy,
                         "hw": vrad,
                         "hh": vrad,
+                    }
+                )
+            for idx_e, (ely, ex, ey) in enumerate(esc_anchors):
+                if any(math.hypot(ex - q["x"], ey - q["y"]) < 0.05 for q in uniq):
+                    continue
+                via_nodes.append(
+                    {
+                        "ref": f"BGA_ESC_{idx_e}",
+                        "pnum": "1",
+                        "ptype": "virtual",
+                        "is_bga_escape": True,
+                        "layers": [ely],
+                        "net": net,
+                        "x_mm": ex,
+                        "y_mm": ey,
+                        "x": ex,
+                        "y": ey,
+                        "hw": 0.08,
+                        "hh": 0.08,
                     }
                 )
             if via_nodes:
@@ -7041,6 +7266,20 @@ class BoardRouter:
                 deg += len(self.node_vecs.get((net, ly, kx, ky), ()))
             return deg
 
+        def _bga_node_bias(node: dict[str, Any], island: list[dict[str, Any]]) -> float:
+            if not any(n.get("is_bga_escape") for n in island):
+                return 0.0
+            if node.get("is_bga_escape"):
+                return -30.0 if _pad_degree(node) <= 1 else 5.0
+            if id(node) in self.bga_fanned_pad_ids:
+                return 30.0
+            if str(node.get("ref") or "").startswith("VIA_") and any(
+                id(m) in self.bga_fanned_pad_ids and math.hypot(node["x"] - m["x"], node["y"] - m["y"]) <= 0.85
+                for m in island
+            ):
+                return 30.0
+            return 0.0
+
         is_diff_net = net in self.diff_net_to_pair
         if is_diff_net and 3 <= len(islands) <= 8:
             # Compute shortest open Hamiltonian path (fly-by chain) across islands to prevent T-stubs
@@ -7092,7 +7331,9 @@ class BoardRouter:
                             (
                                 math.hypot(ca["x"] - ra["x"], ca["y"] - ra["y"])
                                 + (3.0 if _pad_degree(ca) >= 2 else 0.0)
-                                + (3.0 if _pad_degree(ra) >= 2 else 0.0),
+                                + (3.0 if _pad_degree(ra) >= 2 else 0.0)
+                                + _bga_node_bias(ca, prev_isl)
+                                + _bga_node_bias(ra, curr_isl),
                                 ca,
                                 ra,
                             )
@@ -7153,7 +7394,9 @@ class BoardRouter:
                     (
                         math.hypot(ca["x"] - ra["x"], ca["y"] - ra["y"])
                         + (3.0 if (is_diff_net and _pad_degree(ca) >= 2) else 0.0)
-                        + (3.0 if (is_diff_net and _pad_degree(ra) >= 2) else 0.0),
+                        + (3.0 if (is_diff_net and _pad_degree(ra) >= 2) else 0.0)
+                        + _bga_node_bias(ca, connected)
+                        + _bga_node_bias(ra, rem_islands[isl_idx]),
                         ca,
                         ra,
                     )
@@ -7164,18 +7407,19 @@ class BoardRouter:
             )
             ok = False
             for idx_p, (_, ca, ra) in enumerate(cand_pairs[:3]):
-                if _try_pair(ca, ra, exp_cap=(None if idx_p == 0 else 4500)):
+                if _try_pair(ca, ra, exp_cap=(None if idx_p == 0 else (15000 if idx_p == 1 else 6000))):
                     ok = True
                     break
             if not ok:
                 ok_all = False
+                c0, r0 = cand_pairs[0][1], cand_pairs[0][2]
                 self.failed_connections.append(
                     {
                         "net": net,
-                        "from": f"{c.get('ref', '')}.{c.get('pnum', '')}",
-                        "to": f"{r.get('ref', '')}.{r.get('pnum', '')}",
-                        "from_xy": [round(float(c["x"]), 4), round(float(c["y"]), 4)],
-                        "to_xy": [round(float(r["x"]), 4), round(float(r["y"]), 4)],
+                        "from": f"{c0.get('ref', '')}.{c0.get('pnum', '')}",
+                        "to": f"{r0.get('ref', '')}.{r0.get('pnum', '')}",
+                        "from_xy": [round(float(c0["x"]), 4), round(float(c0["y"]), 4)],
+                        "to_xy": [round(float(r0["x"]), 4), round(float(r0["y"]), 4)],
                     }
                 )
             connected.extend(rem_islands.pop(isl_idx))
@@ -7204,9 +7448,10 @@ class BoardRouter:
 
         def _aug_islands() -> list[list[dict[str, Any]]]:
             existing_vias = [(vx, vy, vrad) for vn, vx, vy, vrad in self.vias if vn == net]
-            if not existing_vias:
+            esc_anchors = list(self.bga_escape_anchors.get(net) or ())
+            if not existing_vias and not esc_anchors:
                 return self._net_connected_islands(net, uniq)
-            via_nodes = [
+            via_nodes: list[dict[str, Any]] = [
                 {
                     "ref": f"VIA_{idx_v}", "pnum": "1", "ptype": "thru_hole",
                     "layers": list(self.layers), "net": net,
@@ -7214,6 +7459,16 @@ class BoardRouter:
                 }
                 for idx_v, (vx, vy, vrad) in enumerate(existing_vias)
             ]
+            for idx_e, (ely, ex, ey) in enumerate(esc_anchors):
+                if any(math.hypot(ex - q["x"], ey - q["y"]) < 0.05 for q in uniq):
+                    continue
+                via_nodes.append(
+                    {
+                        "ref": f"BGA_ESC_{idx_e}", "pnum": "1", "ptype": "virtual",
+                        "is_bga_escape": True, "layers": [ely], "net": net,
+                        "x_mm": ex, "y_mm": ey, "x": ex, "y": ey, "hw": 0.08, "hh": 0.08,
+                    }
+                )
             real_ids = {id(n) for n in uniq}
             return [
                 isl for isl in self._net_connected_islands(net, uniq + via_nodes)
@@ -7239,12 +7494,23 @@ class BoardRouter:
                 if ep is not None and ep.get("ptype") == "smd" and ep not in endpoint_pads:
                     endpoint_pads.append(ep)
 
-        self._escape_smd_pads_to_layer(net, width, eff_alt, pads=endpoint_pads, gnd_stitch=gnd_stitch, role=role)
-        # Purge stale failed entries for this net before retrying via alt layer
-        self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
         prev_exp = self.max_expansions_override
         self.max_expansions_override = max(prev_exp or 0, 65000 if self.has_ultra_fine_pitch else 25000)
         try:
+            self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
+            ok_clean = self.route_net_mst(
+                net, width, self.signal_layers, allow_vias=True, prefer_layer=self.signal_layers[0],
+                gnd_stitch=gnd_stitch, fallback_vias=True, role=role,
+            )
+            if ok_clean and len(_aug_islands()) <= 1:
+                self.flush_pending_stitch_vias()
+                self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
+                return True
+            self._restore_router_state(snap)
+
+            self._escape_smd_pads_to_layer(net, width, eff_alt, pads=endpoint_pads, gnd_stitch=gnd_stitch, role=role)
+            # Purge stale failed entries for this net before retrying via alt layer
+            self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
             route_layers = [eff_alt] + [ly for ly in self.signal_layers if ly != eff_alt]
             ok = self.route_net_mst(
                 net, width, route_layers, allow_vias=True, prefer_layer=eff_alt,
@@ -7395,6 +7661,499 @@ class BoardRouter:
                 break
         return chamfered
 
+    def _dedup_collinear_new_segments(self) -> int:
+        """Merge overlapping collinear same-net segments in `self.new_segments`, splitting at T-junctions."""
+        groups: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for idx, s in enumerate(self.new_segments):
+            net = str(s.get("net") or "")
+            layer = str(s.get("layer") or "")
+            if net and layer:
+                groups[(net, layer)].append(idx)
+
+        drop_indices: set[int] = set()
+        replacements: list[dict[str, Any]] = []
+        merged_count = 0
+
+        for (net, layer), idxs in groups.items():
+            if len(idxs) < 2:
+                continue
+            segs_data: list[tuple[int, float, float, float, float, float, float, float]] = []
+            for idx in idxs:
+                s = self.new_segments[idx]
+                x1, y1 = float(s["start"][0]), float(s["start"][1])
+                x2, y2 = float(s["end"][0]), float(s["end"][1])
+                L = math.hypot(x2 - x1, y2 - y1)
+                if L <= 1e-5:
+                    continue
+                ux, uy = (x2 - x1) / L, (y2 - y1) / L
+                if ux < -1e-4 or (abs(ux) <= 1e-4 and uy < 0.0):
+                    ux, uy = -ux, -uy
+                segs_data.append((idx, x1, y1, x2, y2, ux, uy, L))
+
+            clusters: list[list[tuple[int, float, float, float, float, float, float, float]]] = []
+            for item in segs_data:
+                _, x1, y1, _, _, ux, uy, _ = item
+                placed = False
+                for cl in clusters:
+                    _, ax, ay, _, _, aux, auy, _ = cl[0]
+                    if abs(ux * auy - uy * aux) < 1e-4:
+                        perp = abs((x1 - ax) * (-auy) + (y1 - ay) * aux)
+                        if perp < 2e-3:
+                            cl.append(item)
+                            placed = True
+                            break
+                if not placed:
+                    clusters.append([item])
+
+            for c_i, cl in enumerate(clusters):
+                if len(cl) < 2:
+                    continue
+                _, ax, ay, _, _, ux, uy, _ = cl[0]
+                intervals: list[tuple[float, float]] = []
+                for _, x1, y1, x2, y2, _, _, _ in cl:
+                    t1 = (x1 - ax) * ux + (y1 - ay) * uy
+                    t2 = (x2 - ax) * ux + (y2 - ay) * uy
+                    intervals.append((min(t1, t2), max(t1, t2)))
+                has_overlap = False
+                iv_sorted = sorted(intervals)
+                for (a0, a1), (b0, b1) in zip(iv_sorted, iv_sorted[1:]):
+                    if b0 < a1 - 1e-3:
+                        has_overlap = True
+                        break
+                if not has_overlap:
+                    continue
+
+                # Merge overlapping intervals into minimal union
+                merged_ivs: list[list[float]] = []
+                for t0, t1 in iv_sorted:
+                    if merged_ivs and t0 <= merged_ivs[-1][1] + 1e-3:
+                        merged_ivs[-1][1] = max(merged_ivs[-1][1], t1)
+                    else:
+                        merged_ivs.append([t0, t1])
+
+                # Collect T-junction / via / pad split points lying on this line
+                cand_pts: list[tuple[float, float]] = []
+                for o_i, ocl in enumerate(clusters):
+                    if o_i == c_i:
+                        continue
+                    for _, ox1, oy1, ox2, oy2, _, _, _ in ocl:
+                        cand_pts.append((ox1, oy1))
+                        cand_pts.append((ox2, oy2))
+                for vn, vx, vy, _ in self.vias:
+                    if vn == net:
+                        cand_pts.append((vx, vy))
+                for p in self.net_pads.get(net) or ():
+                    if layer in p.get("layers", ()):
+                        cand_pts.append((float(p["x"]), float(p["y"])))
+
+                split_ts: list[float] = []
+                for px, py in cand_pts:
+                    perp = abs((px - ax) * (-uy) + (py - ay) * ux)
+                    if perp < 2e-3:
+                        split_ts.append((px - ax) * ux + (py - ay) * uy)
+                split_ts.sort()
+
+                cl_objs = [self.new_segments[it[0]] for it in cl]
+                eff_w = max(float(o["width_mm"]) for o in cl_objs)
+                eff_locked = any(bool(o.get("locked")) for o in cl_objs)
+                eff_role = str(cl_objs[0].get("role") or "signal")
+                for it in cl:
+                    drop_indices.add(it[0])
+                merged_count += len(cl)
+
+                for lo, hi in merged_ivs:
+                    pts_t = [lo]
+                    for st in split_ts:
+                        if lo + 1e-3 < st < hi - 1e-3 and st - pts_t[-1] > 1e-3:
+                            pts_t.append(st)
+                    pts_t.append(hi)
+                    for ta, tb in zip(pts_t, pts_t[1:]):
+                        if tb - ta <= 1e-4:
+                            continue
+                        replacements.append(
+                            {
+                                "net": net,
+                                "layer": layer,
+                                "start": (_rf(ax + ta * ux), _rf(ay + ta * uy)),
+                                "end": (_rf(ax + tb * ux), _rf(ay + tb * uy)),
+                                "width_mm": _rf(eff_w),
+                                "locked": eff_locked,
+                                "role": eff_role,
+                            }
+                        )
+
+        if drop_indices:
+            self.new_segments = [s for i, s in enumerate(self.new_segments) if i not in drop_indices] + replacements
+        return merged_count
+
+    def _prune_redundant_same_net_copper(self) -> int:
+        """Cut short cycle/lollipop detours, prune dead-end antennas, and shortcut acute <85deg corners."""
+        import heapq
+        from collections import deque
+
+        failed_nets = {str(fc.get("net") or "") for fc in self.failed_connections}
+        groups: dict[str, list[int]] = defaultdict(list)
+        for idx, s in enumerate(self.new_segments):
+            net = str(s.get("net") or "")
+            if (
+                not net
+                or net in failed_nets
+                or net in self.diff_net_to_pair
+                or net in self.plane_nets_via_only
+                or net in self.gnd_net_names
+            ):
+                continue
+            groups[net].append(idx)
+
+        def _vkey(ly: str, x: float, y: float) -> tuple[str, int, int]:
+            return (ly, round(x * 1000), round(y * 1000))
+
+        def _vec_angle_deg(v1: tuple[float, float], v2: tuple[float, float]) -> float:
+            n1, n2 = math.hypot(v1[0], v1[1]), math.hypot(v2[0], v2[1])
+            if n1 < 1e-6 or n2 < 1e-6:
+                return 180.0
+            c = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+            return math.degrees(math.acos(c))
+
+        drop_indices: set[int] = set()
+        replacements: list[dict[str, Any]] = []
+        pruned_total = 0
+
+        for net, idxs in groups.items():
+            if not idxs:
+                continue
+            # Edge record: (u, v, layer, p1, p2, seg_len, removable, role, width_mm, orig_idx)
+            edges: list[tuple[tuple[str, int, int], tuple[str, int, int], str, tuple[float, float], tuple[float, float], float, bool, str, float, int | None]] = []
+            for idx in idxs:
+                s = self.new_segments[idx]
+                ly = str(s["layer"])
+                p1 = (float(s["start"][0]), float(s["start"][1]))
+                p2 = (float(s["end"][0]), float(s["end"][1]))
+                L = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                if L <= 1e-5:
+                    drop_indices.add(idx)
+                    pruned_total += 1
+                    continue
+                u, v = _vkey(ly, p1[0], p1[1]), _vkey(ly, p2[0], p2[1])
+                if u == v:
+                    drop_indices.add(idx)
+                    pruned_total += 1
+                    continue
+                role = str(s.get("role") or "signal")
+                rem = (not bool(s.get("locked"))) and role not in ("plane_via", "stitch", "belly", "prefanout_soft")
+                edges.append((u, v, ly, p1, p2, L, rem, role, float(s["width_mm"]), idx))
+
+            if not edges:
+                continue
+            pinned: set[tuple[str, int, int]] = set()
+            vertical_adj: dict[tuple[str, int, int], list[tuple[str, int, int]]] = defaultdict(list)
+
+            def _link_vertical(rx: int, ry: int, layers_list: list[str]) -> None:
+                vlist = [(ly, rx, ry) for ly in layers_list]
+                for va in vlist:
+                    for vb in vlist:
+                        if va != vb and vb not in vertical_adj[va]:
+                            vertical_adj[va].append(vb)
+
+            pin_pads: list[dict[str, Any]] = [p for p in self.pads if p.get("net") == net]
+            seen_pad_ids = {id(p) for p in pin_pads}
+            for p in self.net_pads.get(net) or ():
+                if id(p) in seen_pad_ids or p.get("ptype") == "virtual" or p.get("is_bga_escape"):
+                    continue
+                pin_pads.append(p)
+                seen_pad_ids.add(id(p))
+            for p in pin_pads:
+                px, py = float(p["x"]), float(p["y"])
+                rx, ry = round(px * 1000), round(py * 1000)
+                plys = [str(ly) for ly in (p.get("layers") or ())]
+                for ly in plys:
+                    pinned.add((ly, rx, ry))
+                if p.get("ptype") == "thru_hole" and len(plys) > 1:
+                    _link_vertical(rx, ry, plys)
+
+            seen_eps: set[tuple[str, int, int]] = set()
+            for u, v, ly, p1, p2, _L, _rem, _role, seg_w, _oi in edges:
+                pad_tol = 0.5 * seg_w + 0.05
+                for vkey, pt in ((u, p1), (v, p2)):
+                    if vkey in seen_eps or vkey in pinned:
+                        continue
+                    seen_eps.add(vkey)
+                    for p in pin_pads:
+                        if not _pad_matches_layer(ly, p):
+                            continue
+                        if _segment_to_pad_edge_dist(pt, pt, p) <= pad_tol:
+                            pinned.add(vkey)
+                            pcenter = (ly, round(float(p["x"]) * 1000), round(float(p["y"]) * 1000))
+                            if vkey != pcenter:
+                                if pcenter not in vertical_adj[vkey]:
+                                    vertical_adj[vkey].append(pcenter)
+                                if vkey not in vertical_adj[pcenter]:
+                                    vertical_adj[pcenter].append(vkey)
+                            break
+
+            for vn, vx, vy, _ in self.vias:
+                if vn == net:
+                    rx, ry = round(float(vx) * 1000), round(float(vy) * 1000)
+                    for ly in self.layers:
+                        pinned.add((ly, rx, ry))
+                    _link_vertical(rx, ry, list(self.layers))
+
+            for ly in self.layers:
+                for seg in self.segs.get(ly, ()):
+                    if seg[0] != net:
+                        continue
+                    sid = id(seg)
+                    if sid not in self._preloaded_seg_ids and sid not in self._unlocked_preloaded_seg_nodes:
+                        continue
+                    _sn, sx1, sy1, sx2, sy2, _shw = seg
+                    u, v = _vkey(ly, sx1, sy1), _vkey(ly, sx2, sy2)
+                    pinned.add(u)
+                    pinned.add(v)
+                    L = math.hypot(sx2 - sx1, sy2 - sy1)
+                    edges.append((u, v, ly, (sx1, sy1), (sx2, sy2), L, False, "preloaded", 0.2, None))
+
+            active: set[int] = set(range(len(edges)))
+
+            def _build_adj(act: set[int]) -> dict[tuple[str, int, int], list[tuple[int, tuple[str, int, int]]]]:
+                adj: dict[tuple[str, int, int], list[tuple[int, tuple[str, int, int]]]] = defaultdict(list)
+                for ei in act:
+                    u, v = edges[ei][0], edges[ei][1]
+                    adj[u].append((ei, v))
+                    adj[v].append((ei, u))
+                return adj
+
+            def _term_comps(act: set[int]) -> list[set[tuple[str, int, int]]]:
+                adj = _build_adj(act)
+                seen: set[tuple[str, int, int]] = set()
+                comps: list[set[tuple[str, int, int]]] = []
+                for root in pinned:
+                    if root in seen:
+                        continue
+                    q = deque([root])
+                    seen.add(root)
+                    comp: set[tuple[str, int, int]] = set()
+                    while q:
+                        cur = q.popleft()
+                        if cur in pinned:
+                            comp.add(cur)
+                        for _ei, nb in adj.get(cur, ()):
+                            if nb not in seen:
+                                seen.add(nb)
+                                q.append(nb)
+                        for nb in vertical_adj.get(cur, ()):
+                            if nb not in seen:
+                                seen.add(nb)
+                                q.append(nb)
+                    if len(comp) >= 2:
+                        comps.append(comp)
+                return comps
+
+            init_comps = _term_comps(active)
+
+            def _preserves_conn(act: set[int]) -> bool:
+                if not init_comps:
+                    return True
+                adj = _build_adj(act)
+                for comp in init_comps:
+                    it = iter(comp)
+                    src = next(it)
+                    seen = {src}
+                    q = deque([src])
+                    rem_need = len(comp) - 1
+                    while q and rem_need > 0:
+                        cur = q.popleft()
+                        for _ei, nb in adj.get(cur, ()):
+                            if nb not in seen:
+                                seen.add(nb)
+                                if nb in comp:
+                                    rem_need -= 1
+                                q.append(nb)
+                        for nb in vertical_adj.get(cur, ()):
+                            if nb not in seen:
+                                seen.add(nb)
+                                if nb in comp:
+                                    rem_need -= 1
+                                q.append(nb)
+                    if rem_need > 0:
+                        return False
+                return True
+
+            def _prune_dead_ends(act: set[int]) -> None:
+                changed = True
+                while changed:
+                    changed = False
+                    adj = _build_adj(act)
+                    for v, inc in list(adj.items()):
+                        if v in pinned:
+                            continue
+                        if len(inc) + len(vertical_adj.get(v, ())) == 1 and len(inc) == 1:
+                            ei = inc[0][0]
+                            if edges[ei][6] and ei in act:
+                                act.remove(ei)
+                                changed = True
+
+            def _edge_dir_from(ei: int, v: tuple[str, int, int]) -> tuple[float, float]:
+                u, w, _ly, p1, p2 = edges[ei][:5]
+                return (p2[0] - p1[0], p2[1] - p1[1]) if v == u else (p1[0] - p2[0], p1[1] - p2[1])
+
+            def _short_alt_path(act: set[int], skip_ei: int, src: tuple[str, int, int], dst: tuple[str, int, int], max_len: float = 12.0) -> bool:
+                adj = _build_adj(act - {skip_ei})
+                pq: list[tuple[float, tuple[str, int, int]]] = [(0.0, src)]
+                best: dict[tuple[str, int, int], float] = {src: 0.0}
+                while pq:
+                    d, cur = heapq.heappop(pq)
+                    if d > max_len or d > best.get(cur, 1e18):
+                        continue
+                    if cur == dst:
+                        return True
+                    for ei, nb in adj.get(cur, ()):
+                        nd = d + edges[ei][5]
+                        if nd <= max_len and nd < best.get(nb, 1e18):
+                            best[nb] = nd
+                            heapq.heappush(pq, (nd, nb))
+                    for nb in vertical_adj.get(cur, ()):
+                        if d < best.get(nb, 1e18):
+                            best[nb] = d
+                            heapq.heappush(pq, (d, nb))
+                return False
+
+            _prune_dead_ends(active)
+            for _cut_iter in range(64):
+                adj = _build_adj(active)
+                cands: list[tuple[tuple[int, int, float], int]] = []
+                for ei in active:
+                    u, v, ly, _p1, _p2, L, rem, role, _w, _oi = edges[ei]
+                    if not rem:
+                        continue
+                    is_acute = False
+                    for ep in (u, v):
+                        dv = _edge_dir_from(ei, ep)
+                        for o_ei, _nb in adj.get(ep, ()):
+                            if o_ei == ei or edges[o_ei][2] != ly:
+                                continue
+                            if _vec_angle_deg(dv, _edge_dir_from(o_ei, ep)) < 85.0:
+                                is_acute = True
+                                break
+                        if is_acute:
+                            break
+                    in_cycle = _short_alt_path(active, ei, u, v, 12.0)
+                    if (is_acute or in_cycle) and _preserves_conn(active - {ei}):
+                        prio = (0 if is_acute else 1, 0 if role != "fanout" else 1, -L)
+                        cands.append((prio, ei))
+                if not cands:
+                    break
+                cands.sort(key=lambda it: it[0])
+                active.remove(cands[0][1])
+                _prune_dead_ends(active)
+
+            # Pass 3: Degree-2 acute (<85deg) corner & 1-hop hairpin chain octilinear shortcut
+            adj = _build_adj(active)
+            used_cut: set[int] = set()
+            for b, inc in list(adj.items()):
+                if b in pinned or len(inc) != 2 or vertical_adj.get(b):
+                    continue
+                (i1, a), (i2, c) = inc
+                if i1 in used_cut or i2 in used_cut or i1 not in active or i2 not in active:
+                    continue
+                if not (edges[i1][6] and edges[i2][6]) or edges[i1][2] != edges[i2][2] or a == c:
+                    continue
+                ly = edges[i1][2]
+                v1 = _edge_dir_from(i1, b)
+                v2 = _edge_dir_from(i2, b)
+                if _vec_angle_deg(v1, v2) >= 85.0:
+                    continue
+
+                def _step_deg2(v_node: tuple[str, int, int], ei_in: int) -> tuple[int, tuple[str, int, int]] | None:
+                    if v_node in pinned or vertical_adj.get(v_node):
+                        return None
+                    inc_v = adj.get(v_node, ())
+                    if len(inc_v) != 2:
+                        return None
+                    ei_n, v_n = inc_v[1] if inc_v[0][0] == ei_in else inc_v[0]
+                    if ei_n in used_cut or ei_n not in active or not edges[ei_n][6] or edges[ei_n][2] != ly:
+                        return None
+                    return (ei_n, v_n)
+
+                spans: list[tuple[tuple[str, int, int], tuple[str, int, int], list[int]]] = [(a, c, [i1, i2])]
+                prev_a = _step_deg2(a, i1)
+                next_c = _step_deg2(c, i2)
+                if prev_a is not None:
+                    spans.append((prev_a[1], c, [prev_a[0], i1, i2]))
+                if next_c is not None:
+                    spans.append((a, next_c[1], [i1, i2, next_c[0]]))
+                if prev_a is not None and next_c is not None and prev_a[0] != next_c[0]:
+                    spans.append((prev_a[1], next_c[1], [prev_a[0], i1, i2, next_c[0]]))
+
+                replaced = False
+                for ep_a, ep_c, span_edges in spans:
+                    span_set = set(span_edges)
+                    if ep_a == ep_c or len(span_set) != len(span_edges):
+                        continue
+                    if any(ei in used_cut or ei not in active for ei in span_edges):
+                        continue
+                    if sum(edges[ei][5] for ei in span_edges) > 4.5:
+                        continue
+                    e_first, e_last = edges[span_edges[0]], edges[span_edges[-1]]
+                    pa = e_first[3] if e_first[0] == ep_a else e_first[4]
+                    pc = e_last[3] if e_last[0] == ep_c else e_last[4]
+                    dx, dy = pc[0] - pa[0], pc[1] - pa[1]
+                    w = min(edges[ei][8] for ei in span_edges)
+                    hw = 0.5 * w
+                    cand_polys: list[list[tuple[float, float]]] = []
+                    if abs(dx) < 1e-4 or abs(dy) < 1e-4 or abs(abs(dx) - abs(dy)) < 1e-3:
+                        cand_polys.append([pa, pc])
+                    else:
+                        d_diag = min(abs(dx), abs(dy))
+                        sx = 1.0 if dx >= 0 else -1.0
+                        sy = 1.0 if dy >= 0 else -1.0
+                        m1 = (_rf(pa[0] + sx * d_diag), _rf(pa[1] + sy * d_diag))
+                        m2 = (_rf(pc[0] - sx * d_diag), _rf(pc[1] - sy * d_diag))
+                        cand_polys.extend(([pa, m1, pc], [pa, m2, pc]))
+                    for pts in cand_polys:
+                        if len(pts) == 3:
+                            ang_m = _vec_angle_deg(
+                                (pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]),
+                                (pts[2][0] - pts[1][0], pts[2][1] - pts[1][1]),
+                            )
+                            if ang_m < 130.0:
+                                continue
+                        va_out = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+                        vc_out = (pts[-2][0] - pts[-1][0], pts[-2][1] - pts[-1][1])
+                        if any(
+                            o_ei not in span_set and edges[o_ei][2] == ly and _vec_angle_deg(va_out, _edge_dir_from(o_ei, ep_a)) < 86.0
+                            for o_ei, _ in adj.get(ep_a, ())
+                        ):
+                            continue
+                        if any(
+                            o_ei not in span_set and edges[o_ei][2] == ly and _vec_angle_deg(vc_out, _edge_dir_from(o_ei, ep_c)) < 86.0
+                            for o_ei, _ in adj.get(ep_c, ())
+                        ):
+                            continue
+                        if not all(self.seg_ok(net, ly, p0[0], p0[1], p1[0], p1[1], hw) for p0, p1 in zip(pts, pts[1:])):
+                            continue
+                        for ei in span_edges:
+                            active.remove(ei)
+                        used_cut.update(span_set)
+                        for p0, p1 in zip(pts, pts[1:]):
+                            if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 1e-4:
+                                replacements.append({
+                                    "net": net, "layer": ly, "start": (_rf(p0[0]), _rf(p0[1])),
+                                    "end": (_rf(p1[0]), _rf(p1[1])), "width_mm": _rf(w), "locked": False, "role": "signal",
+                                })
+                        replaced = True
+                        break
+                    if replaced:
+                        break
+
+            for ei, e in enumerate(edges):
+                if e[9] is not None and ei not in active:
+                    drop_indices.add(e[9])
+                    pruned_total += 1
+
+        if drop_indices or replacements:
+            self.new_segments = [s for i, s in enumerate(self.new_segments) if i not in drop_indices] + replacements
+        return pruned_total
+
     def emit_to_pcb_ast(self) -> tuple[int, int]:
         """Prune ripped-up unlocked preloaded nodes and append newly created segments and vias to `self.pcb_root`."""
         if self._removed_pcb_nodes:
@@ -7524,6 +8283,7 @@ def _run_pathfinder_reroute(
             seen_items: set[tuple[str, str]] = set()
             seen_fnets: set[str] = set()
             aabbs: list[tuple[float, float, float, float]] = []
+            endpoint_pts: list[tuple[float, float]] = []
             for fc in router.failed_connections:
                 fn = str(fc.get("net") or "")
                 if fn in router.diff_net_to_pair:
@@ -7540,6 +8300,10 @@ def _run_pathfinder_reroute(
                         failed_items.append(key)
                         seen_fnets.add(fn)
                 fxy, txy = fc.get("from_xy"), fc.get("to_xy")
+                if fxy:
+                    endpoint_pts.append((float(fxy[0]), float(fxy[1])))
+                if txy:
+                    endpoint_pts.append((float(txy[0]), float(txy[1])))
                 if fxy and txy:
                     aabbs.append((min(float(fxy[0]), float(txy[0])) - 3.0, min(float(fxy[1]), float(txy[1])) - 3.0,
                                   max(float(fxy[0]), float(txy[0])) + 3.0, max(float(fxy[1]), float(txy[1])) + 3.0))
@@ -7561,6 +8325,12 @@ def _run_pathfinder_reroute(
                     for gx in range(max(0, int(math.floor(x0 - router.origin_x))), min(int(math.ceil(router.board_w)), int(math.ceil(x1 - router.origin_x))) + 1):
                         for gy in range(max(0, int(math.floor(y0 - router.origin_y))), min(int(math.ceil(router.board_h)), int(math.ceil(y1 - router.origin_y))) + 1):
                             router.history_cost[(ly, gx, gy)] = router.history_cost.get((ly, gx, gy), 0.0) + hist_step
+            for ex, ey in endpoint_pts:
+                x0, y0, x1, y1 = ex - 2.0, ey - 2.0, ex + 2.0, ey + 2.0
+                for ly in sig_layers:
+                    for gx in range(max(0, int(math.floor(x0 - router.origin_x))), min(int(math.ceil(router.board_w)), int(math.ceil(x1 - router.origin_x))) + 1):
+                        for gy in range(max(0, int(math.floor(y0 - router.origin_y))), min(int(math.ceil(router.board_h)), int(math.ceil(y1 - router.origin_y))) + 1):
+                            router.history_cost[(ly, gx, gy)] = router.history_cost.get((ly, gx, gy), 0.0) + 3.0 * hist_step
             victim_hits: dict[tuple[str, str], int] = defaultdict(int)
             for s in router.new_segments:
                 snet = str(s.get("net") or "")
@@ -7574,6 +8344,14 @@ def _run_pathfinder_reroute(
                 sx1, sy1, sx2, sy2 = float(s["start"][0]), float(s["start"][1]), float(s["end"][0]), float(s["end"][1])
                 if any(max(sx1, sx2) >= x0 and min(sx1, sx2) <= x1 and max(sy1, sy2) >= y0 and min(sy1, sy2) <= y1 for x0, y0, x1, y1 in aabbs):
                     victim_hits[item] += 1
+                vx, vy = sx2 - sx1, sy2 - sy1
+                len2 = vx * vx + vy * vy
+                for ex, ey in endpoint_pts:
+                    if ex < min(sx1, sx2) - 2.5 or ex > max(sx1, sx2) + 2.5 or ey < min(sy1, sy2) - 2.5 or ey > max(sy1, sy2) + 2.5:
+                        continue
+                    t = max(0.0, min(1.0, ((ex - sx1) * vx + (ey - sy1) * vy) / len2)) if len2 > 1e-9 else 0.0
+                    if math.hypot(ex - (sx1 + t * vx), ey - (sy1 + t * vy)) <= 2.5:
+                        victim_hits[item] += 25
             if is_recovery_mode:
                 for ly in router.layers:
                     for seg in router.segs[ly]:
@@ -7642,15 +8420,6 @@ def _net_hpwl(pads: list[dict[str, Any]]) -> float:
     xs = [float(p["x"]) for p in pads]
     ys = [float(p["y"]) for p in pads]
     return (max(xs) - min(xs)) + (max(ys) - min(ys))
-
-
-_DEFAULT_HYBRID_LOCK_CLASSES: tuple[str, ...] = (
-    "RF_50",
-    "HS_CLK",
-    "DIFF_PAIR",
-    "USB_DIFF",
-    "ETH_DIFF",
-)
 
 
 def _execute_routing_tiers(
@@ -7734,9 +8503,21 @@ def _execute_routing_tiers(
         router.route_net_mst(net, **cfg)
     router.flush_pending_stitch_vias()
 
-    # Tier 2: Differential pairs + intra-component pre-clustering + guided companion N-net routing + meander equalization
+    # Tier 2: Ordered differential-pair bundles + remaining pairs + meander equalization
+    if __package__ == "scripts._routing":
+        from .fine_pitch import route_diff_pair_bundles
+    else:
+        from _routing.fine_pitch import route_diff_pair_bundles
+    bundle_res = route_diff_pair_bundles(
+        router, default_layer, sig_layers, diff_reports_by_base, diff_route_cfg,
+        target_nets=target_nets, critical_only=critical_only, lock_cls_set=lock_cls_set,
+    )
+    bundle_bases = bundle_res["routed_bases"]
+    diff_nets_routed.extend(
+        dn for dn in bundle_res["routed_nets"] if len(router.net_pads.get(dn) or ()) >= 2
+    )
     for base, sides in sorted(router.diff_pairs.items()):
-        if base in prio_set:
+        if base in prio_set or base in bundle_bases:
             continue
         p_net, n_net = sides["P"], sides["N"]
         if target_nets is not None and p_net not in target_nets and n_net not in target_nets:
@@ -7828,6 +8609,7 @@ def _execute_routing_tiers(
         "net_route_cfg": net_route_cfg,
         "diff_reports_by_base": diff_reports_by_base,
         "diff_route_cfg": diff_route_cfg,
+        "diff_bundles": bundle_res["bundles"],
         "routed_rf_clk": routed_rf_clk,
         "deferred_rf_clk": deferred_rf_clk,
         "diff_nets_routed": diff_nets_routed,
@@ -7918,8 +8700,27 @@ def route_pcb_astar(
         return bool({c.upper() for c in rules.net_classes(net_name)} & lock_cls_set)
 
     is_recovery_mode = target_nets is not None
+    bga_report: dict[str, Any] = {
+        "detected": [], "unsupported": [], "power_vias": 0, "signal_vias": 0,
+        "vip_vias": 0, "escaped_inner_signals": 0, "warnings": [],
+    }
     if not is_recovery_mode:
         router.run_close_pad_deduplication(threshold_mm=0.15)
+        r_cfg = (contract or {}).get("routing") if isinstance((contract or {}).get("routing"), dict) else {}
+        bga_cfg = r_cfg.get("bga") if isinstance(r_cfg.get("bga"), dict) else {}
+        astar_sub = r_cfg.get("astar") if isinstance(r_cfg.get("astar"), dict) else {}
+        if bga_cfg.get("enable", True):
+            if __package__ == "scripts._routing":
+                from .bga_fanout import fanout_bga_packages
+            else:
+                from _routing.bga_fanout import fanout_bga_packages
+            enable_vip = bool(bga_cfg.get("enable_vip") or astar_sub.get("enable_vip"))
+            bga_report = fanout_bga_packages(router, enable_vip=enable_vip)
+        if __package__ == "scripts._routing":
+            from .fine_pitch import fanout_interleaved_connector_gnd_inward
+        else:
+            from _routing.fine_pitch import fanout_interleaved_connector_gnd_inward
+        fanout_interleaved_connector_gnd_inward(router)
         router.drop_plane_vias()
         router.fanout_belly_power_pads()
         router.fanout_fine_pitch_power_neckdown()
@@ -8128,6 +8929,14 @@ def route_pcb_astar(
             )
             router.flush_pending_stitch_vias()
 
+    if router.allow_vias and not critical_only:
+        router.flush_pending_stitch_vias()
+        hs_check = router.hs_nets | set(router.diff_net_to_pair.keys())
+        for vn, vx, vy, _ in list(router.vias):
+            if vn in hs_check:
+                router.place_gnd_stitch_near(vx, vy)
+    router._dedup_collinear_new_segments()
+    router._prune_redundant_same_net_copper()
     seg_added, via_added = router.emit_to_pcb_ast()
     diff_reports = [diff_reports_by_base[b] for b in sorted(diff_reports_by_base)]
 
@@ -8185,6 +8994,8 @@ def route_pcb_astar(
         "diff_priority_retry_accepted": diff_priority_retry_accepted,
         "released_diff_pairs": released_diff_pairs,
         "residual_2via_escaped_nets": residual_2via_escaped_nets,
+        "bga_fanout": bga_report,
+        "diff_bundles": tier_res.get("diff_bundles", []),
         "failed_connections": router.failed_connections,
     }
 

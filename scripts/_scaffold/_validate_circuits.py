@@ -6,7 +6,10 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from _sexp import is_gnd_name
+if __package__ == "scripts._scaffold":
+    from .._sexp import is_gnd_name
+else:
+    from _sexp import is_gnd_name
 
 _PWR_KEYWORDS = (
     "3V3",

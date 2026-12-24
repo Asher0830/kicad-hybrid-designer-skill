@@ -9,7 +9,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from _sexp import QuotedStr, find_all_sub, find_sub, parse_sexp
+if __package__ == "scripts._scaffold":
+    from .._sexp import QuotedStr, find_all_sub, find_sub, parse_sexp
+else:
+    from _sexp import QuotedStr, find_all_sub, find_sub, parse_sexp
 
 from .contract import _rf, new_uuid
 
@@ -735,6 +738,8 @@ def make_pwr_flag_instance(
     y_mm: float,
     project: str,
     root_uuid: str,
+    *,
+    instance_path: str | None = None,
 ) -> list:
     """Create a schematic symbol instance for `power:PWR_FLAG` at `(x_mm, y_mm)`."""
     inst_uuid = str(new_uuid())
@@ -784,7 +789,7 @@ def make_pwr_flag_instance(
                 QuotedStr(project),
                 [
                     "path",
-                    QuotedStr(f"/{root_uuid}"),
+                    QuotedStr(instance_path or f"/{root_uuid}"),
                     ["reference", QuotedStr(ref_name)],
                     ["unit", 1],
                 ],

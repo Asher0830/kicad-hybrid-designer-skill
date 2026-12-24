@@ -343,7 +343,7 @@ class TestTier1F4NetClassDru(unittest.TestCase):
 
     def test_t1_f4_02_resources_dru_parse_and_use_canonical_netclasses(self) -> None:
         dru_files = sorted(RESOURCES_DIR.glob("*.kicad_dru"))
-        self.assertEqual(len(dru_files), 3)
+        self.assertEqual(len(dru_files), 5)
         for dru_path in dru_files:
             text = dru_path.read_text(encoding="utf-8")
             forms = _sexp.parse_sexp_all(text)

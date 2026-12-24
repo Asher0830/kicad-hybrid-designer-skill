@@ -14,10 +14,10 @@ from typing import Any
 
 try:
     from .._kicad_env import kicad_format_profile
-    from .._sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp, parse_xy
+    from .._sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, is_gnd_name, parse_sexp, parse_xy
 except ImportError:
     from _kicad_env import kicad_format_profile
-    from _sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, parse_sexp, parse_xy
+    from _sexp import QuotedStr, dump_sexp, find_all_sub, find_sub, is_gnd_name, parse_sexp, parse_xy
 
 from .contract import (
     CANONICAL_NETCLASSES,
@@ -274,6 +274,8 @@ def build_kicad_pcb(
         and min_board_smd_pitch <= 0.50 + 1e-6
     )
     for pour in contract.get("pours", []):
+        if pour.get("auto_island") and len(pour.get("points_mm") or ()) < 3:
+            continue
         if is_fine_4l_hs and pour["layer"] == "F.Cu" and not bool(pour.get("force", False)):
             continue
         pnet = pour["net"]
@@ -341,6 +343,7 @@ def _wire_and_label_for_pin(
     net_name: str,
     *,
     force_horizontal_left: bool = False,
+    global_nets: set[str] | None = None,
 ) -> list[list]:
     if force_horizontal_left:
         lbl_x, lbl_y, lbl_rot, justify = _rf(tip_x - 2.54), tip_y, 180, "right"
@@ -355,14 +358,9 @@ def _wire_and_label_for_pin(
         else:  # 270 deg: pin points down from top tip -> extend wire upward
             lbl_x, lbl_y, lbl_rot, justify = tip_x, _rf(tip_y - 2.54), 90, "left"
 
-    return [
-        [
-            "wire",
-            ["pts", ["xy", tip_x, tip_y], ["xy", lbl_x, lbl_y]],
-            ["stroke", ["width", 0], ["type", "default"]],
-            ["uuid", new_uuid()],
-        ],
-        [
+    use_global = global_nets is None or net_name in global_nets
+    if use_global:
+        label_node: list[Any] = [
             "global_label",
             QuotedStr(net_name),
             ["shape", "passive"],
@@ -376,7 +374,24 @@ def _wire_and_label_for_pin(
                 ["at", 0, 0, 0],
                 ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]],
             ],
+        ]
+    else:
+        label_node = [
+            "label",
+            QuotedStr(net_name),
+            ["at", lbl_x, lbl_y, lbl_rot],
+            ["effects", ["font", ["size", 1.27, 1.27]], ["justify", justify]],
+            ["uuid", new_uuid()],
+        ]
+
+    return [
+        [
+            "wire",
+            ["pts", ["xy", tip_x, tip_y], ["xy", lbl_x, lbl_y]],
+            ["stroke", ["width", 0], ["type", "default"]],
+            ["uuid", new_uuid()],
         ],
+        label_node,
     ]
 
 
@@ -449,6 +464,9 @@ def _emit_sch_unit_instance(
     wires_and_labels: list[list],
     power_in_nets: set[str],
     power_out_nets: set[str],
+    *,
+    global_nets: set[str] | None = None,
+    instance_path: str | None = None,
 ) -> tuple[list[Any], float, float]:
     """Build one schematic symbol instance (for single-unit or one unit of a multi-unit component)."""
     is_vert_2pin = _is_vertical_2pin_symbol(pin_records)
@@ -526,6 +544,7 @@ def _emit_sch_unit_instance(
                     int(prec["rot"]),
                     net_name,
                     force_horizontal_left=is_vert_2pin,
+                    global_nets=global_nets,
                 )
             )
         elif elec != "no_connect":
@@ -539,7 +558,7 @@ def _emit_sch_unit_instance(
                 QuotedStr(project),
                 [
                     "path",
-                    QuotedStr(f"/{root_uuid}"),
+                    QuotedStr(instance_path or f"/{root_uuid}"),
                     ["reference", QuotedStr(comp["ref"])],
                     ["unit", unit_idx],
                 ],
@@ -612,23 +631,14 @@ def _expand_placement_units(
     return major_items, passive_items
 
 
-def _build_kicad_sch_with_meta(
-    contract: dict[str, Any],
-    *,
-    sch_uuids: dict[str, str] | None = None,
-    symbols_dirs: list[Path] | None = None,
-    no_kicad_lib: bool = False,
-    root_uuid: str | None = None,
-) -> tuple[list, dict[str, str], dict[str, dict[str, str]], list[str]]:
-    """Construct .kicad_sch AST along with resolved pin maps and symbol fallback notes."""
-    root_uuid = root_uuid or str(uuid.uuid4())
-    project = contract["project"]
-    components = contract["components"]
-    ref_to_sch_uuid: dict[str, str] = dict(sch_uuids) if sch_uuids else {}
-
+def _prepare_sch_symbols(
+    components: list[dict[str, Any]],
+    symbols_dirs: list[Path] | None,
+    no_kicad_lib: bool,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[list[tuple[str, float, float, int]], float, float, float]], dict[str, list[Any]], list[str], dict[Path, dict[str, list]], list[Path]]:
+    """Load official KiCad symbols or build parametric fallbacks for all contract components."""
     search_sym_dirs = [] if no_kicad_lib else (symbols_dirs if symbols_dirs is not None else find_symbol_dirs())
     sym_file_cache: dict[Path, dict[str, list]] = {}
-
     lib_pins: dict[str, list[str]] = {}
     lib_ref_prefix: dict[str, str] = {}
     for comp in components:
@@ -644,36 +654,28 @@ def _build_kicad_sch_with_meta(
     official_syms: dict[str, dict[str, Any]] = {}
     symbol_fallbacks: list[str] = []
     lib_layouts: dict[str, tuple[list[tuple[str, float, float, int]], float, float, float]] = {}
-    lib_symbols_node: list[Any] = ["lib_symbols"]
+    lib_ast_by_id: dict[str, list[Any]] = {}
 
     for lid, raw_pin_list in lib_pins.items():
         if not no_kicad_lib and search_sym_dirs:
             sym_info, fb_reason = load_library_symbol(lid, search_sym_dirs, file_cache=sym_file_cache)
         else:
             sym_info, fb_reason = None, None
-
         if sym_info is not None:
             official_syms[lid] = sym_info
-            lib_symbols_node.append(sym_info["ast"])
+            lib_ast_by_id[lid] = sym_info["ast"]
             continue
-
         if fb_reason and not no_kicad_lib:
             symbol_fallbacks.append(f"{lid}: {fb_reason}")
-
         ordered_pins = sorted(raw_pin_list, key=_sort_pin_key)
         layout = _compute_symbol_pin_layout(ordered_pins)
         lib_layouts[lid] = layout
         pin_placements, body_hw, rect_top, rect_bottom = layout
         part_name = lid.split(":", 1)[-1]
         ref_prefix = lib_ref_prefix[lid]
-
         sym_def: list[Any] = [
-            "symbol",
-            QuotedStr(lid),
-            ["pin_names", ["offset", 1.016]],
-            ["exclude_from_sim", "no"],
-            ["in_bom", "yes"],
-            ["on_board", "yes"],
+            "symbol", QuotedStr(lid), ["pin_names", ["offset", 1.016]],
+            ["exclude_from_sim", "no"], ["in_bom", "yes"], ["on_board", "yes"],
             ["property", QuotedStr("Reference"), QuotedStr(ref_prefix), ["at", 0, _rf(rect_top + 2.54), 0], ["effects", ["font", ["size", 1.27, 1.27]]]],
             ["property", QuotedStr("Value"), QuotedStr(part_name), ["at", 0, _rf(rect_bottom - 2.54), 0], ["effects", ["font", ["size", 1.27, 1.27]]]],
             ["property", QuotedStr("Footprint"), QuotedStr(""), ["at", 0, 0, 0], ["effects", ["font", ["size", 1.27, 1.27]], ["hide", "yes"]]],
@@ -682,15 +684,56 @@ def _build_kicad_sch_with_meta(
         ]
         unit_graphics: list[Any] = ["symbol", QuotedStr(f"{part_name}_1_1")]
         for pnum, px, py, prot in pin_placements:
-            unit_graphics.append(
-                [
-                    "pin", "passive", "line", ["at", px, py, prot], ["length", 2.54],
-                    ["name", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
-                    ["number", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
-                ]
-            )
+            unit_graphics.append([
+                "pin", "passive", "line", ["at", px, py, prot], ["length", 2.54],
+                ["name", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
+                ["number", QuotedStr(pnum), ["effects", ["font", ["size", 1.27, 1.27]]]],
+            ])
         sym_def.append(unit_graphics)
-        lib_symbols_node.append(sym_def)
+        lib_ast_by_id[lid] = sym_def
+    return official_syms, lib_layouts, lib_ast_by_id, symbol_fallbacks, sym_file_cache, search_sym_dirs
+
+
+def _build_kicad_sch_with_meta(
+    contract: dict[str, Any],
+    *,
+    sch_uuids: dict[str, str] | None = None,
+    symbols_dirs: list[Path] | None = None,
+    no_kicad_lib: bool = False,
+    root_uuid: str | None = None,
+    instance_path: str | None = None,
+    global_nets: set[str] | None = None,
+    sheet_title: str | None = None,
+    unit_filter: set[tuple[str, int]] | None = None,
+    emit_pwr_flags: bool = True,
+    pwr_nets_override: set[str] | None = None,
+    include_sheet_instances: bool = True,
+    preloaded_symbols: tuple[dict[str, dict[str, Any]], dict[str, tuple[list[tuple[str, float, float, int]], float, float, float]], dict[str, list[Any]], list[str], dict[Path, dict[str, list]], list[Path]] | None = None,
+) -> tuple[list, dict[str, str], dict[str, dict[str, str]], list[str]]:
+    """Construct .kicad_sch AST along with resolved pin maps and symbol fallback notes."""
+    root_uuid = root_uuid or str(uuid.uuid4())
+    project = contract["project"]
+    components = contract["components"]
+    ref_to_sch_uuid: dict[str, str] = dict(sch_uuids) if sch_uuids else {}
+
+    if preloaded_symbols is not None:
+        official_syms, lib_layouts, lib_ast_by_id, symbol_fallbacks, sym_file_cache, search_sym_dirs = preloaded_symbols
+    else:
+        official_syms, lib_layouts, lib_ast_by_id, symbol_fallbacks, sym_file_cache, search_sym_dirs = _prepare_sch_symbols(
+            components, symbols_dirs, no_kicad_lib
+        )
+
+    resolved_pins_by_ref: dict[str, dict[str, str]] = {}
+    major_items, passive_items = _expand_placement_units(
+        components, official_syms, lib_layouts, resolved_pins_by_ref
+    )
+    if unit_filter is not None:
+        major_items = [it for it in major_items if (it["comp"]["ref"], int(it["unit_idx"])) in unit_filter]
+        passive_items = [it for it in passive_items if (it["comp"]["ref"], int(it["unit_idx"])) in unit_filter]
+        used_lids = {it["comp"]["lib_id"] for it in major_items} | {it["comp"]["lib_id"] for it in passive_items}
+        lib_symbols_node: list[Any] = ["lib_symbols", *(lib_ast_by_id[lid] for lid in lib_ast_by_id if lid in used_lids)]
+    else:
+        lib_symbols_node = ["lib_symbols", *lib_ast_by_id.values()]
 
     fmt = kicad_format_profile()
     paper_node: list[Any] = ["paper", QuotedStr("A4")]
@@ -701,20 +744,15 @@ def _build_kicad_sch_with_meta(
         ["generator_version", QuotedStr(fmt["generator_version"])],
         ["uuid", QuotedStr(root_uuid)],
         paper_node,
-        ["title_block", ["title", QuotedStr(project)]],
+        ["title_block", ["title", QuotedStr(sheet_title or project)]],
         lib_symbols_node,
     ]
 
     x_origin_mm = 38.1
     cur_y_mm = 30.48
     wires_and_labels: list[list] = []
-    resolved_pins_by_ref: dict[str, dict[str, str]] = {}
     power_in_nets: set[str] = set()
     power_out_nets: set[str] = set()
-
-    major_items, passive_items = _expand_placement_units(
-        components, official_syms, lib_layouts, resolved_pins_by_ref
-    )
     zones: list[tuple[list[dict[str, Any]], int, float]] = []
     if major_items:
         max_x_span = max((it["r_right"] - it["r_left"]) for it in major_items)
@@ -731,7 +769,6 @@ def _build_kicad_sch_with_meta(
 
     max_content_x = x_origin_mm + 40.0
     max_content_y = cur_y_mm + 20.0
-
     for zone_items, cols, col_step_mm in zones:
         row_x_start = x_origin_mm
         if col_step_mm > 80.0:
@@ -741,48 +778,43 @@ def _build_kicad_sch_with_meta(
             max_top = max(float(it["r_top"]) for it in row_items)
             max_down = max(-float(it["r_bot"]) for it in row_items)
             row_center_y = _rf(cur_y_mm + math.ceil(max_top / 2.54) * 2.54)
-
             for col_idx, item in enumerate(row_items):
                 comp = item["comp"]
                 u_idx = int(item["unit_idx"])
                 sx = _rf(row_x_start + col_idx * col_step_mm)
                 sy = row_center_y
-                if u_idx == 1:
-                    unit_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4()))
-                else:
-                    unit_uuid = str(uuid.uuid4())
+                unit_uuid = ref_to_sch_uuid.setdefault(comp["ref"], str(uuid.uuid4())) if u_idx == 1 else str(uuid.uuid4())
                 sym_inst, item_mx, item_my = _emit_sch_unit_instance(
                     comp, u_idx, unit_uuid, sx, sy,
                     item["pin_records"], item["mapped_pins"], item["nc_set"],
                     item["prop_poses"], item["r_top"], item["r_bot"],
                     project, root_uuid, wires_and_labels, power_in_nets, power_out_nets,
+                    global_nets=global_nets, instance_path=instance_path,
                 )
                 sch.append(sym_inst)
                 max_content_x = max(max_content_x, item_mx, sx + col_step_mm * 0.45)
                 max_content_y = max(max_content_y, item_my)
-
             row_pad = 12.7 if col_step_mm <= 40.0 else 20.32
             min_row = 20.32 if col_step_mm <= 40.0 else 30.48
             row_step = math.ceil((max_top + max_down + row_pad) / 2.54) * 2.54
             cur_y_mm = _rf(cur_y_mm + max(row_step, min_row))
 
-    # Automatically insert power:PWR_FLAG for power_in nets that lack a power_out driver.
-    undriven_pwr_nets = sorted(power_in_nets - power_out_nets)
-    if undriven_pwr_nets and not no_kicad_lib:
+    undriven_pwr_nets = sorted(pwr_nets_override) if pwr_nets_override is not None else sorted(power_in_nets - power_out_nets)
+    if emit_pwr_flags and undriven_pwr_nets and not no_kicad_lib:
         if "power:PWR_FLAG" not in official_syms:
             lib_symbols_node.append(build_pwr_flag_symbol_ast(search_sym_dirs, file_cache=sym_file_cache))
         for flg_idx, pnet in enumerate(undriven_pwr_nets, start=1):
             fx = _rf(x_origin_mm + (flg_idx - 1) * 25.4)
             fy = _rf(cur_y_mm + 5.08)
-            flg_ref = f"#FLG{flg_idx:02d}"
-            sch.append(make_pwr_flag_instance(flg_ref, fx, fy, project, root_uuid))
-            wires_and_labels.extend(_wire_and_label_for_pin(fx, fy, 90, pnet))
+            sch.append(make_pwr_flag_instance(f"#FLG{flg_idx:02d}", fx, fy, project, root_uuid, instance_path=instance_path))
+            wires_and_labels.extend(_wire_and_label_for_pin(fx, fy, 90, pnet, global_nets=global_nets))
             max_content_x = max(max_content_x, fx + 20.0)
             max_content_y = max(max_content_y, fy + 12.0)
 
     paper_node[1] = QuotedStr(_select_schematic_paper(max_content_x, max_content_y))
     sch.extend(wires_and_labels)
-    sch.append(["sheet_instances", ["path", QuotedStr("/"), ["page", QuotedStr("1")]]])
+    if include_sheet_instances:
+        sch.append(["sheet_instances", ["path", QuotedStr("/"), ["page", QuotedStr("1")]]])
     return sch, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks
 
 
@@ -801,6 +833,233 @@ def build_kicad_sch(
         no_kicad_lib=no_kicad_lib,
     )
     return sch, ref_to_sch_uuid
+
+
+_PWR_PART_RE = re.compile(r"(regulator|ldo|buck|boost|dcdc|power|ams1117|tps\d|lm25|lm111|mp15|xc62|ap211|rt90|sy8)", re.IGNORECASE)
+_PWR_NET_RE = re.compile(r"^(\+\d|V(CC|DD|BAT|BUS|IN|OUT|REF|IO|AUX|SYS|ANA|CORE|DRV)\b|\d+V\d+)", re.IGNORECASE)
+
+
+def _is_power_net(net_name: str, net_to_class: dict[str, str]) -> bool:
+    if not net_name:
+        return False
+    if is_gnd_name(net_name):
+        return True
+    nc = str(net_to_class.get(net_name) or "").upper()
+    if nc in ("POWER", "HIGH_CURRENT"):
+        return True
+    return bool(_PWR_NET_RE.match(net_name))
+
+
+def _should_use_multipage(
+    contract: dict[str, Any],
+    sch_multipage: bool | str | None,
+    all_items: list[dict[str, Any]],
+) -> bool:
+    eff = sch_multipage if sch_multipage is not None else ((contract.get("schematic") or {}).get("multipage"))
+    if eff is True:
+        return True
+    if not eff or eff is False:
+        return False
+    if str(eff).strip().lower() != "auto":
+        return False
+    if len(contract.get("components") or ()) > 40:
+        return True
+    units_by_ref: dict[str, int] = {}
+    pins_by_ref: dict[str, int] = {}
+    for it in all_items:
+        ref = str(it["comp"]["ref"])
+        units_by_ref[ref] = units_by_ref.get(ref, 0) + 1
+        pins_by_ref[ref] = pins_by_ref.get(ref, 0) + len(it.get("pin_records") or ())
+    return any(u >= 4 for u in units_by_ref.values()) or any(p >= 64 for p in pins_by_ref.values())
+
+
+def _partition_multipage_units(
+    contract: dict[str, Any],
+    all_items: list[dict[str, Any]],
+) -> list[tuple[str, set[tuple[str, int]]]]:
+    """Partition schematic unit items into non-empty (sheet_name, unit_keys) buckets."""
+    net_to_class = contract.get("net_to_class") or {}
+    units_by_ref: dict[str, int] = {}
+    pins_by_ref: dict[str, int] = {}
+    for it in all_items:
+        ref = str(it["comp"]["ref"])
+        units_by_ref[ref] = units_by_ref.get(ref, 0) + 1
+        pins_by_ref[ref] = pins_by_ref.get(ref, 0) + len(it.get("pin_records") or ())
+
+    power_keys: set[tuple[str, int]] = set()
+    bank_keys: set[tuple[str, int]] = set()
+    periph_keys: set[tuple[str, int]] = set()
+    for it in all_items:
+        comp = it["comp"]
+        ref = str(comp["ref"])
+        key = (ref, int(it["unit_idx"]))
+        if units_by_ref.get(ref, 1) >= 3 or pins_by_ref.get(ref, 0) >= 64:
+            bank_keys.add(key)
+            continue
+        nets = {str(n) for n in (it.get("mapped_pins") or {}).values() if n}
+        pwr_count = sum(1 for n in nets if _is_power_net(n, net_to_class))
+        prefix = re.match(r"^([A-Za-z]+)", ref)
+        pfx = prefix.group(1).upper() if prefix else ""
+        desc = f"{comp.get('lib_id', '')} {comp.get('value', '')}"
+        is_pwr_ic = pfx in ("U", "VR", "PS") and bool(_PWR_PART_RE.search(desc))
+        is_pwr_passive = pfx in ("C", "FB", "F") and bool(nets) and pwr_count == len(nets)
+        is_pwr_diode_ind = (
+            (pfx in ("D", "TVS") and "led" not in desc.lower() and bool(nets) and pwr_count == len(nets))
+            or (pfx == "L" and bool(nets) and pwr_count >= max(1, len(nets) - 1))
+        )
+        if is_pwr_ic or is_pwr_passive or is_pwr_diode_ind:
+            power_keys.add(key)
+        else:
+            periph_keys.add(key)
+
+    ordered: list[tuple[str, set[tuple[str, int]]]] = []
+    if power_keys:
+        ordered.append(("power", power_keys))
+    if bank_keys:
+        ordered.append(("banks", bank_keys))
+    if periph_keys:
+        ordered.append(("peripherals", periph_keys))
+    return ordered
+
+
+def _build_root_sheet_ast(
+    project: str,
+    root_uuid: str,
+    sub_sheet_specs: list[tuple[str, str, str, int]],
+) -> list[Any]:
+    """Build hierarchical root .kicad_sch AST with (sheet ...) boxes and (sheet_instances ...)."""
+    fmt = kicad_format_profile()
+    sch: list[Any] = [
+        "kicad_sch",
+        ["version", fmt["sch_version"]],
+        ["generator", QuotedStr("eeschema")],
+        ["generator_version", QuotedStr(fmt["generator_version"])],
+        ["uuid", QuotedStr(root_uuid)],
+        ["paper", QuotedStr("A4")],
+        ["title_block", ["title", QuotedStr(project)]],
+        ["lib_symbols"],
+    ]
+    cols = 3
+    box_w, box_h = 50.8, 25.4
+    x0, y0 = 38.1, 38.1
+    step_x, step_y = 66.04, 40.64
+    for idx, (sname, sfile, suuid, _page) in enumerate(sub_sheet_specs):
+        col, row = idx % cols, idx // cols
+        sx = _rf(x0 + col * step_x)
+        sy = _rf(y0 + row * step_y)
+        sch.append([
+            "sheet",
+            ["at", sx, sy],
+            ["size", box_w, box_h],
+            ["fields_autoplaced", "yes"],
+            ["stroke", ["width", 0.1524], ["type", "solid"]],
+            ["fill", ["color", 0, 0, 0, 0]],
+            ["uuid", QuotedStr(suuid)],
+            [
+                "property", QuotedStr("Sheetname"), QuotedStr(sname),
+                ["at", sx, _rf(sy - 1.0), 0],
+                ["effects", ["font", ["size", 1.27, 1.27]], ["justify", "left", "bottom"]],
+            ],
+            [
+                "property", QuotedStr("Sheetfile"), QuotedStr(sfile),
+                ["at", sx, _rf(sy + box_h + 1.0), 0],
+                ["effects", ["font", ["size", 1.27, 1.27]], ["justify", "left", "top"]],
+            ],
+        ])
+    insts: list[Any] = ["sheet_instances", ["path", QuotedStr("/"), ["page", QuotedStr("1")]]]
+    for _sname, _sfile, suuid, page_num in sub_sheet_specs:
+        insts.append(["path", QuotedStr(f"/{suuid}"), ["page", QuotedStr(str(page_num))]])
+    sch.append(insts)
+    return sch
+
+
+def build_kicad_sch_multipage(
+    contract: dict[str, Any],
+    *,
+    root_sch_path: Path,
+    sch_uuids: dict[str, str] | None = None,
+    symbols_dirs: list[Path] | None = None,
+    no_kicad_lib: bool = False,
+) -> tuple[list, dict[Path, list], dict[str, str], dict[str, dict[str, str]], list[str]]:
+    """Build hierarchical root + power/banks/peripherals sub-sheets with global/local labels."""
+    root_uuid = str(uuid.uuid4())
+    project = contract["project"]
+    stem = contract["project_stem"]
+    components = contract["components"]
+    preloaded = _prepare_sch_symbols(components, symbols_dirs, no_kicad_lib)
+    official_syms, lib_layouts, _lib_ast, symbol_fallbacks, _cache, _dirs = preloaded
+    resolved_pins_by_ref: dict[str, dict[str, str]] = {}
+    major_items, passive_items = _expand_placement_units(components, official_syms, lib_layouts, resolved_pins_by_ref)
+    all_items = major_items + passive_items
+    buckets = _partition_multipage_units(contract, all_items)
+    if not buckets:
+        sch, uuids, rpins, fbs = _build_kicad_sch_with_meta(
+            contract, sch_uuids=sch_uuids, root_uuid=root_uuid, preloaded_symbols=preloaded
+        )
+        return sch, {}, uuids, rpins, fbs
+
+    item_by_key = {(str(it["comp"]["ref"]), int(it["unit_idx"])): it for it in all_items}
+    sheet_nets: dict[str, set[str]] = {}
+    power_in_nets: set[str] = set()
+    power_out_nets: set[str] = set()
+    for sname, keys in buckets:
+        s_nets: set[str] = set()
+        for k in keys:
+            it = item_by_key[k]
+            nc_set = it["nc_set"]
+            mapped = it["mapped_pins"]
+            for prec in it["pin_records"]:
+                pnum = str(prec["number"])
+                net_name = "" if pnum in nc_set else mapped.get(pnum, "")
+                if not net_name:
+                    continue
+                s_nets.add(net_name)
+                elec = str(prec.get("elec_type", "passive"))
+                if elec == "power_in":
+                    power_in_nets.add(net_name)
+                elif elec == "power_out":
+                    power_out_nets.add(net_name)
+        sheet_nets[sname] = s_nets
+
+    undriven_pwr_nets = power_in_nets - power_out_nets
+    net_sheet_count: dict[str, int] = {}
+    for s_nets in sheet_nets.values():
+        for net_name in s_nets:
+            net_sheet_count[net_name] = net_sheet_count.get(net_name, 0) + 1
+    global_nets = {n for n, cnt in net_sheet_count.items() if cnt >= 2}
+    if undriven_pwr_nets:
+        pwr_target = "power" if any(s == "power" for s, _ in buckets) else buckets[0][0]
+        for pnet in undriven_pwr_nets:
+            if any(s != pwr_target and pnet in sheet_nets[s] for s, _ in buckets):
+                global_nets.add(pnet)
+
+    pwr_sheet_name = "power" if any(s == "power" for s, _ in buckets) else buckets[0][0]
+    ref_to_sch_uuid: dict[str, str] = dict(sch_uuids) if sch_uuids else {}
+    sub_asts: dict[Path, list] = {}
+    sub_specs: list[tuple[str, str, str, int]] = []
+    for idx, (sname, keys) in enumerate(buckets, start=2):
+        suuid = str(uuid.uuid4())
+        sfile = f"{stem}_{sname}.kicad_sch"
+        sub_path = root_sch_path.parent / sfile
+        sub_ast, ref_to_sch_uuid, _, _ = _build_kicad_sch_with_meta(
+            contract,
+            sch_uuids=ref_to_sch_uuid,
+            no_kicad_lib=no_kicad_lib,
+            root_uuid=suuid,
+            instance_path=f"/{root_uuid}/{suuid}",
+            global_nets=global_nets,
+            sheet_title=f"{project} - {sname.capitalize()}",
+            unit_filter=keys,
+            emit_pwr_flags=(sname == pwr_sheet_name),
+            pwr_nets_override=undriven_pwr_nets if sname == pwr_sheet_name else set(),
+            include_sheet_instances=False,
+            preloaded_symbols=preloaded,
+        )
+        sub_asts[sub_path] = sub_ast
+        sub_specs.append((sname.capitalize(), sfile, suuid, idx))
+
+    root_ast = _build_root_sheet_ast(project, root_uuid, sub_specs)
+    return root_ast, sub_asts, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks
 
 
 def build_kicad_pro(
@@ -898,8 +1157,9 @@ def scaffold_from_contract(
     symbols_dirs: list[Path] | None = None,
     no_kicad_lib: bool = False,
     preserve_sch: bool = False,
+    sch_multipage: bool | str | None = None,
     meta_out: dict[str, Any] | None = None,
-) -> dict[str, Path]:
+) -> dict[str, Any]:
     """Read JSON Hardware Contract and write .kicad_sch, .kicad_pcb, optional .kicad_pro, and optional .kicad_dru."""
     raw_text = contract_path.read_text(encoding="utf-8-sig")
     raw_data = json.loads(raw_text)
@@ -915,14 +1175,34 @@ def scaffold_from_contract(
     else:
         raise ValueError("Specify either out_dir or both out_sch and out_pcb")
 
-    sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = _build_kicad_sch_with_meta(
-        contract,
-        symbols_dirs=symbols_dirs,
-        no_kicad_lib=no_kicad_lib,
-    )
+    eff_mp = sch_multipage if sch_multipage is not None else ((contract.get("schematic") or {}).get("multipage"))
+    use_mp = False
+    if eff_mp is True:
+        use_mp = True
+    elif isinstance(eff_mp, str) and eff_mp.strip().lower() == "auto":
+        pre = _prepare_sch_symbols(contract["components"], symbols_dirs, no_kicad_lib)
+        tmp_pins: dict[str, dict[str, str]] = {}
+        maj, pas = _expand_placement_units(contract["components"], pre[0], pre[1], tmp_pins)
+        use_mp = _should_use_multipage(contract, eff_mp, maj + pas)
+
+    sub_sheet_asts: dict[Path, list] = {}
+    if use_mp:
+        sch_ast, sub_sheet_asts, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = build_kicad_sch_multipage(
+            contract,
+            root_sch_path=sch_path,
+            symbols_dirs=symbols_dirs,
+            no_kicad_lib=no_kicad_lib,
+        )
+    else:
+        sch_ast, ref_to_sch_uuid, resolved_pins_by_ref, symbol_fallbacks = _build_kicad_sch_with_meta(
+            contract,
+            symbols_dirs=symbols_dirs,
+            no_kicad_lib=no_kicad_lib,
+        )
     if meta_out is not None:
         meta_out["symbol_fallbacks"] = list(symbol_fallbacks)
         meta_out["resolved_pins_by_ref"] = dict(resolved_pins_by_ref)
+        meta_out["sub_sheets"] = [str(p) for p in sub_sheet_asts]
     resolved_fp_dirs = [] if no_kicad_lib else find_footprint_dirs(footprints_dirs)
     pcb_ast = build_kicad_pcb(
         contract,
@@ -936,6 +1216,8 @@ def scaffold_from_contract(
     sch_sha_before = hashlib.sha256(sch_path.read_bytes()).hexdigest() if (eff_preserve_sch and sch_path.is_file()) else None
     if not eff_preserve_sch:
         _write_utf8_no_bom(sch_path, dump_sexp(sch_ast) + "\n")
+        for sub_p, sub_ast in sub_sheet_asts.items():
+            _write_utf8_no_bom(sub_p, dump_sexp(sub_ast) + "\n")
     _write_utf8_no_bom(pcb_path, dump_sexp(pcb_ast) + "\n")
     if sch_sha_before is not None:
         sch_sha_after = hashlib.sha256(sch_path.read_bytes()).hexdigest()
@@ -950,7 +1232,9 @@ def scaffold_from_contract(
             import calc_impedance
         fab_rules = calc_impedance.compute_fab_rules(contract)
 
-    outputs: dict[str, Path] = {"sch": sch_path, "pcb": pcb_path}
+    outputs: dict[str, Any] = {"sch": sch_path, "pcb": pcb_path}
+    if sub_sheet_asts and not eff_preserve_sch:
+        outputs["sub_sheets"] = list(sub_sheet_asts.keys())
     if contract["netclasses"] or fab_rules is not None:
         pro_path = pcb_path.with_suffix(".kicad_pro")
         pro_data = build_kicad_pro(contract, fab_rules=fab_rules)

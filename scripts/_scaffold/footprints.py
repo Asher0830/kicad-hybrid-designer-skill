@@ -10,7 +10,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from _sexp import QuotedStr, find_sub
+if __package__ == "scripts._scaffold":
+    from .._sexp import QuotedStr, find_sub
+else:
+    from _sexp import QuotedStr, find_sub
 
 from .contract import _SMD_2PIN_PRESETS, _rf, _sort_pin_key, new_uuid
 
@@ -71,6 +74,12 @@ def find_footprint_dirs(explicit_dirs: list[str | Path] | str | Path | None = No
     return dirs
 
 
+_LIB_DIR_ALIASES: dict[str, tuple[str, ...]] = {
+    "Connector_Video": ("Connector_HDMI",),
+    "Connector_HDMI": ("Connector_Video",),
+}
+
+
 def resolve_footprint_file(fp_spec: str, search_dirs: list[Path]) -> Path | None:
     """Resolve 'Lib:Footprint', 'Footprint', or a direct '.kicad_mod' path to an existing file."""
     spec = fp_spec.strip()
@@ -87,24 +96,26 @@ def resolve_footprint_file(fp_spec: str, search_dirs: list[Path]) -> Path | None
     if not fp_name:
         return None
 
-    for d in search_dirs:
-        if not d.is_dir():
-            continue
-        if d.name.endswith(".pretty"):
-            if lib_name is None or d.stem == lib_name:
-                cand = d / f"{fp_name}.kicad_mod"
-                if cand.is_file():
-                    return cand
-        else:
-            if lib_name is not None:
-                cand = d / f"{lib_name}.pretty" / f"{fp_name}.kicad_mod"
-                if cand.is_file():
-                    return cand
-            else:
-                for pretty_dir in sorted(d.glob("*.pretty")):
-                    cand = pretty_dir / f"{fp_name}.kicad_mod"
+    lib_candidates = (lib_name, *_LIB_DIR_ALIASES.get(lib_name, ())) if lib_name is not None else (None,)
+    for cand_lib in lib_candidates:
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            if d.name.endswith(".pretty"):
+                if cand_lib is None or d.stem == cand_lib:
+                    cand = d / f"{fp_name}.kicad_mod"
                     if cand.is_file():
                         return cand
+            else:
+                if cand_lib is not None:
+                    cand = d / f"{cand_lib}.pretty" / f"{fp_name}.kicad_mod"
+                    if cand.is_file():
+                        return cand
+                else:
+                    for pretty_dir in sorted(d.glob("*.pretty")):
+                        cand = pretty_dir / f"{fp_name}.kicad_mod"
+                        if cand.is_file():
+                            return cand
     return None
 
 

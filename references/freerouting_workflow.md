@@ -5,7 +5,7 @@ Never ask an LLM to manually guess 100 coordinate segments for dense multi-net r
 ## 4-Stage Automated Hybrid Pipeline (`run_pipeline.py --routing-strategy hybrid`)
 
 1. **Stage 1–2 — Built-In A\* Critical Pre-Route & Lock (`critical_only=True, lock_mode="all"`)**:
-   - Performs EP-safe fine-pitch fanout (`<= 0.65 mm` pitch, outward-only when Exposed Pad is present), inner-layer plane vias (`In1.Cu` GND / `In2.Cu` PWR), and routes `RF_50`, `HS_CLK`, differential pairs (`DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF` with 45° meander length equalization), `SPI`, and `SI-003` GND stitching vias.
+   - Performs EP-safe fine-pitch fanout (`<= 0.65 mm` pitch, outward-only when Exposed Pad is present), inner-layer plane vias (`In1.Cu` GND / `In2.Cu` PWR), and routes `RF_50`, `HS_CLK`, differential pairs (`DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `TMDS_DIFF`, `CAN_DIFF`, `LVDS` with 45° meander length equalization), `SPI`, and `SI-003` GND stitching vias.
    - Marks all Stage 1–2 segments and vias natively `(locked yes)` in `.kicad_pcb`, deferring `LOGIC` / `DEFAULT` low-speed nets (while keeping `POWER` / `GND` plane nets on inner layers).
 2. **Stage 3 — Specctra `.dsn` Handoff to FreeRouting 2.6.0 (`Java 25+`)**:
    - `scripts/_routing/specctra.py` exports locked copper as `(type protect)`, single-net inner planes as `(layer ... (type power))` + `(plane ...)`, keepout zones, NPTH holes, and dynamic `(class_class ...)` clearances (`0.15 mm` fine-pitch pad floor + `0.45 mm` low-speed/HS + `0.60 mm` power/HS).

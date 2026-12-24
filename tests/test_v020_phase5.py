@@ -532,6 +532,7 @@ class TestPhase5DocsStdlibAndHygiene(unittest.TestCase):
             "kicad_gate",
             "optimize_placement",
             "route_freerouting",
+            "validate_gerbers",
             "_eco",
             "_kicad_env",
             "_pipeline",

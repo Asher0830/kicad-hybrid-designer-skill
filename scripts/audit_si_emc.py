@@ -19,6 +19,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from ._scaffold.netclasses import (
+        DIFF_PAIR_NETCLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS,
+        HS_90DEG_NETCLASSES,
+        HS_RETURN_VIA_NETCLASSES,
+    )
     from ._sexp import (
         find_all_sub,
         find_sub,
@@ -28,6 +34,12 @@ if __package__ == "scripts":
         resolve_net_name,
     )
 else:
+    from _scaffold.netclasses import (
+        DIFF_PAIR_NETCLASSES,
+        DIFF_SKEW_DEFAULT_BY_NETCLASS,
+        HS_90DEG_NETCLASSES,
+        HS_RETURN_VIA_NETCLASSES,
+    )
     from _sexp import (
         find_all_sub,
         find_sub,
@@ -94,14 +106,6 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
 }
 
 NON_WAIVABLE_RULES = frozenset({"SI-005"})
-DIFF_PAIR_NETCLASSES = frozenset({"DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
-HS_90DEG_NETCLASSES = frozenset({"RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF", "HS_CLK"})
-HS_RETURN_VIA_NETCLASSES = frozenset({"HS_CLK", "SPI", "RF_50", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF"})
-DIFF_SKEW_DEFAULT_BY_NETCLASS: dict[str, float] = {
-    "USB_DIFF": 1.0,
-    "ETH_DIFF": 1.5,
-    "DIFF_PAIR": 0.5,
-}
 
 HS_KEYWORDS = (
     "CLK",
@@ -117,6 +121,7 @@ HS_KEYWORDS = (
     "MOSI",
     "MISO",
     "ETH",
+    "TMDS",
     "LVDS",
     "CAN",
     "MIPI",
@@ -732,22 +737,29 @@ def extract_diff_pairs(
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Identify differential pairs by P/N or +/- suffix, optionally filtered by .kicad_pro NetClasses."""
+    """Identify differential pairs by P/N, +/-, or CAN_DIFF H/L suffix, optionally filtered by .kicad_pro NetClasses."""
     candidates: dict[str, dict[str, str]] = defaultdict(dict)
     has_sep: dict[str, bool] = {}
+    can_candidates: dict[str, dict[str, str]] = defaultdict(dict)
     for name in net_names:
         if not name:
             continue
         m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
         if m:
             base = m.group(1)
-            if not base:
+            if base:
+                explicit_sep = bool(m.group(2) or m.group(4))
+                pol = (m.group(3) or m.group(4) or m.group(5)).upper()
+                pol_norm = "P" if pol in ("P", "+") else "N"
+                candidates[base][pol_norm] = name
+                has_sep[base] = has_sep.get(base, False) or explicit_sep
                 continue
-            explicit_sep = bool(m.group(2) or m.group(4))
-            pol = (m.group(3) or m.group(4) or m.group(5)).upper()
-            pol_norm = "P" if pol in ("P", "+") else "N"
-            candidates[base][pol_norm] = name
-            has_sep[base] = has_sep.get(base, False) or explicit_sep
+        mc = re.match(r"^(.*?)(?:(_)(H|L)|(H|L))$", name, re.IGNORECASE)
+        if mc and mc.group(1):
+            c_base = mc.group(1)
+            if mc.group(2) or "CAN" in c_base.upper():
+                pol = (mc.group(3) or mc.group(4)).upper()
+                can_candidates[c_base]["P" if pol == "H" else "N"] = name
 
     has_pro = bool(pro_netclasses or pro_patterns)
     pairs: dict[str, dict[str, str]] = {}
@@ -767,6 +779,14 @@ def extract_diff_pairs(
             if _is_non_diff_base(base, has_sep.get(base, False)):
                 continue
         pairs[base] = sides
+    if has_pro:
+        for base, sides in can_candidates.items():
+            if "P" not in sides or "N" not in sides or base in pairs:
+                continue
+            cls_p = {c.upper() for c in _resolve_net_classes(sides["P"], pro_netclasses, pro_patterns)}
+            cls_n = {c.upper() for c in _resolve_net_classes(sides["N"], pro_netclasses, pro_patterns)}
+            if "CAN_DIFF" in cls_p or "CAN_DIFF" in cls_n:
+                pairs[base] = sides
     return pairs
 
 
@@ -780,14 +800,20 @@ def _resolve_diff_skew_limit_mm(
         sides["N"], pro_netclasses, pro_patterns
     )
     upper_classes = {c.upper() for c in classes}
-    for nc_name in ("ETH_DIFF", "USB_DIFF", "DIFF_PAIR"):
+    for nc_name in ("TMDS_DIFF", "LVDS", "ETH_DIFF", "USB_DIFF", "CAN_DIFF", "DIFF_PAIR"):
         if nc_name in upper_classes:
             return DIFF_SKEW_DEFAULT_BY_NETCLASS[nc_name]
     up_base = base.upper()
+    if up_base.startswith("TMDS"):
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["TMDS_DIFF"]
+    if up_base.startswith("LVDS"):
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["LVDS"]
     if up_base.startswith("ETH") or "RGMII" in up_base or "MDI" in up_base:
         return DIFF_SKEW_DEFAULT_BY_NETCLASS["ETH_DIFF"]
     if up_base.startswith("USB"):
         return DIFF_SKEW_DEFAULT_BY_NETCLASS["USB_DIFF"]
+    if up_base.startswith("CAN"):
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["CAN_DIFF"]
     return DIFF_SKEW_DEFAULT_BY_NETCLASS["DIFF_PAIR"]
 
 

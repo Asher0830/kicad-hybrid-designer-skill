@@ -7,7 +7,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from _sexp import find_all_sub, find_sub, parse_sexp, parse_xy
+if __package__ == "scripts._scaffold":
+    from .._sexp import find_all_sub, find_sub, parse_sexp, parse_xy
+else:
+    from _sexp import find_all_sub, find_sub, parse_sexp, parse_xy
 
 from .contract import _SMD_2PIN_PRESETS
 from .footprints import build_parametric_footprint_ast, resolve_footprint_file

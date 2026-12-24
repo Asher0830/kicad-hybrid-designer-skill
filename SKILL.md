@@ -17,7 +17,7 @@ A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining *
 
 - **Circuit simulation / SPICE analysis** (transient waveforms, Bode plots, analog bias design) — use a circuit simulator or analog design skill first.
 - **Full-wave 3D EM / > 6 GHz RF & microwave cavities** — `calc_impedance.py` uses closed-form microstrip/CBCPWG approximations, not a 3D field solver.
-- **BGA / large FPGA (> 256-ball, e.g. 400+ pin 0.8 mm BGA) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; use KiCad GUI or commercial EDA for microvia/HDI fanout and tight matched-group DDR4/PCIe tuning. Best suited for 2–6 layer embedded/IoT boards with 1–3 fine-pitch QFNs/LQFPs and standard high-speed interfaces (USB 2.0, 100M/1G Ethernet, SPI, CAN, low-speed LVDS).
+- **Very large BGA (> 256-ball) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; native BGA fan-out (`dog-bone` + 6L+ VIP via `routing.astar.enable_vip`) supports packages up to **256 balls (`>= 0.65 mm` pitch)**. Use KiCad GUI or commercial EDA for > 256-ball BGAs, microvia/HDI fan-out, and tight matched-group DDR3/DDR4/PCIe byte-lane tuning (`v0.7.1`). Best suited for 2–6 layer embedded/IoT/FPGA carrier boards with fine-pitch QFNs/LQFPs, ≤ 256-ball BGAs, and high-speed interfaces (USB 2.0, 100M/1G Ethernet, HDMI/TMDS, CAN-FD, LVDS, SPI, RF 50 Ω).
 - **Panelization or rigid-flex 3D mechanical bend envelopes** — use KiKit/KiBot for panelization; placement heuristics assume planar rigid PCBs.
 
 ## Built-In Pure Python Capabilities Matrix
@@ -26,14 +26,15 @@ All core design, routing, zone refill, and verification stages run **zero-depend
 
 | Task Category | Primary Engine | Implementation Notes |
 | :--- | :--- | :--- |
-| **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | Pure Python stdlib microstrip / CBCPWG closed-form + netclass rules |
-| **AMD/Xilinx FPGA Multi-Unit Pinouts** | `scripts/import_pkg_pinout.py` | Converts `*pkg.txt` into multi-unit `.kicad_sym` with real electrical types |
-| **Scaffold / Pin-to-Pad / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | Official single/multi-unit `.kicad_sym`/`.kicad_mod` or parametric fallback |
-| **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Deterministic FD/SA/GA + breathing gap + 0-overlap legalization |
-| **Built-In A\* / Corridor / Polish Routing** | `scripts/route_astar.py` (`auto` default), `route_corridor.py`, `polish_routes.py` | Zero-Java A\* router (EP-safe fine-pitch fanout, alt-layer diff pairs, monotonic retry, 2-via escape) |
+| **Stackup Impedance & DRU/PRO** | `scripts/calc_impedance.py` | Pure Python stdlib microstrip / CBCPWG, `jlc-4l-{3313,2116}` / `jlc-6l-{3313,2116,7628}` + custom `resources/stackups/*.json`, 12-class SSOT |
+| **AMD/Xilinx FPGA Multi-Unit Pinouts** | `scripts/import_pkg_pinout.py` | Converts `*pkg.txt` into multi-unit `.kicad_sym` + `--emit-contract-stub` with real electrical types |
+| **Scaffold / Multipage SCH / Deep Check** | `scripts/scaffold_kicad.py --validate --deep` | Official single/multi-unit `.kicad_sym`/`.kicad_mod` (with cross-version aliases), optional `--sch-multipage` (`schematic.multipage`) |
+| **Constraint-Aware Placement** | `scripts/optimize_placement.py` | Deterministic FD/SA/GA + breathing gap + 0-overlap legalization + SHA-256 cache |
+| **Built-In A\* / BGA / River-Route Engine** | `scripts/route_astar.py` (`auto` default), `route_corridor.py`, `polish_routes.py` | Zero-Java A\* router (native ≤ 256-ball BGA dog-bone + 6L+ VIP, fine-pitch courtyard & 2-pass diff-pair river-routing, 45° U-trombone, auto `SI-003` sweep) |
+| **Auto Power Split Islands** | `scripts/_routing/auto_island.py` | Post-routing Voronoi + flood-fill + bridge inner-layer split islands (`auto_island: true` over `background: true`, `<= 30` verts) |
 | **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Fill `lcsc` in `design.json` or search catalog / ask user |
 | **Copper Pour Refill (`filled_polygon`)** | Headless `pcbnew.ZONE_FILLER` / `kicad-cli` | Automatic in `run_pipeline.py`; manual fallback: press `B` in KiCad PCB Editor |
-| **Closed-Loop Gate & Fab Packs** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` audit |
+| **Closed-Loop Gate, Gerber & Review Bundle** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py`, `scripts/validate_gerbers.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` + 6-point RS-274X/Excellon verifier + `--export-review-bundle` (`reports/review_bundle.json`) |
 | **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | Pure AST diff preserving unlocked poses & surviving copper |
 
 ### Conditional FreeRouting Opt-In (Hidden Unless High-Count Threshold Met)
@@ -48,22 +49,27 @@ Do **not** install, launch, or recommend FreeRouting / Java on standard boards�
 | :--- | :--- | :--- | :--- | :--- |
 | **DIY Single-Sided Water-Wash** | 1-Layer `B.Cu` + top jumpers | [diy_water_wash.kicad_dru](./resources/diy_water_wash.kicad_dru) | [diy_water_wash_rules.md](./references/diy_water_wash_rules.md) | `--mode diy-water-wash` |
 | **Standard 2-Layer JLCPCB SMT** | 2-Layer (`F.Cu` sig / `B.Cu` GND pour) | (generated via `calc_impedance.py --emit-dru`) | [jlcpcb_smt_rules.md](./references/jlcpcb_smt_rules.md) | `--mode jlcpcb-2l` |
-| **4-Layer High-Speed / USB / ETH / RF** | 4-Layer (`Sig / GND / PWR / Sig`, `jlc-4l-3313`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-4l-highspeed` |
-| **6-Layer High-Speed (`JLC06161H-3313`)** | 6-Layer (`jlc-6l-3313`, auto `SI-006`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-6l-highspeed` |
+| **4-Layer High-Speed / USB / ETH / RF** | 4-Layer (`jlc-4l-3313` or `jlc-4l-2116`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-4l-highspeed` |
+| **6-Layer High-Speed / FPGA / BGA** | 6-Layer (`jlc-6l-3313` / `jlc-6l-2116` / `jlc-6l-7628`, auto `SI-006`) | [high_speed_4layer.kicad_dru](./resources/high_speed_4layer.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-6l-highspeed` |
+| **50 Ω RF / Antenna Feed (CBCPWG)** | 4/6-Layer (`jlc-4l-3313` / `jlc-6l-3313` / custom JSON) | [rf_50ohm.kicad_dru](./resources/rf_50ohm.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode jlcpcb-4l-highspeed` |
+| **High-Voltage Creepage / Isolation** | 2/4-Layer (custom `resources/stackups/*.json`) | [high_voltage_creepage.kicad_dru](./resources/high_voltage_creepage.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode power-motor-emc` |
 | **Motor Driver / SMPS Buck** | 2 or 4-Layer (Star Ground) | [power_motor_emc.kicad_dru](./resources/power_motor_emc.kicad_dru) | [high_speed_rf_emc_rules.md](./references/high_speed_rf_emc_rules.md) | `--mode power-motor-emc` |
 
 ## Canonical NetClass Contract (Single Source of Truth)
 
-All `.kicad_dru` templates, `calc_impedance.py --emit-dru`, `scaffold_kicad.py`, and reference guides MUST use **only** these 9 canonical NetClass identifiers:
+All `.kicad_dru` templates, `calc_impedance.py --emit-dru`, `scaffold_kicad.py`, and reference guides MUST use **only** these 12 canonical NetClass identifiers (single source of truth: `scripts/_scaffold/netclasses.py`):
 
 | NetClass | Purpose | Typical Nets / Constraints |
 | :--- | :--- | :--- |
 | `DEFAULT` | Default low-speed signals | General GPIO, I2C, UART, status LEDs |
 | `POWER` | Power rails and ground | `GND`, `+3V3`, `+5V`, `+12V`, `+24V`, `VM`, `VCC`, motor/SMPS trunks |
 | `RF_50` | 50 Ω single-ended RF/antenna traces | `RF_ANT`, `ANT_FEED`; microstrip or `--mode cpwg` + `3W` clearance |
-| `DIFF_PAIR` | Generic impedance-controlled differential pairs | LVDS / CAN-FD / MIPI; `skew <= 0.5 mm` |
+| `DIFF_PAIR` | Generic impedance-controlled differential pairs | Generic differential pairs; `skew <= 0.5 mm` |
 | `USB_DIFF` | 90 Ω USB differential pairs | `USB_D_P`/`USB_D_N`, `D+`/`D-`; `<= 0.5 mm` target (`1.0 mm` max ceiling), `3W` clearance |
 | `ETH_DIFF` | 100 Ω Ethernet differential pairs | `ETH_TX_P`/`N`, `ETH_RX_P`/`N`; `<= 0.5 mm` target (`1.5 mm` ceiling), `>= 1.5–2.0 mm` MagJack isolation |
+| `TMDS_DIFF` | 100 Ω HDMI/DVI TMDS differential pairs | `TMDS_CLK_P`/`N`, `TMDS_D0..D2_P`/`N`; `skew <= 0.15 mm`, `3W` clearance |
+| `CAN_DIFF` | 120 Ω CAN / CAN-FD differential pairs | `CAN_H`/`CAN_L`, `CANH`/`CANL`; `skew <= 1.0 mm`, common-mode symmetric routing |
+| `LVDS` | 100 Ω low-voltage differential signaling pairs | `LVDS_*_P`/`N`; `skew <= 0.25 mm`, `3W` clearance |
 | `HS_CLK` | High-speed clocks | `CLK`, `MCLK`, `XTAL`, `SDIO_CLK`; `3W` crosstalk clearance |
 | `SPI` | Synchronous high-speed serial buses | `SPI_CLK`/`SCK`, `MOSI`, `MISO`, `QSPI_*`; `3W` clearance |
 | `LOGIC` | Sensitive low-voltage digital logic | `3V3` MCU/sensor signals isolated from `POWER`/switching/motor nodes |
@@ -102,6 +108,7 @@ python ./scripts/run_pipeline.py \
 
 - **First run**: Runs `--validate --deep` (Pin-to-Pad + subcircuit + `< 1 s` geometry sentinel checks) → computes impedance/DRU/PRO (including outer-layer `Fine-Pitch Power Pad Neckdown` for fine-pitch power pads) → scaffolds KiCad 8/9/10 native `.kicad_sch`/`.kicad_pcb` (official single-unit & multi-unit `.kicad_sym` + `PWR_FLAG`, via tenting, hidden PCB `Value` silkscreen) → runs signal-flow `optimize_placement.py` (with SHA-256 cache under `.cache/placement_<sha>.json` and SA/GA early stopping) → executes Stage 3 routing (`auto`/`astar` default built-in 3-tuple A\* with flat spatial grid, static obstacle rasterization, octilinear tightening, coupled diff-pairs, and 3-round rip-up & reroute; `corridor`; or opt-in lean `hybrid` locking only `routing.hybrid.lock_classes` before FreeRouting + Stage 4 A\* residual fallback) + 45° chamfer polish + headless zone refill → checks all **4 Automated Iron Laws** → exports lightweight JLCPCB (with CPL rotation compensation & 3D preview audit) or DIY fab pack only when all 4 pass → renders visual previews (`--preview-mode on-pass` default: all 3 previews on pass, diagnostic `preview_pcb_top.png` only on `REOPTIMIZE_PLACEMENT`/`PLACEMENT_LOCKED_CONGESTION`, otherwise deferred on repair loops; pass `always` or `never`/`--skip-preview` to override).
 - **Speed & Resume Flags (`v0.6.0`)**: `pipeline_report.json` records `stage_timings_s` for every stage. Use `--resume-from {placement,routing,pour,verify}` to resume from cached `.cache/stage_<name>.kicad_pcb` snapshots (automatically falls back to a full run if upstream structure hashes changed, and syncs updated `pours` before `routing`/`pour`). Pass `--no-cache` to bypass the Placement SHA-256 cache.
+- **v0.7.0 Flags & Verifiers**: Pass `--sch-multipage` (or set `schematic.multipage: true | "auto"` in `design.json`) to emit multi-page hierarchical schematics (`banks` / `power` / `peripherals`). Pass `--export-review-bundle` to write `<out-dir>/reports/review_bundle.json` (`schema_version="1.0"`). Standalone Gerber/drill verification: `python ./scripts/validate_gerbers.py <gerber_dir_or_zip> --json` (6-point pure-stdlib RS-274X + Excellon check, also invoked automatically during `_stage_export`).
 - **Subsequent runs on the same `--out-dir`**: Automatically runs **Forward ECO** (`sync_eco.py`), preserving unlocked component coordinates and surviving copper tracks/vias/pours, while automatically syncing `locked: true` pose updates and pruning stale copper touching moved pads.
 
 ### 2. AI Automated Repair Loop (`pipeline_report.json`)

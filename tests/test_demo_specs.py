@@ -185,7 +185,22 @@ class TestDemoSpecs(unittest.TestCase):
         self.assertEqual(norm["board"]["layers"], 6)
         self.assertEqual(norm["fab"]["mode"], "jlcpcb-6l-highspeed")
         self.assertEqual(len(norm["components"]), 102)
-        self.assertEqual(len([r for r in norm.get("routes", []) if r.get("locked")]), 6)
+        self.assertEqual(len(norm.get("routes", [])), 0)
+        tmds_nets = norm.get("netclasses", {}).get("TMDS_DIFF", [])
+        self.assertEqual(
+            set(tmds_nets),
+            {
+                "TMDS_CLK_P", "TMDS_CLK_N",
+                "TMDS_D0_P", "TMDS_D0_N",
+                "TMDS_D1_P", "TMDS_D1_N",
+                "TMDS_D2_P", "TMDS_D2_N",
+            },
+        )
+        in3_pours = {p["net"]: p for p in norm.get("pours", []) if p.get("layer") == "In3.Cu"}
+        self.assertTrue(in3_pours.get("+3V3", {}).get("background"), in3_pours)
+        self.assertTrue(in3_pours.get("+1V0", {}).get("auto_island"), in3_pours)
+        self.assertTrue(in3_pours.get("+1V8", {}).get("auto_island"), in3_pours)
+        self.assertTrue(norm.get("routing", {}).get("astar", {}).get("enable_vip"))
         res = run_deep_validation(norm, symbols_dirs=[sym_dir, *find_symbol_dirs()])
         self.assertEqual(res["error_count"], 0, res["errors"])
         self.assertEqual(res["warning_count"], 0, res["warnings"])

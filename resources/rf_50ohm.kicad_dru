@@ -1,0 +1,29 @@
+(version 1)
+
+# 50-Ohm RF & CBCPWG Custom Design Rules (KiCad 8/9/10)
+# Pair with calc_impedance.py --mode cpwg --coplanar-gap-mm 0.2 and ground fence vias (3-6 mm pitch)
+
+(rule "RF 50-Ohm Coplanar Gap Clearance"
+  (condition "A.NetClass == 'RF_50'")
+  (constraint clearance (min 0.2mm))
+)
+
+(rule "RF 50-Ohm No Via Layer Transition"
+  (condition "A.NetClass == 'RF_50'")
+  (constraint disallow via)
+)
+
+(rule "RF Keepout Zone Disallow"
+  (condition "A.insideArea('RF_KEEPOUT')")
+  (constraint disallow track via zone)
+)
+
+(rule "RF 50-Ohm Isolation from Power and Logic"
+  (condition "A.NetClass == 'RF_50' && (B.NetClass == 'POWER' || B.NetClass == 'LOGIC')")
+  (constraint clearance (min 0.6mm))
+)
+
+(rule "RF 50-Ohm Board Edge Margin"
+  (condition "A.NetClass == 'RF_50'")
+  (constraint edge_clearance (min 0.5mm))
+)

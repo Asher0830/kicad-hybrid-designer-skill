@@ -8,7 +8,7 @@
 | **4/6-Layer High-Speed (`jlcpcb-4l-highspeed` / `6l`)** | `>= 0.09 mm (3.5 mil)` | `>= 0.15 mm` (`0.12 mm` IC escape neckdown), impedance widths via `calc_impedance.py` | `0.30 / 0.45 mm` | `0.25 / 0.50 mm` or `0.30 / 0.50 mm` (robust annular ring yield) |
 
 - Prefer continuous `GND` copper pour on `B.Cu` (2-layer) or a solid, unbroken inner `In1.Cu` (`L2`) ground plane (4/6-layer).
-- Use canonical NetClasses (`DEFAULT`, `POWER`, `RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `HS_CLK`, `SPI`, `LOGIC`) computed via `scripts/calc_impedance.py` rather than ad-hoc names.
+- Use canonical NetClasses (`DEFAULT`, `POWER`, `RF_50`, `DIFF_PAIR`, `USB_DIFF`, `ETH_DIFF`, `TMDS_DIFF`, `CAN_DIFF`, `LVDS`, `HS_CLK`, `SPI`, `LOGIC`) computed via `scripts/calc_impedance.py` rather than ad-hoc names.
 
 ## 2. SMT Assembly & Board-Edge Guardrails
 - **Via-in-Pad Prohibited (Standard Process)**: Do **not** place standard through-hole vias inside SMD component pads without paid **POFV (Plated Over Filled Via)** resin plug + cap plating — open via holes inside pads wick molten solder during reflow, causing voids or tombstoning. Fan out fine-pitch SMD pads to adjacent vias with short octilinear stubs instead.

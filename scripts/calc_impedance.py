@@ -38,11 +38,39 @@ STACKUPS = {
         "core_l2_l3_mm": 0.55,
         "prepreg_l3_l4_mm": 0.1164,
     },
+    "jlc-6l-2116": {
+        "description": "JLCPCB 6-Layer JLC06161H-2116 (L1-L2 0.1088 mm, Er=4.16, 1oz outer / 0.5oz inner)",
+        "er": 4.16,
+        "h_mm": 0.1088,
+        "t_mm": 0.035,
+        "layers": 6,
+        "inner_copper_oz": 0.5,
+        "core_l2_l3_mm": 0.55,
+        "prepreg_l3_l4_mm": 0.1164,
+    },
+    "jlc-6l-7628": {
+        "description": "JLCPCB 6-Layer JLC06161H-7628 (L1-L2 0.2104 mm, Er=4.4, 1oz outer / 0.5oz inner)",
+        "er": 4.40,
+        "h_mm": 0.2104,
+        "t_mm": 0.035,
+        "layers": 6,
+        "inner_copper_oz": 0.5,
+        "core_l2_l3_mm": 0.45,
+        "prepreg_l3_l4_mm": 0.2104,
+    },
     "jlc-4l-3313": {
         "description": "JLCPCB 4-Layer JLC04161H-3313 (L1-L2 0.0994 mm, Er=4.1, 1oz outer)",
         "er": 4.10,
         "h_mm": 0.0994,
         "t_mm": 0.035,
+    },
+    "jlc-4l-2116": {
+        "description": "JLCPCB 4-Layer JLC04161H-2116 (L1-L2 0.1088 mm, Er=4.16, 1oz outer / 0.5oz inner)",
+        "er": 4.16,
+        "h_mm": 0.1088,
+        "t_mm": 0.035,
+        "layers": 4,
+        "inner_copper_oz": 0.5,
     },
     "jlc-4l-7628": {
         "description": "JLCPCB 4-Layer JLC04161H-7628 (L1-L2 0.2104 mm, Er=4.4, 1oz outer)",
@@ -64,6 +92,36 @@ STACKUPS = {
     },
 }
 
+
+def load_custom_stackups(stackups_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load optional custom stackup definitions from `resources/stackups/*.json`."""
+    target_dir = stackups_dir if stackups_dir is not None else (RESOURCES_DIR / "stackups")
+    loaded: dict[str, dict[str, Any]] = {}
+    if not target_dir.is_dir():
+        return loaded
+    for jpath in sorted(target_dir.glob("*.json")):
+        try:
+            data = json.loads(jpath.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if all(isinstance(data.get(k), (int, float)) and not isinstance(data.get(k), bool) for k in ("er", "h_mm", "t_mm")):
+            name = str(data.get("name") or jpath.stem).strip()
+            if name:
+                entry = dict(data)
+                entry.setdefault("description", f"Custom stackup ({name})")
+                loaded[name] = entry
+    return loaded
+
+
+def get_available_stackups(stackups_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return built-in STACKUPS merged with optional custom JSON stackups."""
+    merged = {k: dict(v) for k, v in STACKUPS.items()}
+    merged.update(load_custom_stackups(stackups_dir))
+    return merged
+
+
 _MODE_TO_DRU_TEMPLATE: dict[str, str | None] = {
     "diy-water-wash": "diy_water_wash.kicad_dru",
     "jlcpcb": None,
@@ -71,6 +129,8 @@ _MODE_TO_DRU_TEMPLATE: dict[str, str | None] = {
     "jlcpcb-4l-highspeed": "high_speed_4layer.kicad_dru",
     "jlcpcb-6l-highspeed": "high_speed_4layer.kicad_dru",
     "power-motor-emc": "power_motor_emc.kicad_dru",
+    "rf-50ohm": "rf_50ohm.kicad_dru",
+    "high-voltage": "high_voltage_creepage.kicad_dru",
 }
 
 FAB_DESIGN_RULES: dict[str, dict[str, float]] = {
@@ -83,6 +143,18 @@ FAB_DESIGN_RULES: dict[str, dict[str, float]] = {
     "jlcpcb-6l-highspeed": {
         "min_through_hole_diameter": 0.2,
         "min_track_width": 0.12,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "rf-50ohm": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.12,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.1,
+    },
+    "high-voltage": {
+        "min_through_hole_diameter": 0.2,
+        "min_track_width": 0.127,
         "min_via_diameter": 0.45,
         "min_via_annular_width": 0.1,
     },
@@ -415,9 +487,10 @@ def compute_impedance_summary(
     copper_oz: float = 1.0,
 ) -> dict[str, Any]:
     """Compute single-ended, differential, and IPC-2221 trace widths for a stackup."""
-    if stackup not in STACKUPS:
-        raise ValueError(f"Unknown stackup {stackup!r}; valid: {', '.join(sorted(STACKUPS))}")
-    preset = STACKUPS[stackup]
+    avail = get_available_stackups()
+    if stackup not in avail:
+        raise ValueError(f"Unknown stackup {stackup!r}; valid: {', '.join(sorted(avail))}")
+    preset = avail[stackup]
     eff_er = er if er is not None else preset["er"]
     eff_h = h_mm if h_mm is not None else preset["h_mm"]
     eff_t = t_mm if t_mm is not None else preset["t_mm"]
@@ -522,20 +595,57 @@ def compute_impedance_summary(
     }
 
 
-def _extract_eth_diff_pairs(eth_nets: list[str] | tuple[str, ...] | set[str]) -> dict[str, dict[str, str]]:
-    """Pair ETH_DIFF net names into {base: {'P': p_net, 'N': n_net}} for per-pair skew rules."""
+def _extract_eth_diff_pairs(
+    eth_nets: list[str] | tuple[str, ...] | set[str],
+    *,
+    allow_hl: bool = False,
+) -> dict[str, dict[str, str]]:
+    """Pair differential net names into {base: {'P': p_net, 'N': n_net}} for per-pair skew rules."""
     candidates: dict[str, dict[str, str]] = {}
     for name in sorted(str(n) for n in eth_nets if str(n).strip()):
         m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
-        if not m:
+        if m and m.group(1):
+            base = m.group(1)
+            pol = (m.group(3) or m.group(4) or m.group(5)).upper()
+            pol_norm = "P" if pol in ("P", "+") else "N"
+            candidates.setdefault(base, {})[pol_norm] = name
             continue
-        base = m.group(1)
-        if not base:
-            continue
-        pol = (m.group(3) or m.group(4) or m.group(5)).upper()
-        pol_norm = "P" if pol in ("P", "+") else "N"
-        candidates.setdefault(base, {})[pol_norm] = name
+        if allow_hl:
+            mc = re.match(r"^(.*?)(?:(_)(H|L)|(H|L))$", name, re.IGNORECASE)
+            if mc and mc.group(1) and (mc.group(2) or "CAN" in mc.group(1).upper()):
+                pol = (mc.group(3) or mc.group(4)).upper()
+                candidates.setdefault(mc.group(1), {})["P" if pol == "H" else "N"] = name
     return {b: sides for b, sides in sorted(candidates.items()) if "P" in sides and "N" in sides}
+
+
+def _append_extra_diff_dru_rules(
+    lines: list[str],
+    *,
+    tmds_diff: dict[str, Any] | None = None,
+    lvds_diff: dict[str, Any] | None = None,
+    can_diff: dict[str, Any] | None = None,
+) -> None:
+    specs = (
+        (tmds_diff, "TMDS_DIFF", "Computed TMDS 100-Ohm Differential Pair", 0.15),
+        (lvds_diff, "LVDS", "Computed LVDS 100-Ohm Differential Pair", 0.25),
+        (can_diff, "CAN_DIFF", "Computed CAN 120-Ohm Differential Pair", 1.0),
+    )
+    for info, nc_name, title, skew_max in specs:
+        if info is None:
+            continue
+        w_d = info["width_mm"]
+        g_d = info["gap_mm"]
+        lines.extend(
+            [
+                f'(rule "{title}"',
+                f"  (condition \"A.NetClass == '{nc_name}'\")",
+                f"  (constraint track_width (min {w_d:.3f}mm) (opt {w_d:.3f}mm))",
+                f"  (constraint diff_pair_gap (min {g_d:.3f}mm) (opt {g_d:.3f}mm))",
+                f"  (constraint skew (max {skew_max:g}mm))",
+                ")",
+                "",
+            ]
+        )
 
 
 def _build_dru_snippet(
@@ -545,6 +655,9 @@ def _build_dru_snippet(
     eth_diff: dict[str, Any] | None = None,
     eth_pairs: dict[str, dict[str, str]] | None = None,
     all_diff_pairs: list[tuple[str, str, str, float]] | None = None,
+    tmds_diff: dict[str, Any] | None = None,
+    lvds_diff: dict[str, Any] | None = None,
+    can_diff: dict[str, Any] | None = None,
 ) -> str:
     params = result["params"]
     se = result["single_ended"]
@@ -615,6 +728,8 @@ def _build_dru_snippet(
                         "",
                     ]
                 )
+
+    _append_extra_diff_dru_rules(lines, tmds_diff=tmds_diff, lvds_diff=lvds_diff, can_diff=can_diff)
 
     for base, p_net, n_net, intra_gap in (all_diff_pairs or ()):
         p_esc = p_net.replace("'", "\\'")
@@ -817,6 +932,20 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         copper_oz=cfg["copper_oz"],
     )
 
+    can_summary = compute_impedance_summary(
+        stackup=cfg["stackup"],
+        mode=cfg["mode"],
+        coplanar_gap_mm=cfg["coplanar_gap_mm"],
+        solder_mask_thickness_mm=cfg["solder_mask_thickness_mm"],
+        solder_mask_er=cfg["solder_mask_er"],
+        z0_ohm=cfg["z0_ohm"],
+        zdiff_ohm=120.0,
+        gap_mm=cfg["gap_mm"],
+        current_a=cfg["current_a"],
+        temp_rise_c=cfg["temp_rise_c"],
+        copper_oz=cfg["copper_oz"],
+    )
+
     fab_mode = cfg["fab_mode"]
     is_diy = fab_mode == "diy-water-wash"
     base_clearance = 0.6 if is_diy else 0.15
@@ -824,6 +953,10 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     se = summary["single_ended"]
     dp = summary["differential_pair"]
     eth_dp = eth_summary["differential_pair"]
+    can_dp_raw = can_summary["differential_pair"]
+    min_tw = float(board_design_rules.get("min_track_width") or 0.12)
+    can_w = round(max(float(can_dp_raw["width_mm"]), min_tw), 4)
+    can_dp = {**can_dp_raw, "width_mm": can_w}
     pwr = summary["ipc2221_power"]
 
     # Lock .kicad_pro NetClass baseline clearance to the fab floor so KiCad 10
@@ -854,6 +987,24 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
             "diff_pair_width": eth_dp["width_mm"],
             "diff_pair_gap": eth_dp["gap_mm"],
         },
+        "TMDS_DIFF": {
+            "track_width": eth_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": eth_dp["width_mm"],
+            "diff_pair_gap": eth_dp["gap_mm"],
+        },
+        "LVDS": {
+            "track_width": eth_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": eth_dp["width_mm"],
+            "diff_pair_gap": eth_dp["gap_mm"],
+        },
+        "CAN_DIFF": {
+            "track_width": can_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": can_dp["width_mm"],
+            "diff_pair_gap": can_dp["gap_mm"],
+        },
         "HS_CLK": {"track_width": se["width_mm"], "clearance": base_clearance},
         "SPI": {"track_width": se["width_mm"], "clearance": base_clearance},
     }
@@ -862,8 +1013,15 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)
     eth_pairs = _extract_eth_diff_pairs(netclasses_map.get("ETH_DIFF") or [])
     all_diff_pairs: list[tuple[str, str, str, float]] = []
-    for nc_name, pair_gap in (("DIFF_PAIR", dp["gap_mm"]), ("USB_DIFF", dp["gap_mm"]), ("ETH_DIFF", eth_dp["gap_mm"])):
-        for base, sides in _extract_eth_diff_pairs(netclasses_map.get(nc_name) or []).items():
+    for nc_name, pair_gap, allow_hl in (
+        ("DIFF_PAIR", dp["gap_mm"], False),
+        ("USB_DIFF", dp["gap_mm"], False),
+        ("ETH_DIFF", eth_dp["gap_mm"], False),
+        ("TMDS_DIFF", eth_dp["gap_mm"], False),
+        ("LVDS", eth_dp["gap_mm"], False),
+        ("CAN_DIFF", can_dp["gap_mm"], True),
+    ):
+        for base, sides in _extract_eth_diff_pairs(netclasses_map.get(nc_name) or [], allow_hl=allow_hl).items():
             all_diff_pairs.append((base, sides["P"], sides["N"], float(pair_gap)))
     dru_snippet = _build_dru_snippet(
         summary,
@@ -871,6 +1029,9 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         eth_diff=eth_dp if "ETH_DIFF" in netclasses_map else None,
         eth_pairs=eth_pairs,
         all_diff_pairs=all_diff_pairs,
+        tmds_diff=eth_dp if "TMDS_DIFF" in netclasses_map else None,
+        lvds_diff=eth_dp if "LVDS" in netclasses_map else None,
+        can_diff=can_dp if "CAN_DIFF" in netclasses_map else None,
     )
 
     tpl_name = _MODE_TO_DRU_TEMPLATE.get(fab_mode)
@@ -906,7 +1067,7 @@ def main() -> int:
         description="Calculate microstrip/CBCPWG/differential widths (with solder mask) and IPC-2221 power trace widths."
     )
     parser.add_argument("--contract", help="Optional design.json hardware contract (reads 'fab' and 'board' sections)")
-    parser.add_argument("--stackup", choices=sorted(STACKUPS.keys()), default=None, help="Predefined fab stackup")
+    parser.add_argument("--stackup", choices=sorted(get_available_stackups().keys()), default=None, help="Predefined or custom JSON stackup")
     parser.add_argument("--er", type=float, help="Override substrate Er")
     parser.add_argument("--h-mm", type=float, help="Override dielectric height to reference plane (mm)")
     parser.add_argument("--t-mm", type=float, help="Override copper thickness (mm)")

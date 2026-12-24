@@ -1,0 +1,29 @@
+(version 1)
+
+# High-Voltage Creepage & Clearance Rules (KiCad 8/9/10)
+# Reference: IPC-2221B / IEC-62368 basic/reinforced isolation guidelines (verify final rating manually)
+
+(rule "HV/Mains to Low-Voltage Logic Creepage"
+  (condition "(A.NetName == 'HV*' || A.NetName == 'MAINS*' || A.NetName == 'AC_*') && (B.NetClass == 'LOGIC' || B.NetClass == 'DEFAULT' || B.NetName == '+3V3' || B.NetName == '+5V')")
+  (constraint clearance (min 3.0mm))
+)
+
+(rule "HV-to-HV Clearance"
+  (condition "(A.NetName == 'HV*' || A.NetName == 'MAINS*' || A.NetName == 'AC_*') && (B.NetName == 'HV*' || B.NetName == 'MAINS*' || B.NetName == 'AC_*')")
+  (constraint clearance (min 1.5mm))
+)
+
+(rule "HV/Mains Board Edge Margin"
+  (condition "A.NetName == 'HV*' || A.NetName == 'MAINS*' || A.NetName == 'AC_*'")
+  (constraint edge_clearance (min 2.5mm))
+)
+
+(rule "HV Isolation Slot Keepout"
+  (condition "A.insideArea('HV_ISOLATION')")
+  (constraint disallow track via zone)
+)
+
+(rule "HV Power Trace Min Width"
+  (condition "A.NetClass == 'POWER' && (A.NetName == 'HV*' || A.NetName == 'MAINS*' || A.NetName == 'AC_*')")
+  (constraint track_width (min 0.8mm))
+)

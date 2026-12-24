@@ -4,6 +4,38 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-24
+
+### Added
+- **Track 7A — Canonical 12-Class NetClass SSOT, Expanded Stackups, DRU Templates & Footprint Aliases (`scripts/_scaffold/netclasses.py`, `scripts/calc_impedance.py`, `scripts/_scaffold/footprints.py`, `resources/`)**:
+  - Consolidated all NetClass definitions into `scripts/_scaffold/netclasses.py` as the 12-class single source of truth (adding `TMDS_DIFF`, `CAN_DIFF`, and `LVDS`), wired across contract schema, validation, impedance/DRU generation, routing, SI/EMC audit, docs, and tests.
+  - Added `jlc-4l-2116`, `jlc-6l-2116`, and `jlc-6l-7628` stackups plus custom `resources/stackups/*.json` loading in `scripts/calc_impedance.py`.
+  - Added `resources/rf_50ohm.kicad_dru` and `resources/high_voltage_creepage.kicad_dru` templates, and cross-version footprint library aliasing (`Connector_Video <-> Connector_HDMI`) in `scripts/_scaffold/footprints.py`.
+- **Track 7B — Native BGA Fan-Out, Fine-Pitch River-Routing & Copper Cleanup (`scripts/_routing/bga_fanout.py`, `scripts/_routing/fine_pitch.py`, `scripts/_routing/astar.py`)**:
+  - Added native pure-stdlib BGA fan-out supporting packages up to 256 balls (`>= 0.65 mm` pitch) with 4-quadrant dog-bone escape, optional 6L+ VIP (`routing.astar.enable_vip`), ring-0 outward stubs with `bga_escape_anchors`, `diff_edges`/`diff_sigs` dog-bone avoidance, checkerboard multi-layer escape across inner/bottom layers, and destination-aware preferred-side BFS escape.
+  - Added fine-pitch courtyard track-vs-via clearance relaxation, 2-pass ordered differential-pair river-route bundle routing (`scripts/_routing/fine_pitch.py`), 45° chamfered U-trombone meander fallback, collinear overlap deduplication, same-net redundant copper & 1-hop acute hairpin pruning (protecting `prefanout_soft`, failed nets, true preloaded segment IDs, and pad-interior anchor contacts), `auto_island` `plane_nets_via_only`, PathFinder endpoint history-cost bumping, and unconditional final `SI-003` return-via sweep. (DDR3 byte-lane length-matching is deferred to `v0.7.1`.)
+- **Track 7C — Auto Power Split Islands & Multi-Page Hierarchical Schematics (`scripts/_routing/auto_island.py`, `scripts/_scaffold/`, `scripts/scaffold_kicad.py`, `scripts/run_pipeline.py`)**:
+  - Added post-routing, pre-refill inner-layer split power island generation (`auto_island: true` over `background: true` plane pours) using orthogonal Voronoi partitioning, flood-fill bridging, and AABB-culled greedy polygon simplification (`<= 30` vertices, `0` `VAL-POUR-002` errors).
+  - Added hierarchical multi-page schematic generation via `--sch-multipage` / `schematic.multipage: true | "auto"` partitioning multi-unit ICs and circuitry into `banks`, `power`, and `peripherals` sub-sheets (smoke-tested on Demo 3: 4 valid `.kicad_sch` AST files).
+- **Track 7D — Pure-Python Gerber/Excellon Verifier & Review Bundle (`scripts/validate_gerbers.py`, `scripts/_pipeline/review_bundle.py`, `scripts/run_pipeline.py`)**:
+  - Added standalone and export-hooked 6-point RS-274X + Excellon `.drl` verifier supporting `%AM` multi-line aperture macros, `G36`/`G37` regions, `G85` oval drill slots, and directory / `fab_pack` / `.zip` inputs (`--json`, exit `0`/`1`).
+  - Added `run_pipeline.py --export-review-bundle` emitting `<out-dir>/reports/review_bundle.json` (`schema_version="1.0"`, 15 summary keys).
+- **Flagship Demo 3 Upgrade & Test Suites (`demo/demo3_artix7_fpga_carrier/design.json`, `tests/`)**:
+  - Upgraded `demo/demo3_artix7_fpga_carrier/design.json` from 36 handwritten `routes` and handwritten `In3.Cu` polygons to **0 handwritten routes**, `TMDS_DIFF`, `routing.astar.enable_vip: true`, and `In3.Cu` `+1V0`/`+1V8` `auto_island: true` over `+3V3` `background: true` (`demo3` spec shrunk from ~3,991 to ~2,148 lines; `tests/test_demo_specs.py` updated accordingly).
+  - Added 5 new test suites (`tests/test_netclasses_v070.py`, `tests/test_bga_fanout.py`, `tests/test_fine_pitch_courtyard.py`, `tests/test_auto_island.py`, `tests/test_validate_gerbers.py`) and updated import-hygiene allowlists in `tests/test_scaffold_kicad.py` (`netclasses`) and `tests/test_v020_phase5.py` (`validate_gerbers`).
+  - Full suite: `382` tests (`348` passed, `33` skipped, `0` failures; single pre-existing local-only error on `test_scaffold_kicad.py:842` due to Ubuntu KiCad 7.0.11 `fp_text value` format). All 10 enforced/new v0.7.0 modules pass 120-line AST lint (`OVER_120: []`) and `compileall`.
+  - Flagship Demo 3 v0.7.0 end-to-end verification (`--skip-kicad-cli --skip-preview --no-cache --export-review-bundle`; `0` handwritten routes; only the 4 inner-plane nets `+1V0`/`+1V8`/`+3V3`/`GND` await headless `pcbnew` pour fill under `--skip-kicad-cli`):
+
+| Metric | Value |
+| :--- | :--- |
+| Wall Time (`elapsed_sec`) | `65.755 s` (`validate_deep=0.321 s`, `routing=58.11 s`, `zone_refill=4.885 s`, `verification=1.668 s`) |
+| Routing Output | `796` segments, `281` vias, `failed_connections=[]`, `ripup_reroute_rounds=1` (`3` recovered), `0` shorts |
+| BGA Fan-Out (`U1`, 256-ball, 1.0 mm) | `power_vias=75`, `signal_vias=16`, `vip_vias=56`, `escaped_inner_signals=19`, `warnings=[]` |
+| Diff-Pair Bundles | `4/4` TMDS river-routed (`astar_fallback=[]`): `TMDS_CLK=0.000 mm`, `TMDS_D0=0.001 mm`, `TMDS_D1=0.001 mm`, `TMDS_D2=0.000 mm` (`<= 0.15 mm`); `USB_D=0.048 mm` (`<= 1.0 mm`) |
+| Auto-Island (`In3.Cu`) | `+1V0`: `30` verts / `20` ties / `1` comp (bridged); `+1V8`: `30` verts / `17` ties / `1` comp (bridged); `0` warnings, `0` `VAL-POUR-002` errors |
+| SI/EMC Audit | `error_count=0`, `warning_count=0`, `waived_count=0` (`0` sharp bends, `0` skew warnings, `0` missing return vias, `0` far decaps, `0` keepout intrusions, `0` diff vias) |
+| Review Bundle | `reports/review_bundle.json` (`schema_version="1.0"`, `15` keys) |
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

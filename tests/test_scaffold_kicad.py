@@ -173,6 +173,7 @@ class TestStdlibOnlyAndDualImport(unittest.TestCase):
             "_validate_geometry",
             "_validate_circuits",
             "calc_impedance",
+            "netclasses",
         }
         for fpath in files:
             src = fpath.read_text(encoding="utf-8")

@@ -9,20 +9,16 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from _sexp import QuotedStr
+if __package__ == "scripts._scaffold":
+    from .._sexp import QuotedStr
+else:
+    from _sexp import QuotedStr
 
-CANONICAL_NETCLASSES: tuple[str, ...] = (
-    "DEFAULT",
-    "POWER",
-    "RF_50",
-    "DIFF_PAIR",
-    "USB_DIFF",
-    "ETH_DIFF",
-    "HS_CLK",
-    "SPI",
-    "LOGIC",
+from .netclasses import (
+    CANONICAL_NETCLASSES,
+    CANONICAL_NETCLASS_SET,
+    DEFAULT_HYBRID_LOCK_CLASSES,
 )
-CANONICAL_NETCLASS_SET: frozenset[str] = frozenset(CANONICAL_NETCLASSES)
 
 PLACEMENT_MODES: tuple[str, ...] = ("balanced", "zero-jumper", "compact")
 ROUTING_STRATEGIES: tuple[str, ...] = ("auto", "astar", "corridor", "freerouting", "hybrid")
@@ -30,7 +26,6 @@ ASTAR_LOCK_MODES: tuple[str, ...] = ("none", "critical", "all")
 BUS_SPACING_MODES: tuple[str, ...] = ("dru", "3w", "fixed")
 BUS_AXES: tuple[str, ...] = ("auto", "horizontal", "vertical")
 FREEROUTING_CLI_PROFILES: tuple[str, ...] = ("auto", "v1.9", "v2.0", "v2.6")
-DEFAULT_HYBRID_LOCK_CLASSES: tuple[str, ...] = ("RF_50", "HS_CLK", "DIFF_PAIR", "USB_DIFF", "ETH_DIFF")
 SHEET_SIZES_MM: tuple[tuple[str, float, float], ...] = (
     ("A4", 297.0, 210.0),
     ("A3", 420.0, 297.0),
@@ -320,6 +315,7 @@ def _normalize_astar_cfg(raw_astar: Any) -> dict[str, Any]:
     skip_plane_trunks = _normalize_bool(
         raw_astar.get("skip_plane_trunks", True), True, "routing.astar.skip_plane_trunks"
     )
+    enable_vip = _normalize_bool(raw_astar.get("enable_vip", False), False, "routing.astar.enable_vip")
     raw_max_exp = raw_astar.get("max_expansions")
     max_expansions: int | None = None
     if raw_max_exp is not None:
@@ -333,6 +329,18 @@ def _normalize_astar_cfg(raw_astar: Any) -> dict[str, Any]:
         "lock_mode": lock_mode,
         "skip_plane_trunks": skip_plane_trunks,
         "max_expansions": max_expansions,
+        "enable_vip": enable_vip,
+    }
+
+
+def _normalize_bga_cfg(raw_bga: Any) -> dict[str, Any]:
+    if raw_bga is None:
+        raw_bga = {}
+    if not isinstance(raw_bga, dict):
+        raise ValueError("Contract 'routing.bga' must be an object")
+    return {
+        "enable": _normalize_bool(raw_bga.get("enable", True), True, "routing.bga.enable"),
+        "enable_vip": _normalize_bool(raw_bga.get("enable_vip", False), False, "routing.bga.enable_vip"),
     }
 
 
@@ -425,6 +433,7 @@ def _normalize_routing(
                 hybrid_lock_classes.append(lc_s)
 
     astar_cfg = _normalize_astar_cfg(raw_routing.get("astar"))
+    bga_cfg = _normalize_bga_cfg(raw_routing.get("bga"))
 
     fr_out: dict[str, Any] = {
         "max_passes": max_passes,
@@ -443,6 +452,7 @@ def _normalize_routing(
         "default_layer": default_layer,
         "via": {"size_mm": via_size, "drill_mm": via_drill},
         "astar": astar_cfg,
+        "bga": bga_cfg,
         "hybrid": {"lock_classes": hybrid_lock_classes},
         "freerouting": fr_out,
     }
@@ -1274,14 +1284,19 @@ def _normalize_pours(raw: dict[str, Any], board: dict[str, Any], board_copper_la
         raw_prio = pour.get("priority", 0)
         if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or raw_prio < 0:
             raise ValueError(f"Contract 'pours[{idx}].priority' must be a non-negative integer, got {raw_prio!r}")
+        auto_island = _normalize_bool(pour.get("auto_island", False), False, f"pours[{idx}].auto_island")
+        background = _normalize_bool(pour.get("background", False), False, f"pours[{idx}].background")
+        keepout_margin_mm = _rf(
+            _require_positive_float(pour.get("keepout_margin_mm", 0.35), f"pours[{idx}].keepout_margin_mm")
+        )
         raw_ppts = pour.get("points_mm")
         if raw_ppts is None:
-            ppts = [list(pt) for pt in default_pour_pts]
+            ppts = [] if auto_island else [list(pt) for pt in default_pour_pts]
         else:
             if not isinstance(raw_ppts, list) or len(raw_ppts) < 3:
                 raise ValueError(f"Contract 'pours[{idx}].points_mm' must have >= 3 points")
             ppts = [[_rf(px), _rf(py)] for px, py in (_parse_xy_entry(pt, f"pours[{idx}].points_mm[{pi}]") for pi, pt in enumerate(raw_ppts))]
-        pours.append({
+        entry_out: dict[str, Any] = {
             "net": pnet, "layer": player,
             "clearance_mm": _rf(_require_positive_float(pour.get("clearance_mm", 0.3), f"pours[{idx}].clearance_mm")),
             "priority": raw_prio,
@@ -1290,7 +1305,12 @@ def _normalize_pours(raw: dict[str, Any], board: dict[str, Any], board_copper_la
             "thermal_bridge_width_mm": _rf(_require_positive_float(pour.get("thermal_bridge_width_mm", 0.5), f"pours[{idx}].thermal_bridge_width_mm")),
             "force": _normalize_bool(pour.get("force", False), False, f"pours[{idx}].force"),
             "points_mm": ppts,
-        })
+        }
+        if auto_island or background or pour.get("keepout_margin_mm") is not None:
+            entry_out["auto_island"] = auto_island
+            entry_out["background"] = background
+            entry_out["keepout_margin_mm"] = keepout_margin_mm
+        pours.append(entry_out)
     return pours
 
 
@@ -1347,10 +1367,32 @@ def _normalize_fab_and_pours(
     return _normalize_fab(raw), _normalize_pours(raw, board, board_copper_layers)
 
 
+def _normalize_schematic(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate optional 'schematic' config (multipage: bool | 'auto')."""
+    sc = raw.get("schematic")
+    if sc is None:
+        return None
+    if not isinstance(sc, dict):
+        raise ValueError("Contract 'schematic' must be an object")
+    out: dict[str, Any] = {}
+    mp = sc.get("multipage")
+    if mp is not None:
+        if isinstance(mp, bool):
+            out["multipage"] = mp
+        elif isinstance(mp, str) and mp.strip().lower() == "auto":
+            out["multipage"] = "auto"
+        else:
+            raise ValueError(f"Contract 'schematic.multipage' must be bool or 'auto', got {mp!r}")
+    return out or None
+
+
 def _normalize_verification(raw: dict[str, Any], normalized_out: dict[str, Any]) -> None:
-    """Attach optional 'verification', 'source_of_truth', and 'source_schematic' fields."""
+    """Attach optional 'verification', 'schematic', 'source_of_truth', and 'source_schematic' fields."""
     if "verification" in raw and raw["verification"] is not None:
         normalized_out["verification"] = raw["verification"]
+    sch_cfg = _normalize_schematic(raw)
+    if sch_cfg is not None:
+        normalized_out["schematic"] = sch_cfg
     if raw.get("source_of_truth"):
         sot = str(raw["source_of_truth"]).strip().lower()
         if sot not in ("contract", "schematic"):

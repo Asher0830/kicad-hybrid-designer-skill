@@ -2,6 +2,8 @@
 
 # Power Electronics, SMPS Buck & Motor Driver EMC Rules (KiCad 8/9/10)
 # Prevents motor/switching noise coupling into 3.3V logic and sensors
+# Guidance: use >= 2-4 stitched vias (0.3/0.6 mm) per 1 A layer transition for high-current POWER trunks,
+# and tie power/motor GND return to digital GND at a single star-ground point near the bulk capacitor.
 
 (rule "Motor & VM High-Current Trace Width"
   (condition "A.NetName == 'VM' || A.NetName == '+12V' || A.NetName == '+24V' || A.NetName == 'MOTOR*'")

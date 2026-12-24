@@ -27,12 +27,14 @@ from .fab_pack import (
     generate_jlcpcb_cpl,
     package_gerbers_and_drill_zip,
 )
+from .review_bundle import build_review_bundle
 
 __all__ = [
     "VALID_RESUME_STAGES",
     "apply_cached_poses_to_pcb",
     "build_fab_pack",
     "build_repair_suggestions",
+    "build_review_bundle",
     "check_pcb_connectivity",
     "compute_pipeline_hashes",
     "evaluate_iron_laws",
