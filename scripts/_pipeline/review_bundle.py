@@ -68,8 +68,10 @@ def build_review_bundle(
         "si_emc_summary": {
             "error_count": si_summary.get("error_count", 0),
             "warning_count": si_summary.get("warning_count", 0),
+            "info_count": si_summary.get("info_count", 0),
             "waived_count": si_summary.get("waived_count", 0),
             "diff_pair_skews": si_data.get("diff_pair_skews"),
+            "power_integrity": si_data.get("power_integrity"),
             "findings": list(si_data.get("findings") or ()),
         },
         "gerber_validation": gerber_val,

@@ -1330,9 +1330,19 @@ def _normalize_fab(raw: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(raw_fab["stackup"], str) or not raw_fab["stackup"].strip():
             raise ValueError("Contract 'fab.stackup' must be a non-empty string")
         fab["stackup"] = raw_fab["stackup"].strip()
-    for pos_k in ("power_current_a", "temp_rise_c", "copper_oz"):
+    for pos_k in ("power_current_a", "temp_rise_c", "copper_oz", "inner_copper_oz", "max_current_density_a_mm2"):
         if raw_fab.get(pos_k) is not None:
             fab[pos_k] = _rf(_require_positive_float(raw_fab[pos_k], f"fab.{pos_k}"))
+    if raw_fab.get("rail_currents_a") is not None:
+        raw_rc = raw_fab["rail_currents_a"]
+        if not isinstance(raw_rc, dict):
+            raise ValueError("Contract 'fab.rail_currents_a' must be an object mapping net names to positive amps")
+        rc_out: dict[str, float] = {}
+        for rname, ramps in raw_rc.items():
+            if not isinstance(rname, str) or not rname.strip():
+                raise ValueError(f"Contract 'fab.rail_currents_a' keys must be non-empty net names, got {rname!r}")
+            rc_out[rname.strip()] = _rf(_require_positive_float(ramps, f"fab.rail_currents_a.{rname.strip()}"))
+        fab["rail_currents_a"] = rc_out
     if raw_fab.get("impedance") is not None:
         raw_imp = raw_fab["impedance"]
         if not isinstance(raw_imp, dict):

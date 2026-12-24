@@ -34,7 +34,7 @@ All core design, routing, zone refill, and verification stages run **zero-depend
 | **Auto Power Split Islands** | `scripts/_routing/auto_island.py` | Post-routing Voronoi + flood-fill + bridge inner-layer split islands (`auto_island: true` over `background: true`, `<= 30` verts) |
 | **LCSC Basic vs Extended Lookup** | `design.json` (`lcsc`, `mpn`) | Fill `lcsc` in `design.json` or search catalog / ask user |
 | **Copper Pour Refill (`filled_polygon`)** | Headless `pcbnew.ZONE_FILLER` / `kicad-cli` | Automatic in `run_pipeline.py`; manual fallback: press `B` in KiCad PCB Editor |
-| **Closed-Loop Gate, Gerber & Review Bundle** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py`, `scripts/validate_gerbers.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` + 6-point RS-274X/Excellon verifier + `--export-review-bundle` (`reports/review_bundle.json`) |
+| **Closed-Loop Gate, Gerber & Review Bundle** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py`, `scripts/validate_gerbers.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` + `PI-001` (power necking / DC current density) + 6-point RS-274X/Excellon verifier + `--export-review-bundle` (`reports/review_bundle.json`) |
 | **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | Pure AST diff preserving unlocked poses & surviving copper |
 
 ### Conditional FreeRouting Opt-In (Hidden Unless High-Count Threshold Met)
@@ -114,9 +114,10 @@ python ./scripts/run_pipeline.py \
 ### 2. AI Automated Repair Loop (`pipeline_report.json`)
 
 When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.json`:
-- **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`).
+- **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`, `PI-001`).
 - **`repair_suggestions`**: Read exact `[x, y]` coordinates and suggested actions:
   - Adjust `placement.groups`, `locked`, `routes`, `buses` (`corridor_offset_mm`, `free_bridge_refs`), or `JMP*` in `design.json`.
+  - When `PI-001` reports power copper necking or insufficient via capacity, widen the trace/pour bridge, add parallel stitching vias, or refine optional `fab.inner_copper_oz`, `fab.rail_currents_a`, and `fab.max_current_density_a_mm2` budgets (or record a targeted waiver).
   - When `REOPTIMIZE_PLACEMENT` or `PLACEMENT_LOCKED_CONGESTION` appears (`>= 5` incomplete non-pour nets or failed differential pairs), inspect `reports/preview_pcb_top.png`, adjust component orientation/groups/spacing (or unlock/pin-swap locked parts), and re-run with `--reoptimize-placement`.
   - If `unfilled_pour_zones` blocks connectivity, ensure KiCad headless `pcbnew` refill succeeded (or ask user to press `B` in KiCad GUI).
   - Add justified waivers (`rule_id`, optional `target`, non-empty `reason`) in `design.json` `verification.waivers` when physically warranted.

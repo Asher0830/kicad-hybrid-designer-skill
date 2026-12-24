@@ -161,7 +161,7 @@ def _count_si_findings(si_report: dict[str, Any] | None) -> tuple[int, int, int]
             sev = str(item.get("severity") or default_sev).lower() if isinstance(item, dict) else default_sev
             if sev == "error":
                 errors += 1
-            else:
+            elif sev == "warning":
                 warnings += 1
     return errors, warnings, waived
 
@@ -638,6 +638,36 @@ def build_repair_suggestions(
                     "target": str(item.get("pair") or item.get("net") or ""),
                     "message": f"Differential pair '{item.get('pair')}' uses via on '{item.get('net')}'.",
                     "suggested_action": "Keep differential pair on a single reference layer or add a justified waiver.",
+                }
+            )
+        for item in findings.get("power_copper_necking") or []:
+            kind = str(item.get("kind") or "")
+            net_name = str(item.get("net") or "")
+            sev = str(item.get("severity") or "warning").lower()
+            if kind == "pour_neck":
+                action = (
+                    f"Widen the copper pour/island bridge for '{net_name}' on {item.get('layer')} "
+                    f"(>= {item.get('required_width_mm')} mm), reduce antipad crowding, or shift foreign vias."
+                )
+            elif kind == "via_capacity":
+                action = (
+                    f"Add parallel power stitching vias on '{net_name}' ({item.get('layer')}) "
+                    f"up to >= {item.get('recommended_via_count')} vias (or enlarge via drill)."
+                )
+            else:
+                action = (
+                    f"Widen '{net_name}' trace on {item.get('layer')} to >= {item.get('required_width_mm')} mm "
+                    "or add a parallel copper pour / justified waiver in verification.waivers."
+                )
+            suggestions.append(
+                {
+                    "priority": "low" if sev == "info" else "medium",
+                    "source": "si_emc",
+                    "code": "PI-001",
+                    "at_mm": item.get("at_mm"),
+                    "target": net_name,
+                    "message": str(item.get("message") or f"Power copper necking/current-density advisory on '{net_name}'."),
+                    "suggested_action": action,
                 }
             )
 

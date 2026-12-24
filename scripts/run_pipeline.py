@@ -409,6 +409,35 @@ def _parse_cli_report_or_fail(
     return parser_fn(out_path)
 
 
+def _append_power_audit_args(audit_argv: list[str], eff_contract: dict[str, Any]) -> None:
+    """Forward declared contract fab power budgets to audit_si_emc.py for PI-001."""
+    fab = eff_contract.get("fab") if isinstance(eff_contract.get("fab"), dict) else None
+    if not fab:
+        return
+    has_current = fab.get("power_current_a") is not None or bool(fab.get("rail_currents_a"))
+    has_max_j = fab.get("max_current_density_a_mm2") is not None
+    if not (has_current or has_max_j):
+        return
+    if fab.get("power_current_a") is not None:
+        audit_argv.extend(["--power-current-a", str(fab["power_current_a"])])
+    if fab.get("temp_rise_c") is not None:
+        audit_argv.extend(["--temp-rise-c", str(fab["temp_rise_c"])])
+    if fab.get("copper_oz") is not None:
+        audit_argv.extend(["--copper-oz", str(fab["copper_oz"])])
+    inner_oz = fab.get("inner_copper_oz")
+    if inner_oz is None and has_current and fab.get("stackup"):
+        preset = calc_impedance.get_available_stackups().get(str(fab["stackup"]))
+        if isinstance(preset, dict) and preset.get("inner_copper_oz"):
+            inner_oz = preset["inner_copper_oz"]
+    if inner_oz is not None:
+        audit_argv.extend(["--inner-copper-oz", str(inner_oz)])
+    if has_max_j:
+        audit_argv.extend(["--max-current-density", str(fab["max_current_density_a_mm2"])])
+    if isinstance(fab.get("rail_currents_a"), dict):
+        for rnet, ramps in fab["rail_currents_a"].items():
+            audit_argv.extend(["--rail-current", f"{rnet}={ramps}"])
+
+
 def _stage_verify_parallel(
     *,
     pcb_path: Path,
@@ -433,6 +462,7 @@ def _stage_verify_parallel(
     ver_cfg = eff_contract.get("verification") if isinstance(eff_contract.get("verification"), dict) else {}
     eff_si_strict = bool(si_strict or ver_cfg.get("si_strict", False))
     audit_argv = ["--pcb", str(pcb_path), "--pro", str(pro_path), "--out-json", str(si_out)]
+    _append_power_audit_args(audit_argv, eff_contract)
     if eff_si_strict:
         audit_argv.append("--strict")
     if forbid_diff_vias or bool(ver_cfg.get("forbid_diff_vias", False)) or fab_mode == "jlcpcb-6l-highspeed":

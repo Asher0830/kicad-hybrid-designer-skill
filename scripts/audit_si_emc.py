@@ -19,6 +19,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from ._pipeline.power_integrity import (
+        check_power_copper_necking,
+        load_pro_power_width_mm,
+        resolve_power_audit_params,
+    )
     from ._scaffold.netclasses import (
         DIFF_PAIR_NETCLASSES,
         DIFF_SKEW_DEFAULT_BY_NETCLASS,
@@ -34,6 +39,11 @@ if __package__ == "scripts":
         resolve_net_name,
     )
 else:
+    from _pipeline.power_integrity import (
+        check_power_copper_necking,
+        load_pro_power_width_mm,
+        resolve_power_audit_params,
+    )
     from _scaffold.netclasses import (
         DIFF_PAIR_NETCLASSES,
         DIFF_SKEW_DEFAULT_BY_NETCLASS,
@@ -102,6 +112,12 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "severity": "error",
         "basis": "High-speed differential pair impedance continuity & stub/mode-conversion avoidance",
         "description": "High-speed differential pair transitions layers via signal via (opt-in via --forbid-diff-vias)",
+    },
+    "PI-001": {
+        "category": "power_copper_necking",
+        "severity": "warning",
+        "basis": "IPC-2221 / IPC-2152 DC ampacity, current density (A/mm^2), copper pour necking & parallel via capacity",
+        "description": "Power trace, copper pour/island neck, or inter-layer via transition below DC current or current-density budget",
     },
 }
 
@@ -270,6 +286,103 @@ def arc_length(start: tuple[float, float], mid: tuple[float, float], end: tuple[
     return length
 
 
+def _extract_drill_mm(node: list, default: float = 0.0) -> float:
+    drill_sub = find_sub(node, "drill")
+    if not drill_sub or len(drill_sub) < 2:
+        return default
+    vals: list[float] = []
+    for tok in drill_sub[1:]:
+        if isinstance(tok, (list, bool)):
+            continue
+        try:
+            fv = float(tok)
+            if math.isfinite(fv) and fv > 0.0:
+                vals.append(fv)
+        except (TypeError, ValueError):
+            continue
+    return min(vals) if vals else default
+
+
+def _extract_zone_poly_pts(poly_sub: list | None) -> list[tuple[float, float]]:
+    pts_sub = find_sub(poly_sub, "pts") if poly_sub is not None else None
+    pts: list[tuple[float, float]] = []
+    if pts_sub is None:
+        return pts
+    for pt_node in pts_sub[1:]:
+        if not isinstance(pt_node, list) or not pt_node:
+            continue
+        if pt_node[0] == "xy":
+            xy = parse_xy(pt_node)
+            if xy is not None:
+                pts.append(xy)
+        elif pt_node[0] == "arc":
+            s_pt = parse_xy(find_sub(pt_node, "start"))
+            m_pt = parse_xy(find_sub(pt_node, "mid"))
+            e_pt = parse_xy(find_sub(pt_node, "end"))
+            if s_pt and m_pt and e_pt:
+                arc_pts = _sample_arc_points(s_pt, m_pt, e_pt, steps=16)
+                if pts and math.hypot(pts[-1][0] - arc_pts[0][0], pts[-1][1] - arc_pts[0][1]) <= 1e-6:
+                    pts.extend(arc_pts[1:])
+                else:
+                    pts.extend(arc_pts)
+    return pts
+
+
+def _extract_copper_zone(item: list, nets: dict[int, str]) -> dict | None:
+    net_name_sub = find_sub(item, "net_name")
+    znet = str(net_name_sub[1]).strip() if net_name_sub and len(net_name_sub) >= 2 else ""
+    if not znet:
+        znet = _extract_net_from_sub(item, nets)
+    if not znet:
+        return None
+    zlayers: list[str] = []
+    layer_sub = find_sub(item, "layer")
+    if layer_sub and len(layer_sub) >= 2:
+        zlayers.append(str(layer_sub[1]))
+    layers_sub = find_sub(item, "layers")
+    if layers_sub:
+        for tok in layers_sub[1:]:
+            ltok = str(tok)
+            if ltok not in zlayers:
+                zlayers.append(ltok)
+    clr = 0.25
+    cp_sub = find_sub(item, "connect_pads")
+    if cp_sub is not None:
+        clr_sub = find_sub(cp_sub, "clearance")
+        if clr_sub and len(clr_sub) >= 2 and not isinstance(clr_sub[1], bool):
+            try:
+                cv = float(clr_sub[1])
+                if math.isfinite(cv) and cv >= 0.0:
+                    clr = cv
+            except (TypeError, ValueError):
+                pass
+    prio = 0
+    prio_sub = find_sub(item, "priority")
+    if prio_sub and len(prio_sub) >= 2 and not isinstance(prio_sub[1], bool):
+        try:
+            prio = int(prio_sub[1])
+        except (TypeError, ValueError):
+            prio = 0
+    outline_pts = _extract_zone_poly_pts(find_sub(item, "polygon"))
+    filled_polys: list[dict] = []
+    for fp_node in find_all_sub(item, "filled_polygon"):
+        fp_ly_sub = find_sub(fp_node, "layer")
+        fp_ly = str(fp_ly_sub[1]) if fp_ly_sub and len(fp_ly_sub) >= 2 else (zlayers[0] if zlayers else "")
+        fpts = _extract_zone_poly_pts(fp_node)
+        if len(fpts) >= 3:
+            filled_polys.append({"layer": fp_ly, "points": fpts})
+    if len(outline_pts) < 3 and not filled_polys:
+        return None
+    return {
+        "net": znet,
+        "layers": zlayers,
+        "clearance_mm": clr,
+        "priority": prio,
+        "polygon": outline_pts,
+        "filled_polygons": filled_polys,
+    }
+
+
 def extract_board_data(root: list) -> dict:
     nets: dict[int, str] = {}
     segments: list[dict] = []
@@ -277,6 +390,7 @@ def extract_board_data(root: list) -> dict:
     vias: list[dict] = []
     footprints: list[dict] = []
     keepout_zones: list[dict] = []
+    copper_zones: list[dict] = []
     board_thickness_mm = DEFAULT_BOARD_THICKNESS_MM
     copper_layer_entries: list[tuple[int, str]] = []
 
@@ -363,6 +477,7 @@ def extract_board_data(root: list) -> dict:
                         "net": _extract_net_from_sub(item, nets),
                         "layers": via_layers,
                         "size": via_size,
+                        "drill": _extract_drill_mm(item, default=0.3),
                     }
                 )
         elif tag == "footprint":
@@ -428,6 +543,7 @@ def extract_board_data(root: list) -> dict:
                         pass
                 players_sub = find_sub(pad, "layers")
                 pad_layers = [str(x) for x in players_sub[1:]] if players_sub and len(players_sub) >= 2 else []
+                p_drill = _extract_drill_mm(pad, default=0.8 if pad_type == "thru_hole" else 0.0)
                 if at and pat is not None:
                     pads.append(
                         {
@@ -436,6 +552,7 @@ def extract_board_data(root: list) -> dict:
                             "type": pad_type,
                             "size": (pw, ph),
                             "layers": pad_layers,
+                            "drill": p_drill,
                         }
                     )
 
@@ -455,6 +572,9 @@ def extract_board_data(root: list) -> dict:
         elif tag == "zone":
             ko_sub = find_sub(item, "keepout")
             if ko_sub is None:
+                cz = _extract_copper_zone(item, nets)
+                if cz is not None:
+                    copper_zones.append(cz)
                 continue
 
             def _is_disallowed(rule_name: str) -> bool:
@@ -482,27 +602,7 @@ def extract_board_data(root: list) -> dict:
                     if ltok not in zlayers:
                         zlayers.append(ltok)
 
-            poly_sub = find_sub(item, "polygon")
-            pts_sub = find_sub(poly_sub, "pts") if poly_sub is not None else None
-            pts: list[tuple[float, float]] = []
-            if pts_sub is not None:
-                for pt_node in pts_sub[1:]:
-                    if not isinstance(pt_node, list) or not pt_node:
-                        continue
-                    if pt_node[0] == "xy":
-                        xy = parse_xy(pt_node)
-                        if xy is not None:
-                            pts.append(xy)
-                    elif pt_node[0] == "arc":
-                        s_pt = parse_xy(find_sub(pt_node, "start"))
-                        m_pt = parse_xy(find_sub(pt_node, "mid"))
-                        e_pt = parse_xy(find_sub(pt_node, "end"))
-                        if s_pt and m_pt and e_pt:
-                            arc_pts = _sample_arc_points(s_pt, m_pt, e_pt, steps=16)
-                            if pts and math.hypot(pts[-1][0] - arc_pts[0][0], pts[-1][1] - arc_pts[0][1]) <= 1e-6:
-                                pts.extend(arc_pts[1:])
-                            else:
-                                pts.extend(arc_pts)
+            pts = _extract_zone_poly_pts(find_sub(item, "polygon"))
             if len(pts) < 3:
                 continue
 
@@ -525,6 +625,18 @@ def extract_board_data(root: list) -> dict:
         )
     ]
     copper_layers = [name for _, name in copper_layer_entries]
+    if copper_layers:
+        for cz in copper_zones:
+            if "*.Cu" in cz["layers"]:
+                expanded: list[str] = []
+                for ly in cz["layers"]:
+                    if ly == "*.Cu":
+                        for cu in copper_layers:
+                            if cu not in expanded:
+                                expanded.append(cu)
+                    elif ly not in expanded:
+                        expanded.append(ly)
+                cz["layers"] = expanded
 
     return {
         "nets": nets,
@@ -533,6 +645,7 @@ def extract_board_data(root: list) -> dict:
         "vias": vias,
         "footprints": footprints,
         "keepout_zones": keepout_zones,
+        "copper_zones": copper_zones,
         "board_thickness_mm": board_thickness_mm,
         "copper_layers": copper_layers,
     }
@@ -1692,10 +1805,57 @@ def _apply_waivers(
     return active, waived
 
 
+def _parse_power_cli_options(args: argparse.Namespace, pro_path: Path) -> dict:
+    """Validate PI-001 CLI options and resolve power audit parameters."""
+    spec_data: dict | None = None
+    if args.spec:
+        sp = Path(args.spec).resolve()
+        if not sp.is_file():
+            raise ValueError(f"Spec file not found: {sp}")
+        raw_spec = json.loads(sp.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw_spec, dict):
+            raise ValueError(f"Spec file must contain a JSON object: {sp}")
+        spec_data = raw_spec
+
+    rail_currents: dict[str, float] = {}
+    for entry in args.rail_current or ():
+        net_part, sep, amp_part = str(entry).partition("=")
+        net_name = net_part.strip()
+        if not sep or not net_name or not amp_part.strip():
+            raise ValueError(f"Invalid --rail-current '{entry}'; expected 'NET=AMPS'")
+        try:
+            amps = float(amp_part.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid --rail-current '{entry}'; expected finite positive amps") from exc
+        if not math.isfinite(amps) or amps <= 0.0:
+            raise ValueError(f"Invalid --rail-current '{entry}'; expected finite positive amps")
+        rail_currents[net_name] = amps
+
+    return resolve_power_audit_params(
+        contract=spec_data,
+        pro_path=pro_path if pro_path.is_file() else None,
+        power_current_a=args.power_current_a,
+        temp_rise_c=args.temp_rise_c,
+        copper_oz=args.copper_oz,
+        inner_copper_oz=args.inner_copper_oz,
+        rail_currents_a=rail_currents or None,
+        max_current_density_a_mm2=args.max_current_density,
+        max_neckdown_len_mm=args.max_neckdown_len_mm,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static SI / EMC / PI audit for KiCad .kicad_pcb files.")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
     parser.add_argument("--pro", help="Optional path to .kicad_pro for NetClass filtering (auto-detected if adjacent)")
+    parser.add_argument("--spec", "--contract", dest="spec", default=None, help="Optional design.json contract for PI-001 power budgets")
+    parser.add_argument("--power-current-a", type=float, default=None, help="Global DC current budget (A) for PI-001 power rails")
+    parser.add_argument("--temp-rise-c", type=float, default=None, help="Allowable DC temperature rise (C) for PI-001")
+    parser.add_argument("--copper-oz", type=float, default=None, help="Outer-layer copper weight (oz) for PI-001")
+    parser.add_argument("--inner-copper-oz", type=float, default=None, help="Inner-layer copper weight (oz) for PI-001")
+    parser.add_argument("--max-current-density", type=float, default=None, help="Optional DC current density ceiling (A/mm^2) for PI-001")
+    parser.add_argument("--max-neckdown-len-mm", type=float, default=3.0, help="Exempt pad-adjacent neckdown runs <= this length (mm)")
+    parser.add_argument("--rail-current", action="append", default=[], help="Per-rail DC current override 'NET=AMPS'")
     parser.add_argument(
         "--max-diff-skew-mm",
         type=float,
@@ -1743,6 +1903,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Invalid waiver specification: {exc}", file=sys.stderr)
         return 1
 
+    pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
+    try:
+        pi_params = _parse_power_cli_options(args, pro_path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] Invalid PI-001 power option: {exc}", file=sys.stderr)
+        return 1
+
     boxes: list[tuple[float, float, float, float]] = []
     for raw in args.keepout:
         try:
@@ -1765,7 +1932,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     data = extract_board_data(root)
-    pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
     pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
 
     acute_raw = _annotate_findings(
@@ -1834,6 +2000,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.forbid_diff_vias
         else []
     )
+    pi_res = check_power_copper_necking(
+        data,
+        pro_netclasses=pro_netclasses,
+        pro_patterns=pro_patterns,
+        params=pi_params,
+    )
+    pi_raw = _annotate_findings(pi_res["findings"], "PI-001")
 
     acute, w_acute = _apply_waivers(acute_raw, waivers)
     skew, w_skew = _apply_waivers(skew_raw, waivers)
@@ -1841,10 +2014,12 @@ def main(argv: list[str] | None = None) -> int:
     caps, w_caps = _apply_waivers(caps_raw, waivers)
     keepout_hits, w_keepout = _apply_waivers(keepout_raw, waivers)
     diff_vias, w_diff_vias = _apply_waivers(diff_vias_raw, waivers)
-    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias
-    all_active = acute + skew + ret_vias + caps + keepout_hits + diff_vias
+    power_neck, w_pi = _apply_waivers(pi_raw, waivers)
+    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias + w_pi
+    all_active = acute + skew + ret_vias + caps + keepout_hits + diff_vias + power_neck
     error_count = sum(1 for item in all_active if item.get("severity") == "error")
-    warning_count = sum(1 for item in all_active if item.get("severity") != "error")
+    warning_count = sum(1 for item in all_active if item.get("severity") == "warning")
+    info_count = sum(1 for item in all_active if item.get("severity") == "info")
 
     active_nets = (
         {s["net"] for s in data["segments"] if s["net"]}
@@ -1867,8 +2042,10 @@ def main(argv: list[str] | None = None) -> int:
             "far_decoupling_caps": len(caps),
             "keepout_intrusions": len(keepout_hits),
             "diff_pair_vias": len(diff_vias),
+            "power_copper_necking": len(power_neck),
             "error_count": error_count,
             "warning_count": warning_count,
+            "info_count": info_count,
             "waived_count": len(all_waived),
         },
         "findings": {
@@ -1878,6 +2055,11 @@ def main(argv: list[str] | None = None) -> int:
             "far_decoupling_caps": caps,
             "keepout_intrusions": keepout_hits,
             "diff_pair_vias": diff_vias,
+            "power_copper_necking": power_neck,
+        },
+        "power_integrity": {
+            "params": pi_res["params"],
+            "rails": pi_res["rails"],
         },
         "waived_findings": all_waived,
     }
@@ -1894,7 +2076,8 @@ def main(argv: list[str] | None = None) -> int:
         f"90/acute={s['acute_or_90deg_bends']}, skew={s['diff_pair_skew_warnings']}, "
         f"ret_via={s['missing_return_vias']}, far_cap={s['far_decoupling_caps']}, "
         f"keepout={s['keepout_intrusions']}, diff_via={s['diff_pair_vias']}, "
-        f"errors={error_count}, warnings={warning_count}, waived={s['waived_count']}"
+        f"pwr_neck={s['power_copper_necking']}, "
+        f"errors={error_count}, warnings={warning_count}, infos={info_count}, waived={s['waived_count']}"
     )
 
     if args.strict_warnings and (error_count + warning_count) > 0:

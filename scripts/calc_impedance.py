@@ -518,6 +518,8 @@ def compute_impedance_summary(
 
     w_pwr_ext = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=False)
     w_pwr_int = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=True)
+    inner_oz = float(preset.get("inner_copper_oz") or copper_oz)
+    w_pwr_int_inner = ipc2221_width_mm(current_a, temp_rise_c, inner_oz, internal=True)
 
     if mode == "cpwg":
         se_eval = lambda w: cpwg_z0(w, g_cpw, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
@@ -589,8 +591,13 @@ def compute_impedance_summary(
             "current_a": current_a,
             "temp_rise_c": temp_rise_c,
             "copper_oz": copper_oz,
+            "inner_copper_oz": inner_oz,
             "external_width_mm": round(w_pwr_ext, 4),
             "internal_width_mm": round(w_pwr_int, 4),
+            "external_current_density_a_mm2": round(current_a / (w_pwr_ext * copper_oz * 0.035), 2),
+            "internal_current_density_a_mm2": round(current_a / (w_pwr_int * copper_oz * 0.035), 2),
+            "internal_width_inner_oz_mm": round(w_pwr_int_inner, 4),
+            "internal_current_density_inner_oz_a_mm2": round(current_a / (w_pwr_int_inner * inner_oz * 0.035), 2),
         },
     }
 
@@ -1245,7 +1252,8 @@ def main() -> int:
         )
         print(
             f"  IPC-2221     {pwr['current_a']:g} A (+{pwr['temp_rise_c']:g}C, {pwr['copper_oz']:g}oz): "
-            f"Ext W >= {pwr['external_width_mm']:.3f} mm | Int W >= {pwr['internal_width_mm']:.3f} mm"
+            f"Ext W >= {pwr['external_width_mm']:.3f} mm (J={pwr['external_current_density_a_mm2']:.1f} A/mm^2) | "
+            f"Int W >= {pwr['internal_width_mm']:.3f} mm (J={pwr['internal_current_density_a_mm2']:.1f} A/mm^2)"
         )
         if args.emit_dru:
             print(f"  Emitted KiCad custom DRC rules -> {args.emit_dru}")

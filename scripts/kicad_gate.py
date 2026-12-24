@@ -382,6 +382,8 @@ def main() -> int:
             audit_cmd.append("--strict")
         if args.forbid_diff_vias or args.mode == "jlcpcb-6l-highspeed":
             audit_cmd.append("--forbid-diff-vias")
+        if args.spec:
+            audit_cmd.extend(["--spec", str(Path(args.spec).resolve())])
         for ko in args.keepout:
             audit_cmd.extend(["--keepout", ko])
         if args.waive:

@@ -583,6 +583,27 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 1.0
+        },
+        "inner_copper_oz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Optional inner-layer copper weight in oz (defaults to stackup preset inner_copper_oz or 0.5 oz for >=4L)."
+        },
+        "max_current_density_a_mm2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Optional DC current density advisory ceiling in A/mm^2 for PI-001."
+        },
+        "rail_currents_a": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "description": "Optional per-rail DC current budgets in Amps (e.g., {'+5V': 2.0, '+3V3': 1.0})."
         }
       }
     },
