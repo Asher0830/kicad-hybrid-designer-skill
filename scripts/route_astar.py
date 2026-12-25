@@ -62,6 +62,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated NetClasses to lock under --critical-only (default: RF_50,HS_CLK,DIFF_PAIR,USB_DIFF,ETH_DIFF)",
     )
+    parser.add_argument(
+        "--no-power-widening",
+        action="store_true",
+        help="Disable layer-aware power track widening and parallel power via stitching",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Run routing without writing .kicad_pcb")
     parser.add_argument("--no-backup", action="store_true", help="Disable automatic .bak backup on in-place overwrite")
     parser.add_argument("--json", action="store_true", help="Print structured JSON report to stdout")
@@ -133,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         max_expansions=eff_max_exp,
         critical_only=bool(args.critical_only),
         lock_classes=eff_lock_classes,
+        power_widening=not bool(args.no_power_widening),
     )
 
     out_pcb_path = Path(args.out_pcb).resolve() if args.out_pcb else pcb_path

@@ -1,0 +1,159 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-24",
+  "note": "KiCad footprint -> JLCPCB 0-deg rotation offset (CCW degrees). Always verify with cpl_orientation_check.svg or JLCPCB 3D preview.",
+  "rules": [
+    {
+      "pattern": "(?:^|[:_\\-])(?:R|C|L|FB)_(?:0201|0402|0603|0805|1206|1210)(?:[_A-Za-z0-9]|$)",
+      "offset_deg": 0,
+      "confidence": "high",
+      "rule_name": "smd_passive_2pin",
+      "needs_3d_review": false,
+      "note": "Symmetric 2-pin SMD passive"
+    },
+    {
+      "pattern": "^Package_SO:SOIC-",
+      "offset_deg": 270,
+      "confidence": "high",
+      "rule_name": "soic_sop_270",
+      "needs_3d_review": false,
+      "note": "SOIC Pin 1 top-left"
+    },
+    {
+      "pattern": "^Package_DFN_QFN:QFN-",
+      "offset_deg": 270,
+      "confidence": "medium",
+      "rule_name": "qfn_dfn_270",
+      "needs_3d_review": true,
+      "note": "Verify thermal pad & Pin 1"
+    },
+    {
+      "pattern": "^Package_QFP:LQFP-",
+      "offset_deg": 270,
+      "confidence": "high",
+      "rule_name": "qfp_270",
+      "needs_3d_review": true,
+      "note": "LQFP Pin 1 top-left (verify tape-and-reel in JLCPCB 3D)"
+    },
+    {
+      "pattern": "^Package_TO_SOT_SMD:SOT-23-5",
+      "offset_deg": 0,
+      "confidence": "medium",
+      "rule_name": "sot23_5_0",
+      "needs_3d_review": true,
+      "note": "Verify Pin 1"
+    },
+    {
+      "pattern": "^Package_TO_SOT_SMD:SOT-23-6",
+      "offset_deg": 0,
+      "confidence": "medium",
+      "rule_name": "sot23_6_0",
+      "needs_3d_review": true,
+      "note": "Verify Pin 1"
+    },
+    {
+      "pattern": "^Package_TO_SOT_SMD:SOT-23($|-)",
+      "offset_deg": 180,
+      "confidence": "high",
+      "rule_name": "sot23_3_180",
+      "needs_3d_review": false,
+      "note": "SOT-23 3-pin"
+    },
+    {
+      "pattern": "^Diode_SMD:D_",
+      "offset_deg": 180,
+      "confidence": "high",
+      "rule_name": "diode_led_180",
+      "needs_3d_review": true,
+      "note": "Cathode band direction"
+    },
+    {
+      "pattern": "^LED_SMD:LED_",
+      "offset_deg": 180,
+      "confidence": "medium",
+      "rule_name": "diode_led_180",
+      "needs_3d_review": true,
+      "note": "Verify cathode mark"
+    },
+    {
+      "pattern": "^Connector_USB:USB_C_",
+      "offset_deg": 0,
+      "confidence": "medium",
+      "rule_name": "module_or_connector",
+      "needs_3d_review": true,
+      "note": "Verify edge & anchor"
+    },
+    {
+      "pattern": "(?:LQFP|TQFP|PQFP|HQFP|VQFP|QFP)",
+      "offset_deg": 270,
+      "confidence": "high",
+      "rule_name": "qfp_270",
+      "needs_3d_review": true,
+      "note": "Generic QFP fallback (verify tape-and-reel in JLCPCB 3D)"
+    },
+    {
+      "pattern": "(?:WQFN|VQFN|UQFN|HVQFN|MLF|QFN|WDFN|TDFN|DFN)",
+      "offset_deg": 270,
+      "confidence": "medium",
+      "rule_name": "qfn_dfn_270",
+      "needs_3d_review": true,
+      "note": "Generic QFN/DFN fallback (verify Pin 1 & EP)"
+    },
+    {
+      "pattern": "(?:SOIC|TSOP|TSSOP|SSOP|MSOP|VSOP|QSOP|SOP)(?:[^A-Za-z]|$)",
+      "offset_deg": 270,
+      "confidence": "high",
+      "rule_name": "soic_sop_270",
+      "needs_3d_review": false,
+      "note": "Generic SOIC/TSSOP/SSOP/SOP Pin 1 top-left"
+    },
+    {
+      "pattern": "(?:T?SOT[-_]?23[-_]?[56]|SC[-_]?70[-_]?[56])",
+      "offset_deg": 0,
+      "confidence": "medium",
+      "rule_name": "sot23_5_6_0",
+      "needs_3d_review": true,
+      "note": "Generic SOT-23-5/6 fallback (verify Pin 1)"
+    },
+    {
+      "pattern": "(?:T?SOT[-_]?23|SC[-_]?59)(?!\\s*[-_]?\\s*[56])",
+      "offset_deg": 180,
+      "confidence": "high",
+      "rule_name": "sot23_3_180",
+      "needs_3d_review": false,
+      "note": "Generic SOT-23 3-pin fallback"
+    },
+    {
+      "pattern": "SOT[-_]?223",
+      "offset_deg": 180,
+      "confidence": "high",
+      "rule_name": "sot223_180",
+      "needs_3d_review": false,
+      "note": "SOT-223 tab orientation"
+    },
+    {
+      "pattern": "(?:TO[-_]?252|DPAK)",
+      "offset_deg": 270,
+      "confidence": "medium",
+      "rule_name": "to252_270",
+      "needs_3d_review": true,
+      "note": "TO-252/DPAK (verify Pin 1 & tab)"
+    },
+    {
+      "pattern": "(?:SOD[-_]?(?:123|323|523)|DO[-_]?214|SMA|SMB|SMC|(?:^|[:_\\-])(?:D|LED)_(?:0402|0603|0805|1206))",
+      "offset_deg": 180,
+      "confidence": "medium",
+      "rule_name": "diode_led_180",
+      "needs_3d_review": true,
+      "note": "Diode/LED cathode band (verify polarity mark)"
+    },
+    {
+      "pattern": "(?:ESP32|WROOM|WROVER|USB[-_]?C|USB[-_]?Micro|RJ45|PinHeader|JST|TerminalBlock|SW_)",
+      "offset_deg": 0,
+      "confidence": "medium",
+      "rule_name": "module_or_connector",
+      "needs_3d_review": true,
+      "note": "Module/connector anchor varies by supplier"
+    }
+  ]
+}

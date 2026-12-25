@@ -860,16 +860,19 @@ def fanout_bga_packages(router: Any, *, enable_vip: bool = False) -> dict[str, A
             stats["unsupported"].append(pkg)
             stats["warnings"].append(f"{pkg['ref']}: {pkg['reason']}")
             continue
-        stats["detected"].append(
-            {
-                "ref": pkg["ref"],
-                "ball_count": pkg["ball_count"],
-                "pitch_mm": pkg["pitch_mm"],
-                "nx": pkg["nx"],
-                "ny": pkg["ny"],
-                "vip_enabled": eff_vip,
-            }
-        )
+        if hasattr(router, "bga_bboxes") and isinstance(pkg.get("bbox"), tuple) and len(pkg["bbox"]) == 4:
+            router.bga_bboxes.append(tuple(float(v) for v in pkg["bbox"]))
+        det_entry: dict[str, Any] = {
+            "ref": pkg["ref"],
+            "ball_count": pkg["ball_count"],
+            "pitch_mm": pkg["pitch_mm"],
+            "nx": pkg["nx"],
+            "ny": pkg["ny"],
+            "vip_enabled": eff_vip,
+        }
+        if isinstance(pkg.get("bbox"), tuple) and len(pkg["bbox"]) == 4:
+            det_entry["bbox"] = [round(float(v), 4) for v in pkg["bbox"]]
+        stats["detected"].append(det_entry)
         _fanout_single_bga(router, pkg, eff_vip=eff_vip, stats=stats)
 
     router.flush_pending_stitch_vias()

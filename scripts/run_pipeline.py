@@ -29,6 +29,7 @@ if __package__ == "scripts":
     from ._pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
+        audit_bom,
         build_fab_pack,
         build_repair_suggestions,
         build_review_bundle,
@@ -46,6 +47,7 @@ if __package__ == "scripts":
     from ._routing.auto_island import generate_auto_islands
     from ._routing.common import RoutingRules, extract_routing_context, is_item_locked
     from ._routing.corridor import route_corridors_on_ast
+    from ._routing.ddr_tuning import tune_length_groups_on_pcb
     from ._routing.polish import polish_pcb_ast
     from ._routing.specctra import export_pcb_to_dsn
     from ._scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
@@ -62,6 +64,7 @@ else:
     from _pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
+        audit_bom,
         build_fab_pack,
         build_repair_suggestions,
         build_review_bundle,
@@ -79,6 +82,7 @@ else:
     from _routing.auto_island import generate_auto_islands
     from _routing.common import RoutingRules, extract_routing_context, is_item_locked
     from _routing.corridor import route_corridors_on_ast
+    from _routing.ddr_tuning import tune_length_groups_on_pcb
     from _routing.polish import polish_pcb_ast
     from _routing.specctra import export_pcb_to_dsn
     from _scaffold import build_kicad_pro, run_deep_validation, scaffold_from_contract, validate_and_normalize_contract
@@ -220,6 +224,11 @@ def _sync_pro_and_dru(
             updated_pro = calc_impedance.update_kicad_pro_design_rules(
                 updated_pro,
                 fab_rules["board_design_rules"],
+            )
+        if fab_rules.get("power_rail_widths"):
+            updated_pro = calc_impedance.update_kicad_pro_power_rail_widths(
+                updated_pro,
+                fab_rules["power_rail_widths"],
             )
         # Ensure netclass assignments from contract are reflected
         net_settings = updated_pro.setdefault("net_settings", {})
@@ -463,6 +472,10 @@ def _stage_verify_parallel(
     eff_si_strict = bool(si_strict or ver_cfg.get("si_strict", False))
     audit_argv = ["--pcb", str(pcb_path), "--pro", str(pro_path), "--out-json", str(si_out)]
     _append_power_audit_args(audit_argv, eff_contract)
+    if eff_contract.get("length_groups"):
+        lg_spec_file = reports_dir / "length_groups_spec.json"
+        write_utf8_no_bom(lg_spec_file, json.dumps({"length_groups": eff_contract["length_groups"]}, indent=2) + "\n")
+        audit_argv.extend(["--spec", str(lg_spec_file)])
     if eff_si_strict:
         audit_argv.append("--strict")
     if forbid_diff_vias or bool(ver_cfg.get("forbid_diff_vias", False)) or fab_mode == "jlcpcb-6l-highspeed":
@@ -885,6 +898,7 @@ def _execute_hybrid_fallback(
     plane_nets: set[str],
     eff_forbid_diff_vias: bool,
     is_diy_single: bool,
+    power_widening: bool = True,
 ) -> dict[str, Any]:
     """Run Stage 4 built-in A* residual fallback finisher without unlocking Stage 1-2 traces."""
     pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
@@ -909,6 +923,7 @@ def _execute_hybrid_fallback(
         allow_vias=False if is_diy_single else None,
         target_nets=set(residual_nets),
         critical_only=False,
+        power_widening=power_widening,
     )
     write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
     return {
@@ -932,6 +947,7 @@ def _stage_route(
     java_exe: str | None,
     jar_path: str | None,
     forbid_diff_vias: bool = False,
+    power_widening: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Stage 3: Hybrid routing (Built-in A* / Corridor / FreeRouting / Auto) + 45-deg polish."""
     routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
@@ -979,6 +995,7 @@ def _stage_route(
             max_expansions=astar_cfg.get("max_expansions"), allowed_layers=["B.Cu"] if is_diy_single else None,
             allow_vias=False if is_diy_single else None, critical_only=is_hybrid,
             lock_classes=hybrid_cfg.get("lock_classes") if is_hybrid else None,
+            power_widening=power_widening,
         )
         write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["astar"] = astar_report
@@ -996,6 +1013,7 @@ def _stage_route(
         routing_stage["astar_fallback"] = _execute_hybrid_fallback(
             pcb_path=pcb_path, rules=rules, eff_contract=eff_contract, astar_cfg=astar_cfg,
             plane_nets=plane_nets, eff_forbid_diff_vias=eff_forbid_diff_vias, is_diy_single=is_diy_single,
+            power_widening=power_widening,
         )
 
     if polish_enabled and (routing_stage["astar"] is None or routing_stage["freerouting"] is not None):
@@ -1008,6 +1026,13 @@ def _stage_route(
         ):
             write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["polish"] = polish_summary
+
+    if eff_contract.get("length_groups"):
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        ddr_res = tune_length_groups_on_pcb(pcb_root, rules, eff_contract)
+        if ddr_res.get("segments_modified", 0) > 0:
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["ddr_tuning"] = ddr_res
 
     cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
     routing_stage["status"] = "failed" if cor_errs else "passed"
@@ -1025,6 +1050,7 @@ def _stage_refill_and_recover(
     kicad_cli: str | None,
     skip_kicad_cli: bool,
     forbid_diff_vias: bool,
+    power_widening: bool = True,
 ) -> dict[str, Any]:
     """Run Stage 3.5 auto_island generation, zone refill, and split-plane recovery."""
     ai_res: dict[str, Any] | None = None
@@ -1067,6 +1093,7 @@ def _stage_refill_and_recover(
         allowed_layers=["B.Cu"] if is_diy_single else None,
         allow_vias=False if is_diy_single else None,
         target_nets=set(split_nets),
+        power_widening=power_widening,
     )
     write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
     routing_stage["plane_island_recovery"] = {"recovered_nets": split_nets, "astar_recovery": rec_res}
@@ -1163,6 +1190,34 @@ def _stage_preview(
     return {"status": status, "mode": eff_mode, "pcb_top_png": top_out, "pcb_bottom_png": bot_out, "sch_svg": sch_out, "warnings": warnings}
 
 
+def _run_bom_audit_stage(
+    *,
+    fab_mode: str,
+    eff_contract: dict[str, Any],
+    reports_dir: Path,
+    exports_manifest: dict[str, Any] | None,
+    check_lcsc_online: bool,
+    lcsc_cache: Path | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Ensure BOM-001/BOM-002 audit runs for non-DIY boards and extract cpl_audit if exported."""
+    fab_pack = (exports_manifest or {}).get("fab_pack") if isinstance((exports_manifest or {}).get("fab_pack"), dict) else {}
+    cpl_audit = fab_pack.get("cpl_audit") if isinstance(fab_pack.get("cpl_audit"), dict) else None
+    if fab_mode == "diy-water-wash":
+        return None, cpl_audit
+    bom_data = fab_pack.get("bom_audit") if isinstance(fab_pack.get("bom_audit"), dict) else None
+    if bom_data is None:
+        bom_csv = Path(fab_pack["jlcpcb_bom_csv"]) if fab_pack.get("jlcpcb_bom_csv") else None
+        bom_data = audit_bom(
+            eff_contract,
+            bom_csv,
+            check_online=check_lcsc_online,
+            cache_path=lcsc_cache,
+        )
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        write_utf8_no_bom(reports_dir / "bom_audit.json", json.dumps(bom_data, indent=2) + "\n")
+    return bom_data, cpl_audit
+
+
 def _stage_export(
     *,
     export_dir: Path | None,
@@ -1176,6 +1231,10 @@ def _stage_export(
     eff_contract: dict[str, Any],
     require_routed: bool = True,
     routing_skipped: bool = False,
+    reports_dir: Path | None = None,
+    check_lcsc_online: bool = False,
+    lcsc_cache: Path | None = None,
+    strict_cpl: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
     """Stage 5: Optional lightweight manufacturing pack export."""
     if export_dir is None:
@@ -1196,6 +1255,10 @@ def _stage_export(
             export_dir,
             spec_path=spec_path,
             out_pack_info=pack_info,
+            check_lcsc_online=check_lcsc_online,
+            lcsc_cache=lcsc_cache,
+            strict_cpl=strict_cpl,
+            report_dir=reports_dir,
         )
         gerber_val: dict[str, Any] | None = None
         if (export_dir / "gerbers").is_dir() or (export_dir / "gerbers_and_drill.zip").is_file():
@@ -1218,7 +1281,8 @@ def _stage_export(
         }
         return manifest, {"status": "failed" if export_errors else "passed", **manifest}, export_errors
     pack_info = build_fab_pack(
-        fab_mode, export_dir, pcb_path=pcb_path, sch_path=sch_path if sch_path.is_file() else None, contract=eff_contract
+        fab_mode, export_dir, pcb_path=pcb_path, sch_path=sch_path if sch_path.is_file() else None, contract=eff_contract,
+        strict_cpl=strict_cpl,
     )
     manifest = {"export_dir": str(export_dir), "kicad_cli_used": False, "errors": [], "fab_pack": pack_info}
     return manifest, {"status": "passed", **manifest}, []
@@ -1250,6 +1314,8 @@ def _finalize_pipeline_report(
     stage_timings_s: dict[str, float] | None = None,
     resume_meta: dict[str, Any] | None = None,
     export_review_bundle: bool = False,
+    bom_audit: dict[str, Any] | None = None,
+    cpl_audit: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     fr_adv = _compute_freerouting_advisory(eff_contract or contract, stages.get("routing"), v_res.get("connectivity"))
     if isinstance(stages.get("routing"), dict):
@@ -1265,6 +1331,9 @@ def _finalize_pipeline_report(
         "pro": str(pro_path),
         "dru": str(dru_path),
     }
+    bom_json_path = out_dir / "reports" / "bom_audit.json"
+    if bom_json_path.is_file():
+        files_map["bom_audit"] = str(bom_json_path)
     previews_map = {
         "pcb_top_png": preview_stage.get("pcb_top_png"),
         "pcb_bottom_png": preview_stage.get("pcb_bottom_png"),
@@ -1277,6 +1346,7 @@ def _finalize_pipeline_report(
         "previews": previews_map,
         "stages": stages, "stage_timings_s": timings, "iron_laws": iron_laws,
         "freerouting_advisory": fr_adv,
+        "bom_audit": bom_audit,
         "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": elapsed,
     }
@@ -1288,6 +1358,7 @@ def _finalize_pipeline_report(
             connectivity=v_res.get("connectivity"), si_report=v_res.get("si_report"),
             exports_manifest=exports_manifest, repair_suggestions=repair_suggestions,
             stage_timings_s=timings, elapsed_sec=elapsed,
+            bom_audit=bom_audit, cpl_audit=cpl_audit,
         )
         write_utf8_no_bom(rb_path, json.dumps(bundle, indent=2) + "\n")
         files_map["review_bundle"] = str(rb_path)
@@ -1329,6 +1400,7 @@ def _execute_build_stages(
     forbid_diff_vias: bool, skip_kicad_cli: bool, footprints_dirs: list[Path] | None, symbols_dirs: list[Path] | None,
     no_kicad_lib: bool, stages: dict[str, Any], timings: dict[str, float],
     sch_multipage: bool | str | None = None,
+    power_widening: bool = True,
 ) -> tuple[Path, Path, Path, bool, list[str], dict[str, Any], str | None]:
     skip_order = ("placement", "routing", "pour", "verify")
     r_idx = skip_order.index(active_resume) if active_resume in skip_order else -1
@@ -1371,7 +1443,7 @@ def _execute_build_stages(
         stages["routing"], freerouting_skipped = _stage_route(
             spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
             eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=is_existing_pcb, routing_strategy=routing_strategy,
-            java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias,
+            java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
         )
         save_stage_snapshot(cache_dir, "routing", pcb_path, hashes)
     timings["routing"] = round(time.monotonic() - t_s, 3)
@@ -1383,7 +1455,8 @@ def _execute_build_stages(
     else:
         refill_stage = _stage_refill_and_recover(
             pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, eff_contract=eff_contract, fab_mode=fab_mode,
-            routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, forbid_diff_vias=forbid_diff_vias,
+            routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli,
+            forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
         )
         save_stage_snapshot(cache_dir, "pour", pcb_path, hashes)
     stages["zone_refill"] = refill_stage
@@ -1422,6 +1495,9 @@ def _run_post_build_stages(
     resume_meta: dict[str, Any],
     t0: float,
     export_review_bundle: bool = False,
+    check_lcsc_online: bool = False,
+    lcsc_cache: Path | None = None,
+    strict_cpl: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     t_s = time.monotonic()
     v_res = _stage_verify_parallel(
@@ -1434,12 +1510,6 @@ def _run_post_build_stages(
         diy_errors=v_res["diy_errors"], si_report=v_res["si_report"], require_routed=require_routed,
         si_strict=v_res["eff_si_strict"], kicad_cli_used=bool(v_res["kicad_cli"]),
         pcb_only=not sch_path.is_file(), symbol_fallbacks=symbol_fallbacks,
-    )
-    repair_suggestions = build_repair_suggestions(
-        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
-        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
-        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
-        routing_stage=stages["routing"], contract=eff_contract,
     )
     stages["verification"] = {
         "status": iron_laws["status"], "kicad_cli": v_res["kicad_cli"],
@@ -1456,6 +1526,17 @@ def _run_post_build_stages(
         spec_path=spec_path, eff_contract=eff_contract,
         require_routed=require_routed,
         routing_skipped=(str((stages.get("routing") or {}).get("strategy") or "") == "skip"),
+        reports_dir=reports_dir, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache, strict_cpl=strict_cpl,
+    )
+    bom_audit, cpl_audit = _run_bom_audit_stage(
+        fab_mode=fab_mode, eff_contract=eff_contract, reports_dir=reports_dir,
+        exports_manifest=exports_manifest, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache,
+    )
+    repair_suggestions = build_repair_suggestions(
+        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
+        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
+        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
+        routing_stage=stages["routing"], contract=eff_contract, bom_audit=bom_audit, cpl_audit=cpl_audit,
     )
     if export_stage is not None:
         stages["export"] = export_stage
@@ -1475,7 +1556,7 @@ def _run_post_build_stages(
         stages=stages, iron_laws=iron_laws, deep_res=deep_res, refill_stage=refill_stage, v_res=v_res,
         repair_suggestions=repair_suggestions, exports_manifest=exports_manifest, export_errors=export_errors,
         preview_stage=preview_stage, skip_kicad_cli=skip_kicad_cli, t0=t0, stage_timings_s=timings, resume_meta=resume_meta,
-        export_review_bundle=export_review_bundle,
+        export_review_bundle=export_review_bundle, bom_audit=bom_audit, cpl_audit=cpl_audit,
     )
 
 
@@ -1512,6 +1593,10 @@ def run_pipeline(
     no_kicad_lib: bool = False,
     sch_multipage: bool | str | None = None,
     export_review_bundle: bool = False,
+    check_lcsc_online: bool = False,
+    lcsc_cache: Path | None = None,
+    strict_cpl: bool = False,
+    power_widening: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     """Run the full closed-loop KiCad design pipeline and return `(exit_code, report_dict)`."""
     t0 = time.monotonic()
@@ -1563,7 +1648,7 @@ def run_pipeline(
         placement_mode=placement_mode, seed=seed, use_cache=use_cache, routing_strategy=routing_strategy,
         java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
         footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, stages=stages, timings=timings,
-        sch_multipage=sch_multipage,
+        sch_multipage=sch_multipage, power_widening=power_widening,
     )
     return _run_post_build_stages(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
@@ -1573,7 +1658,8 @@ def run_pipeline(
         skip_kicad_cli=skip_kicad_cli, skip_preview=skip_preview, eff_preview_mode=eff_preview_mode,
         kicad_cli=kicad_cli, freerouting_skipped=freerouting_skipped, symbol_fallbacks=symbol_fallbacks,
         refill_stage=refill_stage, stages=stages, timings=timings, deep_res=deep_res, resume_meta=resume_meta, t0=t0,
-        export_review_bundle=export_review_bundle,
+        export_review_bundle=export_review_bundle, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache,
+        strict_cpl=strict_cpl,
     )
 
 
@@ -1621,6 +1707,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-preview", action="store_true", help="Equivalent to --preview-mode never")
     parser.add_argument("--export-dir", default=None, help="Optional directory for lightweight JLCPCB or DIY fab pack")
     parser.add_argument("--export-anyway", action="store_true", help="Export fab pack even if Iron Laws did not all pass")
+    parser.add_argument("--check-lcsc-online", action="store_true", help="Enable optional stdlib LCSC stock/status check (BOM-002)")
+    parser.add_argument("--lcsc-cache", default=None, help="Optional JSON cache path for --check-lcsc-online (24h TTL)")
+    parser.add_argument("--strict-cpl", action="store_true", help="Promote CPL-001 manual review advisories to warnings")
+    parser.add_argument("--no-power-widening", action="store_true", help="Disable layer-aware power track widening and parallel power via stitching")
     parser.add_argument("--report", default=None, help="Optional path for pipeline_report.json (default <out-dir>/reports/pipeline_report.json)")
     parser.add_argument("--footprints-dir", action="append", dest="footprints_dirs", help="Optional KiCad footprint library directory")
     parser.add_argument("--symbols-dir", action="append", dest="symbols_dirs", help="Optional KiCad symbol library directory")
@@ -1673,6 +1763,10 @@ def main(argv: list[str] | None = None) -> int:
             no_kicad_lib=bool(args.no_kicad_lib),
             sch_multipage=True if args.sch_multipage else None,
             export_review_bundle=bool(args.export_review_bundle),
+            check_lcsc_online=bool(args.check_lcsc_online),
+            lcsc_cache=Path(args.lcsc_cache) if args.lcsc_cache else None,
+            strict_cpl=bool(args.strict_cpl),
+            power_widening=not bool(args.no_power_widening),
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"[FAIL] Pipeline error: {exc}", file=sys.stderr)

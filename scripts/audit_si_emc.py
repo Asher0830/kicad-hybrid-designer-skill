@@ -1101,6 +1101,267 @@ def _compute_diff_net_length_mm(
     return raw_total, raw_total, False
 
 
+_ZERO_OHM_RE = re.compile(r"^0+(?:\.0+)?\s*(?:R0*|OHM|Ω)?$", re.IGNORECASE)
+_AC_PWR_EXACT_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VDD|VCC|VBUS|VIN|VSYS|VBAT|\+?\d+V\d+|\d+\.\d+V)$", re.IGNORECASE)
+_PASSIVE_REF_RE = re.compile(r"^([CR])(?:\d+|_|$)", re.IGNORECASE)
+
+
+def _is_zero_ohm_resistor_value(value: str | None) -> bool:
+    """Return True only for 0 / 0.0 / 0R / 0R0 / 0ohm / 0Ω jumper resistors."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    return bool(_ZERO_OHM_RE.match(text))
+
+
+def _is_power_or_gnd_net(
+    net_name: str,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> bool:
+    if not net_name:
+        return True
+    if is_gnd_name(net_name) or _AC_PWR_EXACT_RE.match(net_name.strip()):
+        return True
+    if pro_netclasses or pro_patterns:
+        classes = {c.upper() for c in _resolve_net_classes(net_name, pro_netclasses, pro_patterns)}
+        if "POWER" in classes:
+            return True
+    upper = net_name.upper()
+    return any(tok in upper for tok in ("+3V3", "+1V8", "+1V2", "+1V0", "+5V", "+12V", "+24V"))
+
+
+def _build_series_passive_graph(
+    footprints: list[dict] | None,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> tuple[dict[str, list[tuple[str, str, str, str]]], dict[str, int]]:
+    """Build adjacency map of 2-pin C* and 0-ohm R* series couplers and count active pads per net."""
+    passive_adj: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+    active_pad_counts: dict[str, int] = defaultdict(int)
+    for fp in footprints or ():
+        if fp.get("dnp"):
+            continue
+        ref = str(fp.get("ref") or "").strip()
+        val = str(fp.get("value") or "").strip()
+        elec_pads = [p for p in (fp.get("pads") or ()) if str(p.get("type") or "").lower() != "np_thru_hole"]
+        m_pas = _PASSIVE_REF_RE.match(ref)
+        is_series_cand = False
+        kind = ""
+        if m_pas and len(elec_pads) == 2:
+            prefix = m_pas.group(1).upper()
+            if prefix == "C":
+                is_series_cand = True
+                kind = "capacitor"
+            elif prefix == "R" and _is_zero_ohm_resistor_value(val):
+                is_series_cand = True
+                kind = "zero_ohm_resistor"
+
+        if is_series_cand:
+            n1 = str(elec_pads[0].get("net") or "").strip()
+            n2 = str(elec_pads[1].get("net") or "").strip()
+            if n1 and n2 and n1 != n2:
+                if not _is_power_or_gnd_net(n1, pro_netclasses, pro_patterns) and not _is_power_or_gnd_net(
+                    n2, pro_netclasses, pro_patterns
+                ):
+                    passive_adj[n1].append((n2, ref, val, kind))
+                    passive_adj[n2].append((n1, ref, val, kind))
+            continue
+
+        if not m_pas:
+            for p in elec_pads:
+                pn = str(p.get("net") or "").strip()
+                if pn:
+                    active_pad_counts[pn] += 1
+    return dict(passive_adj), dict(active_pad_counts)
+
+
+def _trace_series_chain(
+    start_net: str,
+    partner_net: str,
+    passive_adj: dict[str, list[tuple[str, str, str, str]]],
+    active_pad_counts: dict[str, int],
+    *,
+    forbidden_nets: set[str],
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Trace valid series-coupled continuation nets from `start_net`, excluding shunts and fanouts."""
+    chain: list[str] = [start_net]
+    elements: list[dict[str, str]] = []
+    visited: set[str] = {start_net}
+    cur = start_net
+    while True:
+        cands: list[tuple[str, str, str, str]] = []
+        for nxt, ref, val, kind in passive_adj.get(cur, ()):
+            if nxt in visited or nxt == partner_net or nxt in forbidden_nets:
+                continue
+            if _is_power_or_gnd_net(nxt, pro_netclasses, pro_patterns):
+                continue
+            if active_pad_counts.get(nxt, 0) > 1:
+                continue
+            cands.append((nxt, ref, val, kind))
+        if len(cands) != 1:
+            break
+        nxt, ref, val, kind = cands[0]
+        visited.add(nxt)
+        chain.append(nxt)
+        elements.append({"ref": ref, "value": val, "kind": kind, "from_net": cur, "to_net": nxt})
+        cur = nxt
+    return chain, elements
+
+
+def _measure_chain_length_and_vias(
+    net_chain: list[str],
+    segs_by_net: dict[str, list[dict]],
+    arcs_by_net: dict[str, list[dict]],
+    vias_by_net: dict[str, list[dict]],
+    footprints: list[dict] | None,
+    board_thickness_mm: float,
+    layer_index: dict[str, int],
+) -> tuple[float, float, bool, int, dict[str, float], dict[str, float]]:
+    total_main = 0.0
+    total_raw = 0.0
+    all_ok_main = True
+    total_vias = 0
+    seg_main: dict[str, float] = {}
+    seg_raw: dict[str, float] = {}
+    for net in net_chain:
+        main_l, raw_l, ok_m = _compute_diff_net_length_mm(
+            net,
+            segs_by_net.get(net, []),
+            arcs_by_net.get(net, []),
+            vias_by_net.get(net, []),
+            footprints,
+            board_thickness_mm,
+            layer_index,
+        )
+        total_main += main_l
+        total_raw += raw_l
+        if not ok_m:
+            all_ok_main = False
+        total_vias += len(vias_by_net.get(net, ()))
+        seg_main[net] = round(main_l, 3)
+        seg_raw[net] = round(raw_l, 3)
+    return total_main, total_raw, all_ok_main, total_vias, seg_main, seg_raw
+
+
+def analyze_diff_pair_skews(
+    segments: list[dict],
+    max_skew_mm: float | None = None,
+    arcs: list[dict] | None = None,
+    vias: list[dict] | None = None,
+    board_thickness_mm: float = DEFAULT_BOARD_THICKNESS_MM,
+    copper_layers: list[str] | None = None,
+    pro_netclasses: dict[str, set[str]] | None = None,
+    pro_patterns: list[tuple[str, str]] | None = None,
+    footprints: list[dict] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Evaluate all diff pairs (merging series AC-coupled segments) returning `(all_skews, warnings)`."""
+    segs_by_net: dict[str, list[dict]] = defaultdict(list)
+    for s in segments:
+        if s.get("net"):
+            segs_by_net[s["net"]].append(s)
+    arcs_by_net: dict[str, list[dict]] = defaultdict(list)
+    for a in arcs or ():
+        if a.get("net"):
+            arcs_by_net[a["net"]].append(a)
+    vias_by_net: dict[str, list[dict]] = defaultdict(list)
+    for v in vias or ():
+        if v.get("net"):
+            vias_by_net[v["net"]].append(v)
+
+    all_nets = set(segs_by_net.keys()) | set(arcs_by_net.keys()) | set(vias_by_net.keys())
+    pairs = extract_diff_pairs(all_nets, pro_netclasses=pro_netclasses, pro_patterns=pro_patterns)
+    passive_adj, active_counts = _build_series_passive_graph(footprints, pro_netclasses, pro_patterns)
+    layer_index = {name: idx for idx, name in enumerate(copper_layers or ())}
+
+    # Trace candidate chains first so absorbed continuation pairs are reported once.
+    traced: dict[str, tuple[list[str], list[str], list[dict[str, str]]]] = {}
+    for base, sides in sorted(pairs.items()):
+        p_net, n_net = sides["P"], sides["N"]
+        p_chain, p_elems = _trace_series_chain(
+            p_net, n_net, passive_adj, active_counts, forbidden_nets=set(),
+            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns,
+        )
+        n_chain, n_elems = _trace_series_chain(
+            n_net, p_net, passive_adj, active_counts, forbidden_nets=set(p_chain),
+            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns,
+        )
+        traced[base] = (p_chain, n_chain, p_elems + n_elems)
+
+    absorbed_bases: set[str] = set()
+    for base_a, (pa, na, _) in traced.items():
+        if base_a in absorbed_bases:
+            continue
+        set_a = set(pa) | set(na)
+        for base_b, sides_b in pairs.items():
+            if base_b == base_a or base_b in absorbed_bases:
+                continue
+            if sides_b["P"] in set_a and sides_b["N"] in set_a:
+                pb, nb, _ = traced[base_b]
+                if len(pb) + len(nb) < len(pa) + len(na):
+                    absorbed_bases.add(base_b)
+                elif len(pb) + len(nb) == len(pa) + len(na) and base_b > base_a:
+                    absorbed_bases.add(base_b)
+
+    all_metrics: list[dict] = []
+    warnings: list[dict] = []
+    for base in sorted(pairs):
+        if base in absorbed_bases:
+            continue
+        sides = pairs[base]
+        p_chain, n_chain, series_elems = traced[base]
+        main_p, raw_p, ok_p, vias_p, segs_p_m, segs_p_r = _measure_chain_length_and_vias(
+            p_chain, segs_by_net, arcs_by_net, vias_by_net, footprints, board_thickness_mm, layer_index
+        )
+        main_n, raw_n, ok_n, vias_n, segs_n_m, segs_n_r = _measure_chain_length_and_vias(
+            n_chain, segs_by_net, arcs_by_net, vias_by_net, footprints, board_thickness_mm, layer_index
+        )
+        if ok_p and ok_n:
+            len_p, len_n = main_p, main_n
+            segs_p, segs_n = segs_p_m, segs_n_m
+        else:
+            len_p, len_n = raw_p, raw_n
+            segs_p, segs_n = segs_p_r, segs_n_r
+        limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_diff_skew_limit_mm(
+            base, sides, pro_netclasses, pro_patterns
+        )
+        skew = abs(len_p - len_n)
+        metric = {
+            "pair": base,
+            "p_nets": p_chain,
+            "n_nets": n_chain,
+            "len_p_mm": round(len_p, 2),
+            "len_n_mm": round(len_n, 2),
+            "skew_mm": round(skew, 2),
+            "limit_mm": limit,
+            "vias_p": vias_p,
+            "vias_n": vias_n,
+            "via_diff": abs(vias_p - vias_n),
+            "segments_by_net": {**segs_p, **segs_n},
+            "series_elements": series_elems,
+            "within_limit": skew <= limit,
+        }
+        all_metrics.append(metric)
+        if skew > limit:
+            warnings.append(
+                {
+                    "pair": base,
+                    "len_p_mm": round(len_p, 2),
+                    "len_n_mm": round(len_n, 2),
+                    "skew_mm": round(skew, 2),
+                    "limit_mm": limit,
+                    "vias_p": vias_p,
+                    "vias_n": vias_n,
+                    "via_diff": abs(vias_p - vias_n),
+                    "segments_by_net": {**segs_p, **segs_n},
+                    "series_elements": series_elems,
+                }
+            )
+    return all_metrics, warnings
+
+
 def check_diff_skew(
     segments: list[dict],
     max_skew_mm: float | None = None,
@@ -1112,69 +1373,17 @@ def check_diff_skew(
     pro_patterns: list[tuple[str, str]] | None = None,
     footprints: list[dict] | None = None,
 ) -> list[dict]:
-    segs_by_net: dict[str, list[dict]] = defaultdict(list)
-    for s in segments:
-        if s.get("net"):
-            segs_by_net[s["net"]].append(s)
-
-    arcs_by_net: dict[str, list[dict]] = defaultdict(list)
-    for a in arcs or ():
-        if a.get("net"):
-            arcs_by_net[a["net"]].append(a)
-
-    vias_by_net: dict[str, list[dict]] = defaultdict(list)
-    for v in vias or ():
-        if v.get("net"):
-            vias_by_net[v["net"]].append(v)
-
-    all_nets = set(segs_by_net.keys()) | set(arcs_by_net.keys()) | set(vias_by_net.keys())
-    pairs = extract_diff_pairs(
-        all_nets,
+    _, warnings = analyze_diff_pair_skews(
+        segments,
+        max_skew_mm,
+        arcs=arcs,
+        vias=vias,
+        board_thickness_mm=board_thickness_mm,
+        copper_layers=copper_layers,
         pro_netclasses=pro_netclasses,
         pro_patterns=pro_patterns,
+        footprints=footprints,
     )
-
-    layer_index = {name: idx for idx, name in enumerate(copper_layers or ())}
-    warnings: list[dict] = []
-    for base, sides in pairs.items():
-        p_net = sides["P"]
-        n_net = sides["N"]
-        main_p, raw_p, ok_p = _compute_diff_net_length_mm(
-            p_net,
-            segs_by_net.get(p_net, []),
-            arcs_by_net.get(p_net, []),
-            vias_by_net.get(p_net, []),
-            footprints,
-            board_thickness_mm,
-            layer_index,
-        )
-        main_n, raw_n, ok_n = _compute_diff_net_length_mm(
-            n_net,
-            segs_by_net.get(n_net, []),
-            arcs_by_net.get(n_net, []),
-            vias_by_net.get(n_net, []),
-            footprints,
-            board_thickness_mm,
-            layer_index,
-        )
-        if ok_p and ok_n:
-            len_p, len_n = main_p, main_n
-        else:
-            len_p, len_n = raw_p, raw_n
-        limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_diff_skew_limit_mm(
-            base, sides, pro_netclasses, pro_patterns
-        )
-        skew = abs(len_p - len_n)
-        if skew > limit:
-            warnings.append(
-                {
-                    "pair": base,
-                    "len_p_mm": round(len_p, 2),
-                    "len_n_mm": round(len_n, 2),
-                    "skew_mm": round(skew, 2),
-                    "limit_mm": limit,
-                }
-            )
     return warnings
 
 
@@ -1805,17 +2014,83 @@ def _apply_waivers(
     return active, waived
 
 
-def _parse_power_cli_options(args: argparse.Namespace, pro_path: Path) -> dict:
+def _load_spec_json(spec_path: str | None) -> dict | None:
+    """Load and validate an optional JSON contract file passed via --spec."""
+    if not spec_path:
+        return None
+    sp = Path(spec_path).resolve()
+    if not sp.is_file():
+        raise ValueError(f"Spec file not found: {sp}")
+    raw_spec = json.loads(sp.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw_spec, dict):
+        raise ValueError(f"Spec file must contain a JSON object: {sp}")
+    return raw_spec
+
+
+def evaluate_length_groups(data: dict, length_groups: list[dict]) -> dict:
+    """Compute final per-group electrical length and skew summaries (incl. via Z + package_delay_mm)."""
+    copper_layers = list(data.get("copper_layers") or ["F.Cu", "B.Cu"])
+    layer_index = {ly: i for i, ly in enumerate(copper_layers)}
+    board_thickness = float(data.get("board_thickness_mm") or 1.6)
+    footprints = data.get("footprints")
+    segs_by_net: dict[str, list[dict]] = defaultdict(list)
+    arcs_by_net: dict[str, list[dict]] = defaultdict(list)
+    vias_by_net: dict[str, list[dict]] = defaultdict(list)
+    for s in data.get("segments") or ():
+        segs_by_net[str(s.get("net") or "")].append(s)
+    for a in data.get("arcs") or ():
+        arcs_by_net[str(a.get("net") or "")].append(a)
+    for v in data.get("vias") or ():
+        vias_by_net[str(v.get("net") or "")].append(v)
+
+    groups_out: list[dict] = []
+    all_within = True
+    for group in length_groups:
+        if not isinstance(group, dict):
+            continue
+        ref_net = str(group.get("reference_net") or "").strip()
+        tol = float(group.get("tolerance_mm", 0.25))
+        pkg_delay = group.get("package_delay_mm") if isinstance(group.get("package_delay_mm"), dict) else {}
+        ordered_nets: list[str] = []
+        if ref_net:
+            ordered_nets.append(ref_net)
+        for m in group.get("members") or ():
+            ms = str(m or "").strip()
+            if ms and ms not in ordered_nets:
+                ordered_nets.append(ms)
+        lengths: dict[str, float] = {}
+        for net in ordered_nets:
+            elec_len, _, _ = _compute_diff_net_length_mm(
+                net, segs_by_net[net], arcs_by_net[net], vias_by_net[net], footprints, board_thickness, layer_index
+            )
+            lengths[net] = round(elec_len + float(pkg_delay.get(net, 0.0) or 0.0), 4)
+        vals = list(lengths.values())
+        skew = round((max(vals) - min(vals)) if vals else 0.0, 4)
+        within = skew <= tol + 1e-6
+        if not within:
+            all_within = False
+        groups_out.append({
+            "name": str(group.get("name") or ""),
+            "reference_net": ref_net,
+            "tolerance_mm": round(tol, 4),
+            "lengths_mm": lengths,
+            "min_mm": round(min(vals), 4) if vals else 0.0,
+            "max_mm": round(max(vals), 4) if vals else 0.0,
+            "skew_mm": skew,
+            "within_limit": within,
+        })
+    return {"experimental": True, "all_within_limit": all_within, "groups": groups_out}
+
+
+def _parse_power_cli_options(
+    args: argparse.Namespace,
+    pro_path: Path,
+    *,
+    spec_data: dict | None = None,
+) -> dict:
     """Validate PI-001 CLI options and resolve power audit parameters."""
-    spec_data: dict | None = None
-    if args.spec:
-        sp = Path(args.spec).resolve()
-        if not sp.is_file():
-            raise ValueError(f"Spec file not found: {sp}")
-        raw_spec = json.loads(sp.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw_spec, dict):
-            raise ValueError(f"Spec file must contain a JSON object: {sp}")
-        spec_data = raw_spec
+    if spec_data is None and args.spec:
+        spec_data = _load_spec_json(args.spec)
 
     rail_currents: dict[str, float] = {}
     for entry in args.rail_current or ():
@@ -1905,7 +2180,8 @@ def main(argv: list[str] | None = None) -> int:
 
     pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
     try:
-        pi_params = _parse_power_cli_options(args, pro_path)
+        spec_data = _load_spec_json(args.spec)
+        pi_params = _parse_power_cli_options(args, pro_path, spec_data=spec_data)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"[FAIL] Invalid PI-001 power option: {exc}", file=sys.stderr)
         return 1
@@ -1943,20 +2219,18 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "SI-001",
     )
-    skew_raw = _annotate_findings(
-        check_diff_skew(
-            data["segments"],
-            args.max_diff_skew_mm,
-            arcs=data["arcs"],
-            vias=data["vias"],
-            board_thickness_mm=data["board_thickness_mm"],
-            copper_layers=data["copper_layers"],
-            pro_netclasses=pro_netclasses,
-            pro_patterns=pro_patterns,
-            footprints=data["footprints"],
-        ),
-        "SI-002",
+    all_diff_skews, skew_findings_raw = analyze_diff_pair_skews(
+        data["segments"],
+        args.max_diff_skew_mm,
+        arcs=data["arcs"],
+        vias=data["vias"],
+        board_thickness_mm=data["board_thickness_mm"],
+        copper_layers=data["copper_layers"],
+        pro_netclasses=pro_netclasses,
+        pro_patterns=pro_patterns,
+        footprints=data["footprints"],
     )
+    skew_raw = _annotate_findings(skew_findings_raw, "SI-002")
     ret_vias_raw = _annotate_findings(
         check_return_vias(
             data["vias"],
@@ -2057,12 +2331,15 @@ def main(argv: list[str] | None = None) -> int:
             "diff_pair_vias": diff_vias,
             "power_copper_necking": power_neck,
         },
+        "diff_pair_skews": all_diff_skews,
         "power_integrity": {
             "params": pi_res["params"],
             "rails": pi_res["rails"],
         },
         "waived_findings": all_waived,
     }
+    if isinstance(spec_data, dict) and spec_data.get("length_groups"):
+        report["length_groups"] = evaluate_length_groups(data, list(spec_data["length_groups"]))
 
     if args.out_json:
         out_p = Path(args.out_json).resolve()

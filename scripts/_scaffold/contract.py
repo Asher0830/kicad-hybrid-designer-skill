@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import uuid
 from pathlib import Path
@@ -1412,6 +1413,68 @@ def _normalize_verification(raw: dict[str, Any], normalized_out: dict[str, Any])
         normalized_out["source_schematic"] = str(raw["source_schematic"]).strip()
 
 
+def _normalize_length_groups(raw_groups: Any) -> list[dict[str, Any]]:
+    """Validate optional experimental DDR3 byte-lane length_groups."""
+    if not isinstance(raw_groups, list):
+        raise ValueError("Contract 'length_groups' must be a list of objects")
+    out: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for idx, item in enumerate(raw_groups):
+        if not isinstance(item, dict):
+            raise ValueError(f"length_groups[{idx}] must be an object")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"length_groups[{idx}].name must be a non-empty string")
+        if name in seen_names:
+            raise ValueError(f"Duplicate length_groups name: {name!r}")
+        seen_names.add(name)
+        ref_net = str(item.get("reference_net") or "").strip()
+        if not ref_net:
+            raise ValueError(f"length_groups[{idx}].reference_net must be a non-empty string")
+        raw_members = item.get("members")
+        if not isinstance(raw_members, list) or not raw_members:
+            raise ValueError(f"length_groups[{idx}].members must be a non-empty list of net names")
+        members: list[str] = []
+        for m in raw_members:
+            ms = str(m or "").strip()
+            if not ms:
+                raise ValueError(f"length_groups[{idx}].members entries must be non-empty strings")
+            if ms not in members:
+                members.append(ms)
+        tol = item.get("tolerance_mm", 0.25)
+        if isinstance(tol, bool) or not isinstance(tol, (int, float)) or not math.isfinite(float(tol)) or float(tol) <= 0.0:
+            raise ValueError(f"length_groups[{idx}].tolerance_mm must be a positive finite number")
+        min_amp = item.get("min_amplitude_mm", 0.40)
+        if (
+            isinstance(min_amp, bool)
+            or not isinstance(min_amp, (int, float))
+            or not math.isfinite(float(min_amp))
+            or float(min_amp) <= 0.0
+        ):
+            raise ValueError(f"length_groups[{idx}].min_amplitude_mm must be a positive finite number")
+        pkg_raw = item.get("package_delay_mm")
+        pkg_delay: dict[str, float] = {}
+        if pkg_raw is not None:
+            if not isinstance(pkg_raw, dict):
+                raise ValueError(f"length_groups[{idx}].package_delay_mm must be an object mapping net -> mm")
+            for k, v in pkg_raw.items():
+                ks = str(k or "").strip()
+                if not ks:
+                    raise ValueError(f"length_groups[{idx}].package_delay_mm keys must be non-empty strings")
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                    raise ValueError(f"length_groups[{idx}].package_delay_mm[{ks!r}] must be a non-negative finite number")
+                pkg_delay[ks] = round(float(v), 4)
+        out.append({
+            "name": name,
+            "reference_net": ref_net,
+            "members": members,
+            "tolerance_mm": round(float(tol), 4),
+            "min_amplitude_mm": round(float(min_amp), 4),
+            "package_delay_mm": pkg_delay,
+        })
+    return out
+
+
 def validate_and_normalize_contract(
     raw: Any,
     default_project: str = "board",
@@ -1473,5 +1536,7 @@ def validate_and_normalize_contract(
         normalized_out["routes"] = routes
     if buses is not None:
         normalized_out["buses"] = buses
+    if raw.get("length_groups") is not None:
+        normalized_out["length_groups"] = _normalize_length_groups(raw["length_groups"])
     _normalize_verification(raw, normalized_out)
     return normalized_out

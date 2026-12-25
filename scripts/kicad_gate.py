@@ -18,11 +18,13 @@ if str(SCRIPT_DIR) not in sys.path:
 if __package__ == "scripts":
     from . import audit_si_emc
     from ._kicad_env import find_kicad_cli
+    from ._pipeline.bom_audit import audit_bom
     from ._pipeline.fab_pack import build_fab_pack
     from ._sexp import find_sub, parse_sexp
 else:
     import audit_si_emc
     from _kicad_env import find_kicad_cli
+    from _pipeline.bom_audit import audit_bom
     from _pipeline.fab_pack import build_fab_pack
     from _sexp import find_sub, parse_sexp
 
@@ -160,6 +162,11 @@ def export_artifacts(
     *,
     spec_path: Path | None = None,
     out_pack_info: dict | None = None,
+    check_lcsc_online: bool = False,
+    lcsc_cache: Path | None = None,
+    strict_cpl: bool = False,
+    report_dir: Path | None = None,
+    strict_warnings: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -253,7 +260,29 @@ def export_artifacts(
             pcb_path=pcb_path,
             sch_path=sch_path,
             contract=contract_data,
+            strict_cpl=strict_cpl,
         )
+        if mode != "diy-water-wash":
+            bom_csv = Path(pack_res["jlcpcb_bom_csv"]) if pack_res.get("jlcpcb_bom_csv") else None
+            bom_res_data = audit_bom(
+                contract_data,
+                bom_csv,
+                check_online=check_lcsc_online,
+                cache_path=lcsc_cache,
+            )
+            audit_target_dir = report_dir if report_dir is not None else export_dir
+            audit_target_dir.mkdir(parents=True, exist_ok=True)
+            (audit_target_dir / "bom_audit.json").write_text(json.dumps(bom_res_data, indent=2) + "\n", encoding="utf-8")
+            pack_res["bom_audit"] = bom_res_data
+            bsum = bom_res_data["summary"]
+            if bsum["error_count"] > 0:
+                errors.append(f"BOM audit failed with {bsum['error_count']} error(s) (see bom_audit.json)")
+            elif strict_warnings and bsum["warning_count"] > 0:
+                errors.append(f"BOM audit failed with {bsum['warning_count']} warning(s) (--strict-warnings)")
+            cpl_findings = (pack_res.get("cpl_audit") or {}).get("findings") or []
+            cpl_warns = sum(1 for f in cpl_findings if str(f.get("severity") or "").lower() == "warning")
+            if strict_warnings and cpl_warns > 0:
+                errors.append(f"CPL-001 orientation audit reported {cpl_warns} warning(s) (--strict-cpl --strict-warnings)")
         if out_pack_info is not None and isinstance(pack_res, dict):
             out_pack_info.update(pack_res)
     except (OSError, ValueError) as exc:
@@ -288,8 +317,11 @@ def main() -> int:
     parser.add_argument(
         "--strict-warnings",
         action="store_true",
-        help="Fail if SI/EMC audit finds any unwaived error or warning",
+        help="Fail if SI/EMC, BOM, or CPL audits find any unwaived error or warning",
     )
+    parser.add_argument("--check-lcsc-online", action="store_true", help="Enable optional stdlib LCSC stock/status check (BOM-002)")
+    parser.add_argument("--lcsc-cache", default=None, help="Optional JSON cache path for --check-lcsc-online (24h TTL)")
+    parser.add_argument("--strict-cpl", action="store_true", help="Promote CPL-001 manual review advisories to warnings")
     parser.add_argument("--forbid-diff-vias", action="store_true", help="Enable SI-006 (forbid vias on differential pairs)")
     parser.add_argument("--keepout", action="append", default=[], help="Keepout box 'x1,y1,x2,y2' forwarded to audit_si_emc.py")
     parser.add_argument("--waive", help="Optional JSON waiver file forwarded to audit_si_emc.py")
@@ -398,6 +430,7 @@ def main() -> int:
 
     if args.export_dir:
         spec_arg = Path(args.spec).resolve() if args.spec else None
+        cache_arg = Path(args.lcsc_cache).resolve() if args.lcsc_cache else None
         errors.extend(
             export_artifacts(
                 kicad_cli,
@@ -406,6 +439,11 @@ def main() -> int:
                 args.mode,
                 Path(args.export_dir).resolve(),
                 spec_path=spec_arg,
+                check_lcsc_online=bool(args.check_lcsc_online),
+                lcsc_cache=cache_arg,
+                strict_cpl=bool(args.strict_cpl),
+                report_dir=report_dir,
+                strict_warnings=bool(args.strict_warnings),
             )
         )
 

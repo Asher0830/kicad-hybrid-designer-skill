@@ -1105,7 +1105,7 @@ def build_kicad_pro(
         assignments[net_name] = [nc_name]
         patterns.append({"netclass": nc_name, "pattern": net_name})
 
-    return {
+    pro_out: dict[str, Any] = {
         "board": {
             "design_settings": {
                 "meta": {"version": 2},
@@ -1127,6 +1127,10 @@ def build_kicad_pro(
         },
         "sheets": [],
     }
+    prw = fab_rules.get("power_rail_widths") if fab_rules else None
+    if isinstance(prw, dict) and prw:
+        pro_out = calc_impedance.update_kicad_pro_power_rail_widths(pro_out, prw)
+    return pro_out
 
 
 def _write_utf8_no_bom(path: Path, text: str) -> None:

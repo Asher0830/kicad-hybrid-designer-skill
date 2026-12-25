@@ -745,11 +745,14 @@ class BoardRouter:
         allowed_layers: list[str] | None = None,
         allow_vias: bool | None = None,
         hparams: RoutingHyperParams | None = None,
+        power_widening: bool = True,
     ) -> None:
         self.pcb_root = pcb_root
         self.rules = rules
         self.contract = contract or {}
         self.hparams = hparams if hparams is not None else RoutingHyperParams()
+        self.power_widening = bool(power_widening)
+        self.bga_bboxes: list[tuple[float, float, float, float]] = []
         self.lock_mode = lock_mode if lock_mode in ("none", "critical", "all") else "none"
         self.forbid_diff_vias = bool(forbid_diff_vias)
         self.skip_plane_trunks = bool(skip_plane_trunks)
@@ -6152,6 +6155,15 @@ class BoardRouter:
         other_li_all = [tuple(j for j in range(n_ly) if j != i) for i in range(n_ly)]
         has_nvec_by_li = [(net, ly_a) in node_vec_nl for ly_a in allowed_layers_t]
         step_factor_by_li = [1.0 + (0.0 if (prefer_layer is None or ly_a == prefer_layer) else 0.15) for ly_a in allowed_layers_t]
+        pwr_inner_pen_by_li = [0.0] * n_ly
+        if self.power_widening and role == "power" and not is_gnd_name(net):
+            same_net_pour_layers = {str(pr.get("layer") or "") for pr in (self.pours_by_net.get(net) or ())}
+            for i_ly, ly_a in enumerate(allowed_layers_t):
+                if ly_a.startswith("In") and ly_a.endswith(".Cu") and ly_a not in same_net_pour_layers:
+                    tgt_w = self.rules.power_track_width_mm(net, ly_a, default=width)
+                    if tgt_w > width * 1.05:
+                        step_factor_by_li[i_ly] += 1.2 if tgt_w > width * 1.5 else 0.45
+                        pwr_inner_pen_by_li[i_ly] = 2.5
         corr_on_by_li = [has_fp_corr and ly_a in ("F.Cu", "B.Cu") for ly_a in allowed_layers_t]
         comp_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
         corr_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
@@ -6178,8 +6190,9 @@ class BoardRouter:
                 l_pen = 0.0 if ly in companion_field["layers"] else 2.5
             else:
                 l_pen = 0.0 if (prefer_layer is None or ly == prefer_layer) else 1.5
-            g0 = d + l_pen
             li = ly_to_i[ly]
+            l_pen += pwr_inner_pen_by_li[li]
+            g0 = d + l_pen
             cidx = ix * ny + iy
             best_g_arr[li][cidx] = g0
             parent_arr[li][cidx] = -1
@@ -8665,6 +8678,261 @@ class BoardRouter:
             self.new_segments = [s for i, s in enumerate(self.new_segments) if i not in drop_indices] + replacements
         return pruned_total
 
+    def _point_in_same_net_pour(self, net: str, layer: str, x: float, y: float) -> bool:
+        for pr in self.pours_by_net.get(net) or ():
+            if str(pr.get("layer") or "") != layer:
+                continue
+            pts = pr.get("points_mm") or pr.get("points") or ()
+            if len(pts) < 3:
+                return True
+            inside = False
+            n = len(pts)
+            for i in range(n):
+                x1, y1 = float(pts[i][0]), float(pts[i][1])
+                x2, y2 = float(pts[(i + 1) % n][0]), float(pts[(i + 1) % n][1])
+                if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-12) + x1:
+                    inside = not inside
+            if inside:
+                return True
+        return False
+
+    def _seg_in_bga_or_courtyard(self, layer: str, x1: float, y1: float, x2: float, y2: float) -> bool:
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        for bx0, by0, bx1, by1 in self.bga_bboxes:
+            for px, py in ((x1, y1), (x2, y2), (mx, my)):
+                if bx0 - 0.3 <= px <= bx1 + 0.3 and by0 - 0.3 <= py <= by1 + 0.3:
+                    return True
+        for cly, cx0, cy0, cx1, cy1 in self.fp_courtyards:
+            if cly == layer:
+                for px, py in ((x1, y1), (x2, y2), (mx, my)):
+                    if cx0 <= px <= cx1 and cy0 <= py <= cy1:
+                        return True
+        return False
+
+    def _inner_power_long_seg_indices(self, net: str, layer: str) -> set[int]:
+        """Return indices in self.new_segments belonging to connected (net, layer) components > 2.8 mm."""
+        idxs = [
+            i for i, ns in enumerate(self.new_segments)
+            if ns.get("net") == net and ns.get("layer") == layer
+        ]
+        if not idxs:
+            return set()
+        parent = list(range(len(idxs)))
+
+        def _find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        pts_list = [(self.new_segments[i]["start"], self.new_segments[i]["end"]) for i in idxs]
+        for i in range(len(idxs)):
+            a1, a2 = pts_list[i]
+            for j in range(i + 1, len(idxs)):
+                b1, b2 = pts_list[j]
+                if min(
+                    math.hypot(a1[0] - b1[0], a1[1] - b1[1]),
+                    math.hypot(a1[0] - b2[0], a1[1] - b2[1]),
+                    math.hypot(a2[0] - b1[0], a2[1] - b1[1]),
+                    math.hypot(a2[0] - b2[0], a2[1] - b2[1]),
+                ) <= 0.15:
+                    ra, rb = _find(i), _find(j)
+                    if ra != rb:
+                        parent[rb] = ra
+
+        comp_lens: dict[int, float] = defaultdict(float)
+        for pos, seg_i in enumerate(idxs):
+            s = self.new_segments[seg_i]
+            comp_lens[_find(pos)] += math.hypot(s["end"][0] - s["start"][0], s["end"][1] - s["start"][1])
+        return {idxs[pos] for pos in range(len(idxs)) if comp_lens[_find(pos)] > 2.8}
+
+    def widen_inner_power_trunks(self) -> dict[str, Any]:
+        """Widen long inner-layer non-pour POWER trunks to their IPC-2221 inner target width when DRC-clean."""
+        res: dict[str, Any] = {"widened_segments": 0, "skipped_congested": 0, "skipped_bga_or_cy": 0, "by_rail": {}}
+        if not self.power_widening:
+            return res
+        pairs: set[tuple[str, str]] = set()
+        for ns in self.new_segments:
+            net = str(ns.get("net") or "")
+            layer = str(ns.get("layer") or "")
+            if not net or is_gnd_name(net) or not (layer.startswith("In") and layer.endswith(".Cu")):
+                continue
+            if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
+                continue
+            if any(str(pr.get("layer") or "") == layer for pr in (self.pours_by_net.get(net) or ())):
+                continue
+            pairs.add((net, layer))
+
+        for net, layer in sorted(pairs):
+            long_idxs = self._inner_power_long_seg_indices(net, layer)
+            if not long_idxs:
+                continue
+            for idx in sorted(long_idxs):
+                ns = self.new_segments[idx]
+                cur_w = float(ns["width_mm"])
+                tgt_w = self.rules.power_track_width_mm(net, layer, default=cur_w)
+                if tgt_w <= cur_w + 0.01:
+                    continue
+                x1, y1 = float(ns["start"][0]), float(ns["start"][1])
+                x2, y2 = float(ns["end"][0]), float(ns["end"][1])
+                if self._seg_in_bga_or_courtyard(layer, x1, y1, x2, y2):
+                    res["skipped_bga_or_cy"] += 1
+                    continue
+                orig_seg = None
+                orig_pos = -1
+                for pos, s in enumerate(self.segs[layer]):
+                    if s[0] == net and (
+                        (math.hypot(s[1] - x1, s[2] - y1) < 1e-3 and math.hypot(s[3] - x2, s[4] - y2) < 1e-3)
+                        or (math.hypot(s[3] - x1, s[4] - y1) < 1e-3 and math.hypot(s[1] - x2, s[2] - y2) < 1e-3)
+                    ):
+                        orig_seg, orig_pos = s, pos
+                        break
+                if orig_seg is None:
+                    continue
+                self.segs[layer].pop(orig_pos)
+                self._remove_seg_from_grid(layer, orig_seg)
+                accepted_w: float | None = None
+                for try_w in (round(tgt_w + 0.03, 3), round(tgt_w + 0.005, 3)):
+                    hw_try = 0.5 * try_w
+                    if (
+                        self._in_board_margin(x1, y1, hw_try)
+                        and self._in_board_margin(x2, y2, hw_try)
+                        and self.seg_ok(net, layer, x1, y1, x2, y2, hw_try)
+                    ):
+                        accepted_w = try_w
+                        break
+                if accepted_w is not None:
+                    new_seg = (net, orig_seg[1], orig_seg[2], orig_seg[3], orig_seg[4], 0.5 * accepted_w)
+                    self.segs[layer].append(new_seg)
+                    self._index_seg(layer, new_seg)
+                    ns["width_mm"] = _rf(accepted_w)
+                    res["widened_segments"] += 1
+                    res["by_rail"][net] = int(res["by_rail"].get(net, 0)) + 1
+                else:
+                    self.segs[layer].append(orig_seg)
+                    self._index_seg(layer, orig_seg)
+                    res["skipped_congested"] += 1
+        return res
+
+    def _find_parallel_via_spot(
+        self,
+        net: str,
+        vx: float,
+        vy: float,
+        bridge_layers: list[str],
+        bw: float,
+    ) -> tuple[float, float] | None:
+        min_via_sep = max(self.via_size + self.base_clearance + 0.05, 0.60)
+        for r in (0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90):
+            for deg in range(0, 360, 15):
+                ang = math.radians(deg)
+                cx = _rf(vx + r * math.cos(ang))
+                cy = _rf(vy + r * math.sin(ang))
+                if any(math.hypot(cx - ox, cy - oy) < min_via_sep for _, ox, oy, _ in self.vias):
+                    continue
+                if not self.point_ok(net, self.layers[0], cx, cy, self.via_radius, is_via=True):
+                    continue
+                dx, dy = cx - vx, cy - vy
+                ok_all = True
+                for ly in bridge_layers:
+                    if not self.seg_ok(net, ly, vx, vy, cx, cy, 0.5 * bw):
+                        ok_all = False
+                        break
+                    if not self.angle_ok(net, ly, vx, vy, dx, dy, min_deg=88.0):
+                        ok_all = False
+                        break
+                if ok_all:
+                    return (cx, cy)
+        return None
+
+    def stitch_parallel_power_vias(self) -> dict[str, Any]:
+        """Add parallel stitching vias beside under-capacity non-BGA POWER transitions."""
+        res: dict[str, Any] = {"added_vias": 0, "skipped_bga": [], "skipped_congested": [], "by_rail": {}}
+        if not self.power_widening or not self.allow_vias:
+            return res
+
+        def _via_max_current_a(drill_mm: float, temp_rise_c: float, barrel_mm: float = 0.025) -> float:
+            # Matches _pipeline/power_integrity.py::via_max_current_a (IPC-2221 internal k=0.024).
+            t = min(barrel_mm, 0.5 * drill_mm)
+            area_mil2 = (math.pi * (drill_mm - t) * t) / (0.0254 * 0.0254)
+            return 0.024 * (temp_rise_c**0.44) * (area_mil2**0.725)
+
+        temp_rise = self.rules.power_temp_rise_c()
+        one_new_cap = _via_max_current_a(self.via_drill, temp_rise)
+        drill_by_xy = {
+            (nv["net"], round(nv["at"][0] * 100), round(nv["at"][1] * 100)): float(nv.get("drill_mm") or self.via_drill)
+            for nv in self.new_vias
+        }
+        pwr_nets = sorted({
+            n for n, _, _, _ in self.vias
+            if n and not is_gnd_name(n) and "POWER" in {c.upper() for c in self.rules.net_classes(n)}
+        })
+        for net in pwr_nets:
+            req_i = self.rules.rail_current_a(net)
+            if req_i is None or req_i <= 0.0:
+                continue
+            net_vias = [(vx, vy, drill_by_xy.get((net, round(vx * 100), round(vy * 100)), self.via_drill)) for vn, vx, vy, _ in self.vias if vn == net]
+            clusters: list[list[tuple[float, float, float]]] = []
+            for item in net_vias:
+                placed = False
+                for cl in clusters:
+                    if any(math.hypot(item[0] - ov[0], item[1] - ov[1]) <= 2.5 for ov in cl):
+                        cl.append(item)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([item])
+            bw = self.net_track_width(net)
+            for cl in clusters:
+                cap_a = sum(_via_max_current_a(d, temp_rise) for _, _, d in cl)
+                if cap_a >= 0.96 * req_i:
+                    continue
+                if any(
+                    any(bx0 - 0.5 <= vx <= bx1 + 0.5 and by0 - 0.5 <= vy <= by1 + 0.5 for bx0, by0, bx1, by1 in self.bga_bboxes)
+                    or any(id(p) in self.vip_pad_ids and math.hypot(vx - p["x"], vy - p["y"]) <= 0.15 for p in self.pads)
+                    for vx, vy, _ in cl
+                ):
+                    res["skipped_bga"].append({"net": net, "at_mm": [round(cl[0][0], 2), round(cl[0][1], 2)]})
+                    continue
+                needed = min(3 - len(cl), max(0, int(math.ceil(req_i / max(1e-6, one_new_cap))) - len(cl)))
+                anchor_x, anchor_y, _ = cl[0]
+                bridge_layers = [
+                    ly for ly in self.layers
+                    if not self._point_in_same_net_pour(net, ly, anchor_x, anchor_y)
+                    and any(
+                        sn == net and (math.hypot(sx1 - anchor_x, sy1 - anchor_y) <= 0.15 or math.hypot(sx2 - anchor_x, sy2 - anchor_y) <= 0.15)
+                        for sn, sx1, sy1, sx2, sy2, _ in self._near_segs(ly, anchor_x - 0.2, anchor_y - 0.2, anchor_x + 0.2, anchor_y + 0.2)
+                    )
+                ]
+                added_here = 0
+                for _ in range(needed):
+                    spot = self._find_parallel_via_spot(net, anchor_x, anchor_y, bridge_layers, bw)
+                    if spot is None:
+                        break
+                    cx, cy = spot
+                    via_layers = list(self._through_via_layers)
+                    locked = self._should_lock(net, "power_parallel")
+                    self._index_via(net, cx, cy, self.via_radius, layers=via_layers)
+                    self.new_vias.append({
+                        "net": net, "at": (cx, cy), "size_mm": self.via_size,
+                        "drill_mm": self.via_drill, "layers": via_layers, "locked": locked, "role": "power_parallel",
+                    })
+                    for ly in bridge_layers:
+                        seg = (net, anchor_x, anchor_y, cx, cy, 0.5 * bw)
+                        self.segs[ly].append(seg)
+                        self._index_seg(ly, seg)
+                        self.new_segments.append({
+                            "net": net, "layer": ly, "start": (anchor_x, anchor_y), "end": (cx, cy),
+                            "width_mm": _rf(bw), "locked": locked, "role": "power_parallel",
+                        })
+                    self._rebuild_node_vecs_for_net(net)
+                    added_here += 1
+                    res["added_vias"] += 1
+                    res["by_rail"][net] = int(res["by_rail"].get(net, 0)) + 1
+                if added_here < needed:
+                    res["skipped_congested"].append({"net": net, "at_mm": [round(anchor_x, 2), round(anchor_y, 2)], "added": added_here, "needed": needed})
+        return res
+
     def emit_to_pcb_ast(self) -> tuple[int, int]:
         """Prune ripped-up unlocked preloaded nodes and append newly created segments and vias to `self.pcb_root`."""
         if self._removed_pcb_nodes:
@@ -9259,6 +9527,7 @@ def route_pcb_astar(
     critical_only: bool = False,
     lock_classes: tuple[str, ...] | list[str] | set[str] | None = None,
     hparams: RoutingHyperParams | None = None,
+    power_widening: bool = True,
 ) -> dict[str, Any]:
     """Run the full data-driven 3-tuple A* routing pipeline on a KiCad PCB AST."""
     router = BoardRouter(
@@ -9273,6 +9542,7 @@ def route_pcb_astar(
         allowed_layers=allowed_layers,
         allow_vias=allow_vias,
         hparams=hparams,
+        power_widening=power_widening,
     )
 
     raw_lock_cls = _DEFAULT_HYBRID_LOCK_CLASSES if lock_classes is None else lock_classes
@@ -9519,6 +9789,12 @@ def route_pcb_astar(
                 router.place_gnd_stitch_near(vx, vy)
     router._dedup_collinear_new_segments()
     router._prune_redundant_same_net_copper()
+    power_widening_report: dict[str, Any] = {"widened_segments": 0, "skipped_congested": 0, "skipped_bga_or_cy": 0, "by_rail": {}}
+    power_parallel_vias_report: dict[str, Any] = {"added_vias": 0, "skipped_bga": [], "skipped_congested": [], "by_rail": {}}
+    if router.power_widening and not critical_only:
+        power_widening_report = router.widen_inner_power_trunks()
+        if router.allow_vias:
+            power_parallel_vias_report = router.stitch_parallel_power_vias()
     seg_added, via_added = router.emit_to_pcb_ast()
     diff_reports = [diff_reports_by_base[b] for b in sorted(diff_reports_by_base)]
 
@@ -9578,6 +9854,8 @@ def route_pcb_astar(
         "residual_2via_escaped_nets": residual_2via_escaped_nets,
         "bga_fanout": bga_report,
         "diff_bundles": tier_res.get("diff_bundles", []),
+        "power_widening": power_widening_report,
+        "power_parallel_vias": power_parallel_vias_report,
         "failed_connections": router.failed_connections,
     }
 

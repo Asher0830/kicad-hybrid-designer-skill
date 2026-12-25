@@ -884,6 +884,74 @@ def update_kicad_pro_design_rules(
     return out
 
 
+def update_kicad_pro_power_rail_widths(
+    pro_data: dict[str, Any],
+    power_rail_widths: dict[str, dict[str, float]],
+) -> dict[str, Any]:
+    """Non-destructively persist per-rail outer/inner power widths under kicad_hybrid_designer."""
+    out = copy.deepcopy(pro_data)
+    if power_rail_widths:
+        ns = out.setdefault("kicad_hybrid_designer", {})
+        if not isinstance(ns, dict):
+            ns = {}
+            out["kicad_hybrid_designer"] = ns
+        ns["power_rail_widths"] = copy.deepcopy(power_rail_widths)
+    return out
+
+
+def compute_rail_power_widths(
+    contract: dict[str, Any],
+    *,
+    stackup_preset: dict[str, Any] | None = None,
+) -> dict[str, dict[str, float]]:
+    """Compute per-rail outer/inner IPC-2221 trace widths from fab.rail_currents_a and copper weights."""
+    fab = contract.get("fab") if isinstance(contract.get("fab"), dict) else {}
+    if not fab:
+        return {}
+    raw_rails = fab.get("rail_currents_a") if isinstance(fab.get("rail_currents_a"), dict) else {}
+    has_global = fab.get("power_current_a") is not None
+    if not raw_rails and not has_global:
+        return {}
+    cfg = _resolve_fab_defaults(contract)
+    preset = stackup_preset if isinstance(stackup_preset, dict) else get_available_stackups().get(cfg["stackup"])
+    outer_oz = float(cfg["copper_oz"])
+    inner_raw = fab.get("inner_copper_oz")
+    inner_oz = float(inner_raw) if inner_raw is not None else float((preset or {}).get("inner_copper_oz") or outer_oz)
+    temp_rise_c = float(cfg["temp_rise_c"])
+    default_current_a = float(cfg["current_a"])
+
+    rail_names: set[str] = {str(k).strip() for k in raw_rails.keys() if str(k).strip()}
+    nc_map = contract.get("netclasses") if isinstance(contract.get("netclasses"), dict) else {}
+    for n in nc_map.get("POWER") or ():
+        ns = str(n or "").strip()
+        if ns:
+            rail_names.add(ns)
+    n2c = contract.get("net_to_class") if isinstance(contract.get("net_to_class"), dict) else {}
+    for n, c in n2c.items():
+        if str(c or "").strip().upper() == "POWER" and str(n or "").strip():
+            rail_names.add(str(n).strip())
+
+    out: dict[str, dict[str, float]] = {}
+    for rname in sorted(rail_names):
+        raw_cur = raw_rails.get(rname, default_current_a if has_global else None)
+        if raw_cur is None or isinstance(raw_cur, bool):
+            continue
+        cur_a = float(raw_cur)
+        if not math.isfinite(cur_a) or cur_a <= 0.0:
+            continue
+        w_out = ipc2221_width_mm(cur_a, temp_rise_c, outer_oz, internal=False)
+        w_in = ipc2221_width_mm(cur_a, temp_rise_c, inner_oz, internal=True)
+        out[rname] = {
+            "current_a": round(cur_a, 4),
+            "outer_oz": round(outer_oz, 4),
+            "inner_oz": round(inner_oz, 4),
+            "temp_rise_c": round(temp_rise_c, 4),
+            "outer_width_mm": round(w_out, 4),
+            "inner_width_mm": round(w_in, 4),
+        }
+    return out
+
+
 def _resolve_fab_defaults(contract: dict[str, Any]) -> dict[str, Any]:
     fab = contract.get("fab") or {}
     board = contract.get("board") or {}
@@ -1082,6 +1150,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         )
 
     merged_dru = merge_dru_texts(base_dru_text, dru_snippet) if base_dru_text else dru_snippet
+    power_rail_widths = compute_rail_power_widths(contract)
 
     return {
         "fab_mode": fab_mode,
@@ -1089,6 +1158,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         "summary": summary,
         "board_design_rules": board_design_rules,
         "netclass_settings": netclass_settings,
+        "power_rail_widths": power_rail_widths,
         "dru_snippet": dru_snippet,
         "base_dru_template": tpl_name,
         "merged_dru": merged_dru,
@@ -1241,6 +1311,8 @@ def main() -> int:
             updated_pro = update_kicad_pro_netclasses(pro_data, nc_settings)
             if fab_rules is not None and "board_design_rules" in fab_rules:
                 updated_pro = update_kicad_pro_design_rules(updated_pro, fab_rules["board_design_rules"])
+            if fab_rules is not None and fab_rules.get("power_rail_widths"):
+                updated_pro = update_kicad_pro_power_rail_widths(updated_pro, fab_rules["power_rail_widths"])
             pro_path.parent.mkdir(parents=True, exist_ok=True)
             with pro_path.open("w", encoding="utf-8", newline="\n") as fh:
                 json.dump(updated_pro, fh, indent=2)

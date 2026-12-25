@@ -92,6 +92,23 @@ Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer reference de
 
 > *Demo 3 (`v0.7.0`): `0` handwritten routes — `enable_vip: true` BGA fan-out, 2-pass TMDS differential-pair river-routing, and `In3.Cu` split power islands (`+1V0` `30` verts / `19` ties, `+1V8` `30` verts / `17` ties over `+3V3` `background: true`, `0` `VAL-POUR-002` errors) are all generated automatically. Pass `--symbols-dir ./demo/demo3_artix7_fpga_carrier/symbols` alongside `<KICAD_SYMBOLS_DIR>` when running standalone.*
 
+### E. `v0.7.1` Five-Board Closed-Loop Verification (Ubuntu 24.04 / Python 3.12 / KiCad 10.0.9)
+
+All runs executed end-to-end with `run_pipeline.py --no-cache` under live KiCad **10.0.9** (`kicad-cli` + headless `pcbnew`), zero Java/FreeRouting:
+
+| Target | Stackup / Mode | Runtime | Segs / Vias | 4 Iron Laws (`ERC/Unconn/DRC/SI`) | `BOM-001` / `CPL` / Gerber |
+| :--- | :--- | ---: | :---: | :---: | :--- |
+| `demo1_diy_pwm_driver` | 1L `diy-water-wash` (`80 × 60 mm`) | `8.611 s` | `96 / 0` | `0 / 0 / 0 / (0, 0)` | DIY etch pack + `review_bundle.json`, `PI-001=0` |
+| `demo2_stm32_data_logger` | 4L `jlcpcb-4l-highspeed` (`95 × 70 mm`) | `50.026 s` | `506 / 132` | `0 / 0 / 0 / (0, 0)` | `40/63` LCSC (`8` active missing warn, `0` err), CPL SVG OK, Gerber `passed=True` |
+| `reference_4l_highspeed_eth` | 4L `jlcpcb-4l-highspeed` (`85 × 55 mm`) | `98.203 s` | `436 / 121` | `0 / 0 / 0 / (0, 2)` | `42/43` LCSC (`0` err/`0` warn), CPL SVG OK, Gerber `passed=True`, `PI-001=0` |
+| `demo3_artix7_fpga_carrier` | 6L `jlcpcb-6l-highspeed` (`90 × 70 mm`) | `154.156 s` | `1,100 / 331` | `0 / 0 / 0 / (0, 8*)` | `98/102` LCSC (`U1` missing warn), CPL SVG OK, Gerber `passed=True`, **`+5V` parallel vias `+5`** |
+| `demo3` (`--sch-multipage --skip-preview`) | 6L `jlcpcb-6l-highspeed` (`90 × 70 mm`) | `126.567 s` | `1,096 / 332` | `0 / 0 / 0 / (0, 8*)` | `4` `.kicad_sch` sheets, `ERC=0`, **`+5V` parallel vias `+5`** |
+| `demo3` (`--no-power-widening --skip-preview`) | 6L baseline regression control | `138.339 s` | `1,079 / 321` | `0 / 0 / 0 / (0, 11*)` | Baseline `PI-001=11` (`+5V:trace_neck=4`, `+5V:via_capacity=3`, `+1V0:trace_neck=2`, `+3V3:trace_neck=2`) |
+
+> *Demo 3 `PI-001` progression: `15` (`v0.7.0`, KiCad 10.0.8) → `11` (`v0.7.1`, `--no-power-widening`) → **`8`** (`v0.7.1`, 7.1F enabled). With 7.1F enabled, **all 4 `+5V` `In2.Cu` narrow inner traces (including `23.41 mm`) were eliminated**, `+3V3` `In2.Cu` shrunk `14.20 mm -> 3.04 mm`, and `+5V` `via_capacity` dropped `3 -> 2` (5 parallel `+5V` vias added); remaining items are `+1V0:trace_neck=3`, `+1V0:pour_neck=1`, `+3V3:trace_neck=2`, `+5V:via_capacity=2` (congested transitions skipped safely).*
+>
+> *Full regression suite (Ubuntu 24.04 / Python 3.12 / KiCad 10.0.9): `Ran 424 tests in 406.869s` — **`423` passed, `1` skipped (`test_live_freerouting_v26_hybrid_4layer_qfn_all_4_iron_laws`: `FREEROUTING_JAR` not set), `0` failed, `0` errors**.*
+
 ---
 
 ## 4. Honest Failure Modes & `--lock` / Manual Intervention Cases

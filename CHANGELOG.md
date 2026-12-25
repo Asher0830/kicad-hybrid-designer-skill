@@ -4,6 +4,29 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-24
+
+### Added
+- **7.1A — Offline & Opt-In Online BOM / LCSC Audit (`scripts/_pipeline/bom_audit.py`, `kicad_gate.py`, `run_pipeline.py`)**:
+  - Offline `BOM-001` checks `C<digits>` LCSC format, missing IDs on active parts, and conflicting same-LCSC footprint/value assignments (exempting mechanical/functional label parts sharing the same footprint).
+  - Opt-in stdlib `--check-lcsc-online` (`BOM-002`) with 24h TTL JSON cache (`--lcsc-cache`) and graceful degradation (`online_check_skipped`) on timeout/network failure.
+- **7.1B — JLCPCB CPL Rotation Table SSOT, `CPL-001` & Orientation SVG (`resources/jlcpcb_rot_table.json`, `scripts/_pipeline/cpl_orientation.py`, `fab_pack.py`)**:
+  - Consolidated package rotation offsets into `resources/jlcpcb_rot_table.json` (most-specific rules first, `needs_3d_review` flags) with per-component `jlcpcb_rot_offset` override support.
+  - Added `CPL-001` audit (`--strict-cpl` promotes review advisories to warnings) and pure-Python `fab/cpl_orientation_check.svg` visual verification chart (red Pin 1 dot, blue 0-deg post-offset arrow, orange review box).
+- **7.1C — Cross-Series AC-Coupling Capacitor `SI-002` Skew Merging (`scripts/audit_si_emc.py`)**:
+  - Added `analyze_diff_pair_skews()` tracing 2-pin series AC-coupling capacitors and 0-ohm jumpers across differential continuation pairs while excluding parallel terminations and power/GND nets; emitted top-level `diff_pair_skews` in audit JSON.
+- **7.1D — Experimental DDR3 Byte-Lane Length-Group Tuning (`scripts/_routing/ddr_tuning.py`, `resources/contract.schema.json`, `scripts/_scaffold/contract.py`)**:
+  - Added optional Contract v2 `length_groups` (`name`, `reference_net`, `members`, `tolerance_mm`, `min_amplitude_mm`, `package_delay_mm`).
+  - Reuses `BoardRouter` chamfered trombone & uniform meander geometry with `>= 3W` foreign-segment clearance enforcement and clean rollback on congested nets (scoped strictly to single DDR3 `FBGA-96` 0.8 mm pitch + `<= 256`-ball host; no DDR4/fly-by/VTT).
+- **7.1F — Layer-Aware Power Track Width & Parallel Power Via Stitching (`scripts/calc_impedance.py`, `scripts/_routing/common.py`, `scripts/_routing/astar.py`, `scripts/_routing/bga_fanout.py`, `route_astar.py`, `run_pipeline.py`)**:
+  - Persists per-rail outer (`1.0 oz`) and inner (`0.5 oz`) IPC-2221 widths under `.kicad_pro` `kicad_hybrid_designer.power_rail_widths` (verified zero warnings under KiCad 10.0.9 `kicad-cli pcb drc`).
+  - Adds outer-layer cost biasing for power trunks, post-route `widen_inner_power_trunks()`, and non-BGA `stitch_parallel_power_vias()` (with `--no-power-widening` baseline toggle).
+  - Demo 3 live KiCad 10.0.9 comparison: **`PI-001` reduced from `11` (`--no-power-widening`, `15` in `v0.7.0`) to `8`**, eliminating **4/4 `+5V` `In2.Cu` narrow inner traces (incl. `23.41 mm`)** and adding **5 parallel `+5V` stitching vias** with `0` ERC/Unconn/DRC/SI errors.
+- **7.1E — Claude Plugin Manifest & Documentation Sync (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`)**:
+  - Added `.claude-plugin/` manifests enabling `/plugin marketplace add Asher0830/kicad-hybrid-designer-skill`.
+  - Synced `README.md`, `README.zh-TW.md`, `docs/acceptance.md`, `SKILL.md`, and `AGENTS.md` with KiCad 10.0.9 verified results.
+  - Full regression suite (Ubuntu 24.04 / Python 3.12 / KiCad 10.0.9): `Ran 424 tests in 406.869s` — **`423` passed, `1` skipped (`test_live_freerouting_v26_hybrid_4layer_qfn_all_4_iron_laws`: `FREEROUTING_JAR` not set), `0` failed, `0` errors**.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

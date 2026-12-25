@@ -398,6 +398,8 @@ def build_repair_suggestions(
     board_origin_mm: list[float] | tuple[float, float] | None = None,
     routing_stage: dict[str, Any] | None = None,
     contract: dict[str, Any] | None = None,
+    bom_audit: dict[str, Any] | None = None,
+    cpl_audit: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
     suggestions: list[dict[str, Any]] = []
@@ -668,6 +670,51 @@ def build_repair_suggestions(
                     "target": net_name,
                     "message": str(item.get("message") or f"Power copper necking/current-density advisory on '{net_name}'."),
                     "suggested_action": action,
+                }
+            )
+
+    if isinstance(bom_audit, dict):
+        for item in bom_audit.get("findings") or []:
+            sev = str(item.get("severity") or "warning").lower()
+            if sev == "info" and not item.get("online_check_skipped"):
+                continue
+            rid = str(item.get("rule_id") or "BOM-001")
+            refs = item.get("refs") or []
+            target = ", ".join(str(r) for r in refs[:6]) if refs else str(item.get("lcsc") or "")
+            action = (
+                "Update LCSC part number in design.json (format C<digits>), keep footprint/value consistent, or check stock."
+                if rid == "BOM-001"
+                else "Verify LCSC availability/stock online or choose an active alternate part."
+            )
+            suggestions.append(
+                {
+                    "priority": "high" if sev == "error" else ("medium" if sev == "warning" else "low"),
+                    "source": "bom_audit",
+                    "code": rid,
+                    "at_mm": None,
+                    "target": target,
+                    "message": str(item.get("message") or rid),
+                    "suggested_action": action,
+                }
+            )
+
+    if isinstance(cpl_audit, dict):
+        for item in cpl_audit.get("findings") or []:
+            sev = str(item.get("severity") or "info").lower()
+            if sev == "info":
+                continue
+            ref = str(item.get("ref") or "")
+            suggestions.append(
+                {
+                    "priority": "medium",
+                    "source": "cpl_orientation",
+                    "code": "CPL-001",
+                    "at_mm": None,
+                    "target": ref,
+                    "message": str(item.get("message") or f"Review CPL orientation for {ref}."),
+                    "suggested_action": (
+                        f"Inspect fab/cpl_orientation_check.svg and JLCPCB 3D preview, then set jlcpcb_rot_offset on '{ref}' if needed."
+                    ),
                 }
             )
 

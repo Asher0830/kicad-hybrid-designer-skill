@@ -21,6 +21,8 @@ def build_review_bundle(
     repair_suggestions: list[dict[str, Any]],
     stage_timings_s: dict[str, float],
     elapsed_sec: float,
+    bom_audit: dict[str, Any] | None = None,
+    cpl_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble a concise, self-contained JSON design review bundle."""
     board = eff_contract.get("board") or {}
@@ -37,7 +39,12 @@ def build_review_bundle(
     if sync_stage.get("sub_sheets"):
         bundle_files["sub_sheets"] = list(sync_stage["sub_sheets"])
 
-    gerber_val = (exports_manifest or {}).get("gerber_validation")
+    exp_meta = exports_manifest or {}
+    gerber_val = exp_meta.get("gerber_validation")
+    fab_pack = exp_meta.get("fab_pack") if isinstance(exp_meta.get("fab_pack"), dict) else {}
+    eff_bom = bom_audit if bom_audit is not None else fab_pack.get("bom_audit")
+    eff_cpl = cpl_audit if cpl_audit is not None else fab_pack.get("cpl_audit")
+    bom_sum = (eff_bom or {}).get("summary") if isinstance(eff_bom, dict) else None
     return {
         "schema_version": "1.0",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -62,6 +69,7 @@ def build_review_bundle(
             "bga_fanout": astar_res.get("bga_fanout"),
             "diff_bundles": astar_res.get("diff_bundles"),
             "auto_island": routing_stage.get("auto_island"),
+            "ddr_tuning": routing_stage.get("ddr_tuning"),
             "incomplete_nets": list(conn.get("incomplete_nets") or ()),
             "same_layer_shorts": list(conn.get("same_layer_shorts") or ()),
         },
@@ -71,9 +79,30 @@ def build_review_bundle(
             "info_count": si_summary.get("info_count", 0),
             "waived_count": si_summary.get("waived_count", 0),
             "diff_pair_skews": si_data.get("diff_pair_skews"),
+            "length_groups": si_data.get("length_groups"),
             "power_integrity": si_data.get("power_integrity"),
             "findings": list(si_data.get("findings") or ()),
         },
+        "bom_audit": (
+            {
+                "online_checked": bool(eff_bom.get("online_checked")),
+                "online_check_skipped": bool(eff_bom.get("online_check_skipped")),
+                "summary": dict(bom_sum or {}),
+            }
+            if isinstance(eff_bom, dict)
+            else None
+        ),
+        "cpl_orientation": (
+            {
+                "override_count": eff_cpl.get("override_count", 0),
+                "rot_table_count": eff_cpl.get("rot_table_count", 0),
+                "default_count": eff_cpl.get("default_count", 0),
+                "manual_review_count": eff_cpl.get("manual_review_count", 0),
+                "svg_path": fab_pack.get("cpl_orientation_svg"),
+            }
+            if isinstance(eff_cpl, dict)
+            else None
+        ),
         "gerber_validation": gerber_val,
         "repair_suggestions": list(repair_suggestions),
         "stage_timings_s": dict(stage_timings_s),

@@ -14,10 +14,22 @@ if __package__ == "scripts._pipeline":
     from .._routing.common import extract_routing_context, write_utf8_no_bom
     from .._scaffold.contract import _rf, _sort_pin_key
     from .._sexp import find_all_sub, find_sub, parse_sexp, parse_xy
+    from .cpl_orientation import (
+        apply_cpl_rotations,
+        load_rotation_table,
+        render_cpl_orientation_svg,
+        resolve_rotation_detail,
+    )
 else:
     from _routing.common import extract_routing_context, write_utf8_no_bom
     from _scaffold.contract import _rf, _sort_pin_key
     from _sexp import find_all_sub, find_sub, parse_sexp, parse_xy
+    from _pipeline.cpl_orientation import (
+        apply_cpl_rotations,
+        load_rotation_table,
+        render_cpl_orientation_svg,
+        resolve_rotation_detail,
+    )
 
 _GERBER_DRILL_EXTS = frozenset(
     {
@@ -307,35 +319,27 @@ def _fmt_rot_deg(rot: float) -> str:
     return f"{norm:g}"
 
 
-# KiCad -> JLCPCB SMT CPL rotation offset table: (regex, offset_deg, rule_name, needs_3d_review)
-# Guardrail: all built-in LQFP/QFN/DFN rules keep needs_3d_review=True due to LCSC tape-and-reel orientation variation.
-JLCPCB_ROTATION_OFFSETS: tuple[tuple[re.Pattern[str], float, str, bool], ...] = (
-    (
-        re.compile(r"(?:^|[:_\-])(?:R|C|L|FB)_(?:0201|0402|0603|0805|1206|1210)(?:[_A-Za-z0-9]|$)", re.I),
-        0.0,
-        "smd_passive_2pin",
-        False,
-    ),
-    (re.compile(r"(?:LQFP|TQFP|PQFP|HQFP|VQFP|QFP)", re.I), 270.0, "qfp_270", True),
-    (re.compile(r"(?:WQFN|VQFN|UQFN|HVQFN|MLF|QFN|WDFN|TDFN|DFN)", re.I), 270.0, "qfn_dfn_270", True),
-    (re.compile(r"(?:SOIC|TSOP|TSSOP|SSOP|MSOP|VSOP|QSOP|SOP)(?:[^A-Za-z]|$)", re.I), 270.0, "soic_sop_270", False),
-    (re.compile(r"(?:T?SOT[-_]?23[-_]?[56]|SC[-_]?70[-_]?[56])", re.I), 180.0, "sot23_5_6_180", True),
-    (re.compile(r"(?:T?SOT[-_]?23|SC[-_]?59)(?!\s*[-_]?\s*[56])", re.I), 180.0, "sot23_3_180", False),
-    (re.compile(r"SOT[-_]?223", re.I), 180.0, "sot223_180", False),
-    (re.compile(r"(?:TO[-_]?252|DPAK)", re.I), 270.0, "to252_270", True),
-    (
-        re.compile(r"(?:SOD[-_]?(?:123|323|523)|DO[-_]?214|SMA|SMB|SMC|(?:^|[:_\-])(?:D|LED)_(?:0402|0603|0805|1206))", re.I),
-        180.0,
-        "diode_led_180",
-        True,
-    ),
-    (
-        re.compile(r"(?:ESP32|WROOM|WROVER|USB[-_]?C|USB[-_]?Micro|RJ45|PinHeader|JST|TerminalBlock|SW_)", re.I),
-        0.0,
-        "module_or_connector",
-        True,
-    ),
-)
+def _load_rotation_offsets_compat() -> tuple[tuple[re.Pattern[str], float, str, bool], ...]:
+    table = load_rotation_table()
+    entries: list[tuple[re.Pattern[str], float, str, bool]] = []
+    for rule in table.get("rules") or ():
+        if not isinstance(rule, dict) or not rule.get("pattern"):
+            continue
+        conf = str(rule.get("confidence") or "medium").lower()
+        needs_rev = bool(rule["needs_3d_review"]) if "needs_3d_review" in rule else (conf != "high")
+        entries.append(
+            (
+                re.compile(str(rule["pattern"]), re.I),
+                float(rule.get("offset_deg", 0.0)) % 360.0,
+                str(rule.get("rule_name") or rule["pattern"]),
+                needs_rev,
+            )
+        )
+    return tuple(entries)
+
+
+# KiCad -> JLCPCB SMT CPL rotation offset table derived from resources/jlcpcb_rot_table.json (SSOT).
+JLCPCB_ROTATION_OFFSETS: tuple[tuple[re.Pattern[str], float, str, bool], ...] = _load_rotation_offsets_compat()
 
 
 def _resolve_jlcpcb_rot_offset(
@@ -343,68 +347,22 @@ def _resolve_jlcpcb_rot_offset(
     explicit_offset: float | None = None,
 ) -> tuple[float, str, bool, bool]:
     """Return `(offset_deg, rule_name, needs_3d_review, matched)` for a footprint."""
-    if explicit_offset is not None:
-        return (float(explicit_offset) % 360.0, "contract_override", False, True)
-    fp_text = str(footprint or "").strip()
-    for pat, off_deg, rule_name, needs_review in JLCPCB_ROTATION_OFFSETS:
-        if pat.search(fp_text):
-            return (off_deg, rule_name, needs_review, True)
-    return (0.0, "unmatched", True, False)
+    comp_spec = {"jlcpcb_rot_offset": explicit_offset} if explicit_offset is not None else None
+    off_deg, _src, _conf, rule_name, needs_review, matched = resolve_rotation_detail(comp_spec, footprint)
+    return (off_deg, rule_name, needs_review, matched)
 
 
-def generate_jlcpcb_cpl(
-    out_csv: Path,
-    *,
-    pos_csv_path: Path | None = None,
-    pcb_path: Path | None = None,
-    contract: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Generate JLCPCB SMT compatible CPL CSV (`Designator,Mid X,Mid Y,Layer,Rotation`)."""
-    merged = _merged_bom_components(pcb_path=pcb_path, sch_path=None, contract=contract)
-    pcb_raw = _extract_pcb_components(pcb_path)
-    excluded_refs: set[str] = set()
-    for ref, info in pcb_raw.items():
-        if _is_mechanical_or_virtual(ref, info["footprint"], info.get("pads")) or info["dnp"]:
-            excluded_refs.add(ref)
-    for ref, info in merged.items():
-        if info["dnp"] or _is_wire_jumper_without_part(ref, info["value"], info["lcsc"]):
-            excluded_refs.add(ref)
-
-    rows: list[list[str]] = []
-    rotation_compensated: list[dict[str, Any]] = []
-    rotation_review_recommended_refs: list[str] = []
-    rotation_unverified_refs: list[str] = []
+def _collect_raw_cpl_rows(
+    pos_csv_path: Path | None,
+    merged: dict[str, dict[str, Any]],
+    excluded_refs: set[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    raw_rows: list[dict[str, Any]] = []
     source = "pcb_ast"
-
-    def _apply_rot(ref: str, fp_text: str, raw_rot: float) -> float:
-        comp_info = merged.get(ref) or {}
-        eff_fp = fp_text or str(comp_info.get("footprint") or "")
-        explicit_off = comp_info.get("jlcpcb_rot_offset")
-        off_deg, rule_name, needs_review, matched = _resolve_jlcpcb_rot_offset(eff_fp, explicit_off)
-        final_rot = (float(raw_rot) + off_deg) % 360.0
-        if abs(off_deg) > 1e-9 or rule_name == "contract_override":
-            rotation_compensated.append(
-                {
-                    "ref": ref,
-                    "footprint": _short_footprint(eff_fp) or eff_fp,
-                    "raw_rot_deg": _rf(float(raw_rot) % 360.0),
-                    "offset_deg": _rf(off_deg),
-                    "final_rot_deg": _rf(final_rot),
-                    "rule": rule_name,
-                    "needs_3d_review": bool(needs_review),
-                }
-            )
-        if needs_review:
-            rotation_review_recommended_refs.append(ref)
-        if not matched:
-            rotation_unverified_refs.append(ref)
-        return final_rot
-
     if pos_csv_path is not None and pos_csv_path.is_file():
         try:
             with pos_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                reader = csv.DictReader(fh)
-                parsed_rows = list(reader)
+                parsed_rows = list(csv.DictReader(fh))
         except OSError:
             parsed_rows = []
         if parsed_rows:
@@ -422,33 +380,113 @@ def generate_jlcpcb_cpl(
                     rot = float(str(r.get("Rot") or r.get("Rotation") or "0").strip())
                 except ValueError:
                     continue
-                side = _normalize_cpl_side(str(r.get("Side") or r.get("Layer") or "top"))
-                final_rot = _apply_rot(ref, fp_val, rot)
-                rows.append([ref, f"{px:.4f}mm", f"{py:.4f}mm", side, _fmt_rot_deg(final_rot)])
-
-    if not rows:
+                comp_info = merged.get(ref) or {}
+                spec_fp = str(comp_info.get("footprint") or "").strip()
+                eff_fp = spec_fp if (spec_fp and (not fp_val or ":" not in fp_val)) else (fp_val or spec_fp)
+                raw_rows.append(
+                    {
+                        "ref": ref,
+                        "x_mm": px,
+                        "y_mm": py,
+                        "side": _normalize_cpl_side(str(r.get("Side") or r.get("Layer") or "top")),
+                        "raw_rot_deg": rot,
+                        "footprint": eff_fp,
+                        "value": str(comp_info.get("value") or r.get("Val") or ""),
+                    }
+                )
+    if not raw_rows:
         source = "pcb_ast"
-        rotation_compensated.clear()
-        rotation_review_recommended_refs.clear()
-        rotation_unverified_refs.clear()
         for ref, info in sorted(merged.items(), key=lambda kv: _natural_ref_key(kv[0])):
             if ref in excluded_refs or info["dnp"]:
                 continue
             y_up = -float(info["y_mm"])
             if abs(y_up) < 1e-9:
                 y_up = 0.0
-            final_rot = _apply_rot(ref, str(info.get("footprint") or ""), float(info["rot_deg"]))
-            rows.append(
-                [
-                    ref,
-                    f"{float(info['x_mm']):.4f}mm",
-                    f"{y_up:.4f}mm",
-                    _normalize_cpl_side(info["layer"]),
-                    _fmt_rot_deg(final_rot),
-                ]
+            raw_rows.append(
+                {
+                    "ref": ref,
+                    "x_mm": float(info["x_mm"]),
+                    "y_mm": y_up,
+                    "side": _normalize_cpl_side(info["layer"]),
+                    "raw_rot_deg": float(info["rot_deg"]),
+                    "footprint": str(info.get("footprint") or ""),
+                    "value": str(info.get("value") or ""),
+                }
             )
     else:
-        rows.sort(key=lambda row: _natural_ref_key(row[0]))
+        raw_rows.sort(key=lambda ent: _natural_ref_key(ent["ref"]))
+    return source, raw_rows
+
+
+def generate_jlcpcb_cpl(
+    out_csv: Path,
+    *,
+    pos_csv_path: Path | None = None,
+    pcb_path: Path | None = None,
+    contract: dict[str, Any] | None = None,
+    strict_cpl: bool = False,
+    svg_out: Path | None = None,
+) -> dict[str, Any]:
+    """Generate JLCPCB SMT compatible CPL CSV (`Designator,Mid X,Mid Y,Layer,Rotation`)."""
+    merged = _merged_bom_components(pcb_path=pcb_path, sch_path=None, contract=contract)
+    pcb_raw = _extract_pcb_components(pcb_path)
+    excluded_refs: set[str] = set()
+    for ref, info in pcb_raw.items():
+        if _is_mechanical_or_virtual(ref, info["footprint"], info.get("pads")) or info["dnp"]:
+            excluded_refs.add(ref)
+    for ref, info in merged.items():
+        if info["dnp"] or _is_wire_jumper_without_part(ref, info["value"], info["lcsc"]):
+            excluded_refs.add(ref)
+
+    source, raw_rows = _collect_raw_cpl_rows(pos_csv_path, merged, excluded_refs)
+    rot_table = load_rotation_table()
+    eff_contract = contract if contract is not None else {
+        "components": [
+            {"ref": r, "value": inf["value"], "footprint": inf["footprint"], "jlcpcb_rot_offset": inf["jlcpcb_rot_offset"]}
+            for r, inf in merged.items()
+        ]
+    }
+    rotated_rows, cpl_findings = apply_cpl_rotations(raw_rows, eff_contract, rot_table, strict_cpl=strict_cpl)
+
+    rows: list[list[str]] = []
+    rotation_compensated: list[dict[str, Any]] = []
+    rotation_review_recommended_refs: list[str] = []
+    rotation_unverified_refs: list[str] = []
+    override_cnt = 0
+    table_cnt = 0
+    default_cnt = 0
+
+    for ent in rotated_rows:
+        ref = ent["ref"]
+        eff_fp = ent["footprint"]
+        off_deg = float(ent["offset_deg"])
+        final_rot = float(ent["final_rot_deg"])
+        src = str(ent["source"])
+        if src == "override":
+            override_cnt += 1
+        elif src == "rot_table":
+            table_cnt += 1
+        else:
+            default_cnt += 1
+        if abs(off_deg) > 1e-9 or ent["rule"] == "contract_override":
+            rotation_compensated.append(
+                {
+                    "ref": ref,
+                    "footprint": _short_footprint(eff_fp) or eff_fp,
+                    "raw_rot_deg": _rf(float(ent["raw_rot_deg"])),
+                    "offset_deg": _rf(off_deg),
+                    "final_rot_deg": _rf(final_rot),
+                    "rule": ent["rule"],
+                    "source": src,
+                    "confidence": ent["confidence"],
+                    "needs_3d_review": bool(ent["needs_3d_review"]),
+                }
+            )
+        if ent["needs_3d_review"]:
+            rotation_review_recommended_refs.append(ref)
+        if not ent["matched"]:
+            rotation_unverified_refs.append(ref)
+        rows.append([ref, f"{ent['x_mm']:.4f}mm", f"{ent['y_mm']:.4f}mm", ent["side"], _fmt_rot_deg(final_rot)])
 
     rotation_compensated.sort(key=lambda ent: _natural_ref_key(ent["ref"]))
     rotation_review_recommended_refs = sorted(set(rotation_review_recommended_refs), key=_natural_ref_key)
@@ -460,6 +498,10 @@ def generate_jlcpcb_cpl(
         writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
         writer.writerows(rows)
 
+    svg_path_str: str | None = None
+    if svg_out is not None and pcb_path is not None and pcb_path.is_file():
+        svg_path_str = str(render_cpl_orientation_svg(pcb_path, rotated_rows, cpl_findings, svg_out))
+
     cpl_meta: dict[str, Any] = {
         "path": str(out_csv),
         "rows": len(rows),
@@ -467,7 +509,15 @@ def generate_jlcpcb_cpl(
         "rotation_compensated": rotation_compensated,
         "rotation_review_recommended_refs": rotation_review_recommended_refs,
         "rotation_unverified_refs": rotation_unverified_refs,
-        "orientation_note": "Verify SMT component rotations (especially LQFP/QFN/DFN and polarized/connector parts) in JLCPCB 3D assembly preview before ordering.",
+        "cpl_orientation_svg": svg_path_str,
+        "cpl_audit": {
+            "override_count": override_cnt,
+            "rot_table_count": table_cnt,
+            "default_count": default_cnt,
+            "manual_review_count": len(cpl_findings),
+            "findings": cpl_findings,
+        },
+        "orientation_note": "Verify SMT component rotations (especially LQFP/QFN/DFN and polarized/connector parts) in cpl_orientation_check.svg and JLCPCB 3D assembly preview before ordering.",
     }
     if source == "pcb_ast":
         cpl_meta["y_axis_inverted"] = True
@@ -654,6 +704,7 @@ def build_fab_pack(
     pcb_path: Path,
     sch_path: Path | None = None,
     contract: dict[str, Any] | None = None,
+    strict_cpl: bool = False,
 ) -> dict[str, Any]:
     """Build lightweight DIY or JLCPCB manufacturing pack artifacts in `export_dir`."""
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -686,6 +737,8 @@ def build_fab_pack(
         pos_csv_path=export_dir / f"{stem}_cpl.csv",
         pcb_path=pcb_path,
         contract=contract,
+        strict_cpl=strict_cpl,
+        svg_out=export_dir / "cpl_orientation_check.svg",
     )
     return {
         "mode": mode,
@@ -699,6 +752,8 @@ def build_fab_pack(
         "rotation_compensated": cpl_info["rotation_compensated"],
         "rotation_review_recommended_refs": cpl_info["rotation_review_recommended_refs"],
         "rotation_unverified_refs": cpl_info["rotation_unverified_refs"],
+        "cpl_orientation_svg": cpl_info.get("cpl_orientation_svg"),
+        "cpl_audit": cpl_info.get("cpl_audit"),
     }
 
 

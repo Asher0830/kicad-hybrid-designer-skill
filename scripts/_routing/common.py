@@ -940,10 +940,27 @@ def load_pro_rules(pro_path: Path | None) -> dict[str, Any]:
             if isinstance(pat, str) and pat.strip() and isinstance(nc, str) and nc.strip():
                 patterns.append((pat.strip(), nc.strip()))
 
+    raw_khd = raw.get("kicad_hybrid_designer")
+    prw_raw = raw_khd.get("power_rail_widths") if isinstance(raw_khd, dict) else None
+    power_rail_widths: dict[str, dict[str, float]] = {}
+    if isinstance(prw_raw, dict):
+        for rname, rcfg in prw_raw.items():
+            if not isinstance(rname, str) or not rname.strip() or not isinstance(rcfg, dict):
+                continue
+            cleaned: dict[str, float] = {}
+            for k in ("current_a", "outer_oz", "inner_oz", "temp_rise_c", "outer_width_mm", "inner_width_mm"):
+                if k in rcfg and rcfg[k] is not None:
+                    ok, val = _is_finite_float(rcfg[k])
+                    if ok and val > 0.0:
+                        cleaned[k] = round(val, 4)
+            if cleaned:
+                power_rail_widths[rname.strip()] = cleaned
+
     return {
         "classes": classes,
         "netclass_assignments": dict(assignments),
         "netclass_patterns": patterns,
+        "power_rail_widths": power_rail_widths,
     }
 
 
@@ -958,7 +975,7 @@ class RoutingRules:
         contract: dict[str, Any] | None = None,
     ) -> None:
         self.dru_data = dru_data or {"rules": [], "disallowed_track_layers": set(), "edge_clearance_mm": None}
-        self.pro_data = pro_data or {"classes": {}, "netclass_assignments": {}, "netclass_patterns": []}
+        self.pro_data = pro_data or {"classes": {}, "netclass_assignments": {}, "netclass_patterns": [], "power_rail_widths": {}}
         self.contract = contract or {}
         self.disallowed_track_layers: set[str] = set(self.dru_data.get("disallowed_track_layers") or ())
 
@@ -978,6 +995,45 @@ class RoutingRules:
                 for nname in net_list:
                     if isinstance(nname, str) and nname.strip():
                         self._assignments[nname.strip()].add(nc_name)
+
+        self._power_rail_widths: dict[str, dict[str, float]] = {
+            k: dict(v) for k, v in (self.pro_data.get("power_rail_widths") or {}).items()
+            if isinstance(v, dict)
+        }
+        fab_cfg = self.contract.get("fab") if isinstance(self.contract.get("fab"), dict) else {}
+        if fab_cfg and (fab_cfg.get("rail_currents_a") or fab_cfg.get("power_current_a") is not None):
+            # Pure IPC-2221 fallback matching calc_impedance.compute_rail_power_widths (no calc_impedance import in _routing).
+            board_cfg = self.contract.get("board") if isinstance(self.contract.get("board"), dict) else {}
+            layers = int(board_cfg.get("layers") or 2)
+            ok_o, out_oz = _is_finite_float(fab_cfg.get("copper_oz", 1.0))
+            outer_oz = out_oz if (ok_o and out_oz > 0.0) else 1.0
+            raw_in_oz = fab_cfg.get("inner_copper_oz")
+            ok_i, in_oz = _is_finite_float(raw_in_oz) if raw_in_oz is not None else (False, 0.0)
+            inner_oz = in_oz if (ok_i and in_oz > 0.0) else (0.5 if layers >= 4 else outer_oz)
+            ok_dt, dt_v = _is_finite_float(fab_cfg.get("temp_rise_c", 20.0))
+            temp_rise_c = dt_v if (ok_dt and dt_v > 0.0) else 20.0
+            raw_rails = fab_cfg.get("rail_currents_a") if isinstance(fab_cfg.get("rail_currents_a"), dict) else {}
+            ok_g, g_cur = _is_finite_float(fab_cfg.get("power_current_a")) if fab_cfg.get("power_current_a") is not None else (False, 0.0)
+            pwr_names = {str(k).strip() for k in raw_rails.keys() if str(k).strip()}
+            for n in (self.contract.get("netclasses") or {}).get("POWER") or ():
+                if str(n or "").strip():
+                    pwr_names.add(str(n).strip())
+            for rname in pwr_names:
+                if rname in self._power_rail_widths:
+                    continue
+                ok_c, cur_a = _is_finite_float(raw_rails[rname]) if rname in raw_rails else (ok_g, g_cur)
+                if not ok_c or cur_a <= 0.0:
+                    continue
+                w_out = ((cur_a / (0.048 * (temp_rise_c**0.44))) ** (1.0 / 0.725)) / (outer_oz * 1.378) * 0.0254
+                w_in = ((cur_a / (0.024 * (temp_rise_c**0.44))) ** (1.0 / 0.725)) / (inner_oz * 1.378) * 0.0254
+                self._power_rail_widths[rname] = {
+                    "current_a": round(cur_a, 4),
+                    "outer_oz": round(outer_oz, 4),
+                    "inner_oz": round(inner_oz, 4),
+                    "temp_rise_c": round(temp_rise_c, 4),
+                    "outer_width_mm": round(w_out, 4),
+                    "inner_width_mm": round(w_in, 4),
+                }
 
         self._patterns: list[tuple[str, str]] = list(self.pro_data.get("netclass_patterns") or [])
         self._explicit_cls_cache: dict[str, frozenset[str]] = {}
@@ -1225,6 +1281,50 @@ class RoutingRules:
         if isinstance(layer, str) and layer.strip():
             return layer.strip()
         return "F.Cu"
+
+    def power_track_width_mm(self, net_name: str, layer: str, *, default: float = 0.35) -> float:
+        """Return layer-aware IPC-2221 target width (mm) for a power rail on outer or inner copper."""
+        base_tw = self.track_width_mm(net_name, default=default)
+        rcfg = self._power_rail_widths.get(net_name)
+        if not isinstance(rcfg, dict):
+            return base_tw
+        field = "inner_width_mm" if _IN_LAYER_RE.match(str(layer or "")) else "outer_width_mm"
+        val = rcfg.get(field)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+            return _rf(max(base_tw, float(val)))
+        return base_tw
+
+    def rail_current_a(self, net_name: str) -> float | None:
+        """Return declared DC current budget (A) for a power rail, or None."""
+        rcfg = self._power_rail_widths.get(net_name)
+        if isinstance(rcfg, dict):
+            val = rcfg.get("current_a")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+                return float(val)
+        fab = self.contract.get("fab") if isinstance(self.contract.get("fab"), dict) else {}
+        raw_rails = fab.get("rail_currents_a") if isinstance(fab.get("rail_currents_a"), dict) else {}
+        if net_name in raw_rails:
+            ok, v = _is_finite_float(raw_rails[net_name])
+            if ok and v > 0.0:
+                return float(v)
+        if "POWER" in {c.upper() for c in self.net_classes(net_name)} and fab.get("power_current_a") is not None:
+            ok, v = _is_finite_float(fab["power_current_a"])
+            if ok and v > 0.0:
+                return float(v)
+        return None
+
+    def power_temp_rise_c(self) -> float:
+        """Return allowable DC temperature rise (deg C) for power sizing/vias (default 20.0)."""
+        fab = self.contract.get("fab") if isinstance(self.contract.get("fab"), dict) else {}
+        if fab.get("temp_rise_c") is not None:
+            ok, v = _is_finite_float(fab["temp_rise_c"])
+            if ok and v > 0.0:
+                return float(v)
+        for rcfg in self._power_rail_widths.values():
+            val = rcfg.get("temp_rise_c")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+                return float(val)
+        return 20.0
 
 
 def point_to_segment_dist(

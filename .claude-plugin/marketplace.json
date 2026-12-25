@@ -1,0 +1,14 @@
+{
+  "name": "kicad-hybrid-designer-skill",
+  "owner": {
+    "name": "Asher0830"
+  },
+  "plugins": [
+    {
+      "name": "kicad-hybrid-designer",
+      "source": "./",
+      "description": "Zero-dependency Pure Python (stdlib only) closed-loop PCB engineering engine and Agent Skill for KiCad 8/9/10.",
+      "version": "0.7.1"
+    }
+  ]
+}
