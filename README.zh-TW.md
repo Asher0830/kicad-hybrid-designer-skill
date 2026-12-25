@@ -4,7 +4,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB.svg)](https://www.python.org/)
 [![KiCad 8 | 9 | 10](https://img.shields.io/badge/KiCad-8%20%7C%209%20%7C%2010-314CB0.svg)](https://www.kicad.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.4.3-green.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/version-v0.7.0-green.svg)](./CHANGELOG.md)
 
 [English README](./README.md) · [開發路線圖 (`ROADMAP.md`)](./ROADMAP.md) · [版本紀錄 (`CHANGELOG.md`)](./CHANGELOG.md) · [驗收基準](./docs/acceptance.md) · [Agent Skill (`SKILL.md`)](./SKILL.md) · [設計規則 (`references/`)](./references/)
 
@@ -16,8 +16,8 @@
 
 1. **單一規格來源與雙向增量 ECO**：支援從宣告式 `design.json`（Contract v2）搭配模組化子電路積木開板（**Scenario A**），或匯入既有 `.kicad_sch` 並執行唯讀保護驗證（`run_pipeline.py --preserve-sch` SHA-256 鎖定，**Scenario B**）。後續修改皆可透過純 AST 雙向 ECO 與 KiCad GUI 增量同步，不洗掉未鎖定擺件與既有合法銅線。
 2. **物理疊構阻抗計算與約束感知擺件**：內建微帶線 / CBCPWG 阻抗與 IPC-2152 載流線寬計算器以自動生成 `.kicad_dru` / `.kicad_pro` 規則；搭配決定性擺件最佳化引擎，支援連接器／螺絲孔鎖定、RF 禁區迴避、退耦電容就近吸附、呼吸間距控制與零重疊合法化。
-3. **多策略原生佈線與銅線幾何拋光**：針對 2–6 層板提供純 Python A\* 佈線器（支援細間距 QFN/LQFP 扇出與阻抗耦合差動對等長及回流縫合過孔），針對單面 DIY 板提供有序匯流排走廊佈線器與 THT 腹底穿線，並自動完成 45° 倒角修整；超高網路數舊版複雜板亦可視需要銜接 FreeRouting。
-4. **4 大自動化鐵律與靜態 SI/EMC 防呆**：強制透過即時 `kicad-cli` 與無頭 `pcbnew` 鋪銅重填（zone refill），同時滿足 `ERC = 0`、`100% 物理銅連通`（`DRC 未連線 = 0` 且 AST `incomplete_nets = 0`）、`DRC = 0` 與 `SI-001`..`SI-006` 靜態審計才放行輸出，失敗時並回傳精確座標層級的 `repair_suggestions`。
+3. **多策略原生佈線與銅線幾何拋光**：針對 2–6 層板提供純 Python A\* 佈線器（原生 ≤ 256 球腳 / `>= 0.80 mm` 間距 BGA dog-bone + 6 層以上 VIP 扇出、階梯形 courtyard 感知 QFN/LQFP 逃逸、兩階段差動對河道佈線與 45° U 型蛇形等長／回流縫合過孔，以及 `auto_island` 內層電源島自動切割），針對單面 DIY 板提供有序匯流排走廊佈線器與 THT 腹底穿線，並自動完成 45° 倒角修整；超高網路數舊版複雜板亦可視需要銜接 FreeRouting。
+4. **4 大自動化鐵律與靜態 SI/EMC/PI 防呆**：強制透過即時 `kicad-cli` 與無頭 `pcbnew` 鋪銅重填（zone refill），同時滿足 `ERC = 0`、`100% 物理銅連通`（`DRC 未連線 = 0` 且 AST `incomplete_nets = 0`）、`DRC = 0` 與 `SI-001`..`SI-006` + `PI-001` 靜態審計（含 6 點 RS-274X/Excellon Gerber 驗證與 `--export-review-bundle`）才放行輸出，失敗時並回傳精確座標層級的 `repair_suggestions`。
 5. **橫跨單面水洗 DIY 到 6 層 JLCPCB SMT（含視覺預覽）**：同一套管線即可涵蓋單面 DIY 水洗蝕刻包（1:1 鏡像 `etch_mirror_B_Cu.pdf`、鑽孔圖、跳線清單）至 2 / 4 / 6 層 JLCPCB SMT 與電源馬達 EMC 製造包（`gerbers_and_drill.zip`、LCSC BOM、Y 軸補償 CPL、3D STEP），並自動繪製正反面 PNG 與電路圖 SVG 預覽。
 
 > 通過腳本檢查不代表板子完全無誤或能直接量產—詳細驗收基準、實測邊界與失敗介入案例請參閱 [docs/acceptance.md](./docs/acceptance.md)。
@@ -32,7 +32,7 @@
 | :--- | :---: | :---: | :--- |
 | **Demo 1**<br>單面 DIY PWM 驅動板 | *—（單面僅 `B.Cu`）* | ![Demo 1 DIY 背面](./docs/images/demo1_diy_bottom.png) | 單面 `diy-water-wash`（`80 × 60 mm`，`21` 元件），零過孔 + 45° 倒角匯流排（[規格](./demo/demo1_diy_pwm_driver/design.json)） |
 | **Demo 2**<br>4 層 STM32 資料紀錄器 | ![Demo 2 4L 正面](./docs/images/demo2_4l_logger_top.png) | ![Demo 2 4L 背面](./docs/images/demo2_4l_logger_bottom.png) | 4 層 `jlc-4l-3313`（`95 × 70 mm`，`63` 元件），STM32F405 LQFP-64 + USB-C + CAN + RS-485（[規格](./demo/demo2_stm32_data_logger/design.json)） |
-| **Demo 3**<br>6 層 Artix-7 FPGA 載板 | ![Demo 3 6L 正面](./docs/images/demo3_6l_fpga_top.png) | ![Demo 3 6L 背面](./docs/images/demo3_6l_fpga_bottom.png) | 6 層 `jlc-6l-3313`（`90 × 70 mm`，`102` 元件），XC7A35T-FTG256 BGA + 多電源平面（[規格](./demo/demo3_artix7_fpga_carrier/design.json)） |
+| **Demo 3**<br>6 層 Artix-7 FPGA 載板 | ![Demo 3 6L 正面](./docs/images/demo3_6l_fpga_top.png) | ![Demo 3 6L 背面](./docs/images/demo3_6l_fpga_bottom.png) | 6 層 `jlc-6l-3313`（`90 × 70 mm`，`102` 元件），XC7A35T-FTG256 BGA（`0` 手寫路徑、原生 VIP + `auto_island`，[規格](./demo/demo3_artix7_fpga_carrier/design.json)） |
 
 <details>
 <summary>先前版本參考預覽圖（v0.4.1 回歸基準位於 tests/fixtures/）</summary>
@@ -94,14 +94,14 @@ cd kicad-hybrid-designer-skill
 | :--- | :--- | :--- |
 | [`demo/demo1_diy_pwm_driver/design.json`](./demo/demo1_diy_pwm_driver/design.json) | 單面 `diy-water-wash`（`80 × 60 mm`） | `21` 元件 PWM 風扇與 LED 驅動板，零過孔 `B.Cu` 走廊佈線 + 鎖定軌線 |
 | [`demo/demo2_stm32_data_logger/design.json`](./demo/demo2_stm32_data_logger/design.json) | 4 層 `jlcpcb-4l-highspeed`（`95 × 70 mm`） | `63` 元件工業級 STM32F405 LQFP-64 資料紀錄器（`45` 條網路、`3` 組鋪銅、內建 A\*） |
-| [`demo/demo3_artix7_fpga_carrier/design.json`](./demo/demo3_artix7_fpga_carrier/design.json) | 6 層 `jlcpcb-6l-highspeed`（`90 × 70 mm`） | `102` 元件 XC7A35T-FTG256 FPGA 載板（`51` 條網路、`5` 組鋪銅、`36` 條宣告式路徑含 `6` 條鎖定、以 `import_pkg_pinout.py` 生成分 Bank 多單元 `.kicad_sym`） |
+| [`demo/demo3_artix7_fpga_carrier/design.json`](./demo/demo3_artix7_fpga_carrier/design.json) | 6 層 `jlcpcb-6l-highspeed`（`90 × 70 mm`） | `102` 元件 XC7A35T-FTG256 FPGA 載板（`51` 條網路、**0 條手寫路徑**、原生 BGA VIP 扇出、兩階段 TMDS 河道佈線、`In3.Cu` `auto_island: true`、選配 `--sch-multipage`） |
 | [`demo/scenario_b_sample/sample_ldo_board.kicad_sch`](./demo/scenario_b_sample/sample_ldo_board.kicad_sch) | 2 層既有 `.kicad_sch`（`50 × 35 mm`） | 端到端 Scenario B 網表匯入與 `--preserve-sch` 唯讀建板範本 |
 | [`tests/fixtures/reference_4l_highspeed_eth.json`](./tests/fixtures/reference_4l_highspeed_eth.json) | 4 層 `jlcpcb-4l-highspeed`（`85 × 55 mm`） | `v0.4.1` 回歸基準：ESP32-S3 + W5500 + USB-C + Ethernet（`43` 元件、`3` 組差動對） |
 | [`tests/fixtures/reference_2l_blocks_demo.json`](./tests/fixtures/reference_2l_blocks_demo.json) | 2 層 `jlcpcb-2l`（`60 × 40 mm`） | `v0.4.1` 回歸基準：模組化 `includes`（`ldo_3v3_ams1117` + `i2c_pullups` 積木） |
 | [`tests/fixtures/reference_esp32_closed_loop.json`](./tests/fixtures/reference_esp32_closed_loop.json) | 單面 `diy-water-wash`（`100 × 65 mm`） | `v0.4.1` 回歸基準：單面 `B.Cu` 走廊佈線 + 1:1 鏡像蝕刻 PDF |
 | [`tests/fixtures/reference_esp32_diy.json`](./tests/fixtures/reference_esp32_diy.json) + [`run_comparison.py`](./demo/run_comparison.py) | 單面擺件基準對照（`120 × 85 mm`） | 可重現三方擺件比較（隨機 vs 人工 vs 最佳化引擎） |
 
-> *Demo 3 誠實說明：BGA 內圈逃逸走線（`36` 條宣告式 `routes`，其中 `6` 條為 `"locked": true`）與多軌電源島切割（`5` 組 `pours`）目前採 `design.json` 顯式宣告；原生 `<= 256`-ball BGA 扇出與 `auto_island` 自動島區規劃已排入 [`ROADMAP.md`](./ROADMAP.md)（`v0.7.0`）。*
+> *Demo 3（`v0.7.0`）：採用 **0 條手寫路徑** — BGA 扇出（`enable_vip: true`）、兩階段 TMDS 差動對河道佈線與 `In3.Cu` 多軌電源島切割（`+1V0`/`+1V8` `auto_island: true` 覆於 `+3V3` `background: true` 之上）皆由引擎自動合成；亦支援透過 `--sch-multipage` 產出 4 頁式階層電路圖。*
 
 #### Scenario A：從規格出發一鍵閉環建板（`design.json` → 製造包）
 
@@ -171,24 +171,25 @@ python ./scripts/run_pipeline.py \
 
 ---
 
-## 獨立 CLI 工具箱（13 支純 Python 腳本）
+## 獨立 CLI 工具箱（14 支純 Python 腳本）
 
 `scripts/` 下所有工具皆可於純 Python 標準函式庫獨立執行（`python ./scripts/<script>.py --help`）：
 
 | 腳本 | 角色定位 | 核心能力 |
 | :--- | :--- | :--- |
-| `run_pipeline.py` | 端到端閉環總控管線 | 深度前置檢核、首次建板／ECO、擺件、佈線、鋪銅重填、4 大鐵律、`--preserve-sch` 與製造包／預覽圖 |
+| `run_pipeline.py` | 端到端閉環總控管線 | 深度前置檢核、首次建板／ECO、SHA-256 擺件快取（`--resume-from`/`--no-cache`）、佈線、`auto_island`、鋪銅重填、4 大鐵律、`--preserve-sch`、`--sch-multipage`、`--export-review-bundle` 與製造包／預覽圖 |
 | `import_schematic.py` | Scenario B 電路圖匯入器 | 解析 `.kicad_sch`（經 `kicad-cli` 或 `--net`）轉為 Contract v2（`source_of_truth: "schematic"`） |
-| `import_pkg_pinout.py` | FPGA 封裝腳位匯入器 | 解析 AMD/Xilinx `*pkg.txt` 腳位表，自動生成分 Bank 多單元 `.kicad_sym` 符號庫 |
-| `scaffold_kicad.py` | 規格驗證與 KiCad 建構器 | `--validate --deep` 腳位與新手子電路防呆、`--search-lib` 模糊搜尋庫元件、產生 `.kicad_sch`/`.kicad_pcb` |
-| `calc_impedance.py` | 閉式阻抗與設計規則產生器 | 微帶線 / CBCPWG 計算（`jlc-2l`、`jlc-4l-3313`、`jlc-6l-3313`）、IPC-2152 載流線寬、輸出 `.kicad_dru`/`.kicad_pro` |
-| `optimize_placement.py` | 約束感知擺件引擎 | 力導引 + 模擬退火／基因演算法，含禁區迴避、呼吸間距與 0 重疊合法化 |
-| `route_astar.py` | **內建多層板與細間距 A\* 佈線器** | 細間距 QFN/LQFP 扇出、阻抗匹配耦合差動對等長與回流過孔、PathFinder 拆線重繞 |
+| `import_pkg_pinout.py` | FPGA 封裝腳位匯入器 | 解析 AMD/Xilinx `*pkg.txt` 腳位表，生成分 Bank 多單元 `.kicad_sym` 與 `--emit-contract-stub` |
+| `scaffold_kicad.py` | 規格驗證與 KiCad 建構器 | `--validate --deep`（`VAL-ROUTE-001`、`VAL-POUR-002`、`VAL-MECH-002`）、`--search-lib`、單頁／多頁 `.kicad_sch`（`--sch-multipage`）與 `.kicad_pcb` |
+| `calc_impedance.py` | 閉式阻抗與設計規則產生器 | 微帶線 / CBCPWG 計算（`jlc-2l`、`jlc-4l-{3313,2116}`、`jlc-6l-{3313,2116,7628}`、自訂 `resources/stackups/*.json`）、12 類 SSOT、IPC-2152、輸出每對獨立 `.kicad_dru`/`.kicad_pro` |
+| `optimize_placement.py` | 約束感知擺件引擎 | 力導引 + 模擬退火／基因演算法（含早停機制）、禁區迴避、呼吸間距與 0 重疊合法化 |
+| `route_astar.py` | **內建多層板與細間距 A\* 佈線器** | 原生 ≤ 256 球腳（`>= 0.80 mm`）BGA dog-bone + 6 層以上 VIP、階梯形 courtyard 感知 QFN/LQFP 逃逸、兩階段差動對河道佈線 + U 型蛇形等長、PathFinder 拆線重繞 |
 | `route_corridor.py` | 有序匯流排走廊佈線器 | 多軌平行匯流排求解，支援 `free_bridge_refs` THT 腹底穿線與單面跳線規劃 |
 | `polish_routes.py` | 銅線幾何拋光器 | 將正交 90°／銳角轉折修整為 45° 倒角、合併共線線段並檢核焊盤間距 |
 | `route_freerouting.py` | 選配 Specctra / FreeRouting 包裝器 | `.kicad_pcb` ↔ Specctra `.dsn`/`.ses` 轉換並保護鎖定銅線（需自備 JAR + Java 25+） |
-| `sync_eco.py` | 雙向 AST ECO 同步引擎 | 純 S-expression 差異比對，支援 `forward`（規格→PCB）與 `reverse`（KiCad GUI→規格） |
-| `audit_si_emc.py` | 靜態 SI / EMC 與幾何稽核器 | 執行 `SI-001`..`SI-006` 掃描、產出 JSON/Markdown 報告，支援具理由之規則／網路 `--waive` |
+| `sync_eco.py` | 雙向 AST ECO 同步引擎 | 純 S-expression 差異比對，支援 `forward`（規格→PCB）與 `reverse`（KiCad GUI→規格）（相容 KiCad 8/9/10） |
+| `audit_si_emc.py` | 靜態 SI / EMC / PI 稽核器 | 執行 `SI-001`..`SI-006` + `PI-001` 掃描、產出 JSON/Markdown 報告，支援具理由之規則／網路 `--waive` |
+| `validate_gerbers.py` | 純 Python Gerber/Excellon 驗證器 | 6 點 RS-274X + Excellon `.drl` 檢核（支援 `%AM`、`G36`/`G37`、`G85` 長孔、目錄／`fab_pack`／`.zip`、`--json`） |
 | `kicad_gate.py` | 即時 KiCad ERC/DRC 與出圖閘門 | 執行 `kicad-cli` ERC、DRC、STEP、SVG/PDF、BOM/CPL、鑽孔圖（`--generate-map`）與 DIY 單面防呆 |
 
 ### 常用 CLI 指令範例
@@ -214,8 +215,9 @@ python ./scripts/calc_impedance.py --stackup jlc-4l-3313 --mode microstrip --z0 
 python ./scripts/optimize_placement.py --pcb ./board.kicad_pcb --mode zero-jumper --lock J_PWR,J_USB --seed 42 --out-pcb ./board.placed.kicad_pcb
 python ./scripts/sync_eco.py --direction reverse --spec ./design.json --pcb ./board.kicad_pcb
 
-# 6. 獨立執行 SI/EMC 審計與即時 KiCad 閘門出圖
-python ./scripts/audit_si_emc.py --pcb ./board.kicad_pcb --pro ./board.kicad_pro --waive ./waivers.json --json-out ./si_report.json
+# 6. 獨立執行 SI/EMC/PI 審計、Gerber 驗證與即時 KiCad 閘門出圖
+python ./scripts/audit_si_emc.py --pcb ./board.kicad_pcb --pro ./board.kicad_pro --waive ./waivers.json --out-json ./si_report.json
+python ./scripts/validate_gerbers.py ./fab_out/gerbers_and_drill.zip --expected-layers 4 --expected-size 95x70 --json
 python ./scripts/kicad_gate.py --sch ./board.kicad_sch --pcb ./board.kicad_pcb --mode jlcpcb-4l-highspeed --fab-pack ./fab_out
 
 # 7. 將 AMD/Xilinx *pkg.txt 腳位表轉為分 Bank 多單元 .kicad_sym 符號庫
@@ -224,7 +226,7 @@ python ./scripts/import_pkg_pinout.py --pkg ./demo/demo3_artix7_fpga_carrier/xc7
 
 </details>
 
-### 靜態 SI / EMC 審計規則（`audit_si_emc.py`）
+### 靜態 SI / EMC / PI 審計規則（`audit_si_emc.py`）
 
 | 規則 ID | 檢查項目 | 攔截對象 |
 | :--- | :--- | :--- |
@@ -234,36 +236,38 @@ python ./scripts/import_pkg_pinout.py --pkg ./demo/demo3_artix7_fpga_carrier/xc7
 | `SI-004` | 退耦電容距離 | IC 電源腳周邊退耦電容距離過遠（`> 12 mm` 發出警告） |
 | `SI-005` | 禁區入侵 | 銅線、過孔或零件本體侵入 `RF_ANT`／機構禁區多邊形 |
 | `SI-006` | 參考平面連續性 | 高速訊號跨越參考平面裂縫或錯誤鄰近層（含 6 層 `JLC06161H-3313` 檢核） |
+| `PI-001` | 電源銅皮頸縮／直流電流密度 | 電源走線頸縮、鋪銅連接頸部（考慮多並聯橋寬度）或偏高直流電流密度（警告／資訊層級） |
 
 ---
 
 ## 實測效能與基準數據
 
-### 1. 三階官方代表性範例實測數據（`v0.4.3`，原生走廊／純內建 A\*）
+### 1. 三階官方代表性範例實測數據（`v0.7.0`，原生走廊／純內建 A\* + BGA VIP + `auto_island`）
 
-於 **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`** 環境以 `run_pipeline.py --skip-preview` 進行端到端實測（零外部 Java / FreeRouting 與 MCP 依賴）：
+於 **Windows 11 / Python 3.14 / KiCad 10.0.8 `kicad-cli` + 無頭 `pcbnew`** 環境以 `run_pipeline.py --no-cache` 進行端到端實測（零外部 Java / FreeRouting 與 MCP 依賴）：
 
 | 官方範例 | 層別疊構 / 尺寸 | 元件 / 網路 | 總耗時 | 線段 / 過孔 | 4 大鐵律（`ERC/未連/DRC/SI`）與實測明細 |
 | :--- | :--- | :---: | ---: | :---: | :--- |
-| [`demo1_diy_pwm_driver`](./demo/demo1_diy_pwm_driver/design.json) | 單面 `diy-water-wash`（`80 × 60 mm`） | `21 / 14` | **`14.5 s`** | `109 / 0` | **`0/0/0/0`**、`validate_deep (0, 0)`、`net 0` 銅線 `(0, 0)` |
-| [`demo2_stm32_data_logger`](./demo/demo2_stm32_data_logger/design.json) | 4 層 `jlcpcb-4l-highspeed`（`95 × 70 mm`） | `63 / 45` | **`153.6 s`** | `560 / 140` | **`0/0/0/0`**、`4` 組差動對（`CAN1 0.001 mm`、`CAN2/RS485/USB_D 0.000 mm`）、`validate_deep (0, 0)`、`net 0` `(0, 0)` |
-| [`demo3_artix7_fpga_carrier`](./demo/demo3_artix7_fpga_carrier/design.json) | 6 層 `jlcpcb-6l-highspeed`（`90 × 70 mm`） | `102 / 51` | **`630.5 s`** | `1,680 / 414` | **`0/0/0/0`**、`5` 組差動對（`4× TMDS + USB_D` 皆 `0.000 mm`）、`validate_deep (0, 0)`、`net 0` `(0, 0)` |
+| [`demo1_diy_pwm_driver`](./demo/demo1_diy_pwm_driver/design.json) | 單面 `diy-water-wash`（`80 × 60 mm`） | `21 / 14` | **`7.234 s`** | `96 / 0` | **`0/0/0/(0, 0)`**、`validate_deep (0, 0)`、`PI-001=0` |
+| [`demo2_stm32_data_logger`](./demo/demo2_stm32_data_logger/design.json) | 4 層 `jlcpcb-4l-highspeed`（`95 × 70 mm`） | `63 / 45` | **`30.709 s`** | `506 / 132` | **`0/0/0/(0, 0)`**、`4` 組差動對（`skew=0`）、**`PI-001=0`**（由 `8` 降至 `0`） |
+| [`demo3_artix7_fpga_carrier`](./demo/demo3_artix7_fpga_carrier/design.json) | 6 層 `jlcpcb-6l-highspeed`（`90 × 70 mm`） | `102 / 51` | **`85.529 s`** | `1,078 / 327` | **`0/0/0/(0, 15*)`**、**`0` 條手寫路徑**、`bga_fanout` + TMDS 河道佈線（`skew=0`）+ `auto_island`、**`PI-001=15`**（由 `74` 降至 `15`） |
+| `demo3`（`--sch-multipage --skip-preview`） | 6 層 `jlcpcb-6l-highspeed`（`90 × 70 mm`） | `102 / 51` | **`81.798 s`** | `1,071 / 321` | **`0/0/0/(0, 11*)`**、`4` 份階層式 `.kicad_sch`、`ERC=0`、**`PI-001=11`**（由 `77` 降至 `11`） |
 
-> *註：`未連` 同時檢核 `drc_unconnected == 0` 與 `ast_incomplete == 0`；`validate_deep (0, 0)` 代表 0 errors、0 warnings；`net 0` 銅線 `(0, 0)` 代表無孤兒無網段線段／過孔。Demo 3 另於 `design.json` 顯式宣告 `36` 條 BGA 內圈逃逸路徑（含 `6` 條鎖定）與 `5` 組多軌電源島鋪銅。*
+> *註：`未連` 同時檢核 `drc_unconnected == 0` 與 `ast_incomplete == 0`；`validate_deep (0, 0)` 代表 0 errors、0 warnings；`SI` 為 `(未豁免 errors, 未豁免 warnings)`。標註 `*` 者為 Demo 3 經 `fab.rail_currents_a` 分軌電流預算與 `scripts/_pipeline/power_integrity.py` 物理降噪（排除鋪銅內部重疊線段、內層短逃逸過孔 stub、多 tie 平面單一 tie 局部分支與微小碎塊銅皮、雙平面並聯分流與主動／長幹線判定）後保留的真實 `PI-001` 提醒（`0` 筆 `SI-001`/`SI-002`/`SI-003` 錯誤）。Gerber 匯出未更動（先前以 `--export-fab-pack` 透過 `validate_gerbers.py` 驗證通過、`0` 重複鑽孔）。Demo 3 總耗時已由 `v0.4.3` 的 `630.5 s` 降至 `85.5 s`（佈線 `19.1 s`、鋪銅重填 `52.2 s`）。*
 
 ### 2. 4 層高速嵌入式參考板（[`tests/fixtures/reference_4l_highspeed_eth.json`](./tests/fixtures/reference_4l_highspeed_eth.json)，純內建 A\*）
 
-於 **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`** 環境實測 **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4 層板（`43` 顆元件、`0.50 mm` 細間距 QFN/LQFP、`3` 組阻抗差動對），全程使用 **內建純 Python A\***（`--routing-strategy astar`，零 Java、零外部 MCP）：
+於 **Windows 11 / Python 3.14 / KiCad 10.0.8 `kicad-cli`** 環境實測 **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4 層板（`43` 顆元件、`0.50 mm` 細間距 QFN/LQFP、`3` 組阻抗差動對），全程使用 **內建純 Python A\***（`--routing-strategy astar`，零 Java、零外部 MCP）：
 
 | 指標 | 實測結果（內建 A\*） | 通過門檻 |
 | :--- | :--- | :--- |
-| **端到端閉環總耗時** | **`61.6 s`** | 4 大自動化鐵律閘門 |
+| **端到端閉環總耗時** | **`66.389 s`**（佈線 `55.4 s`、預覽 `3.3 s`、`--no-cache`） | 4 大自動化鐵律閘門 |
 | **鐵律 #1（`ERC`）** | **`0` errors** | `0` |
 | **鐵律 #2（`100% 連通`）** | **`0` DRC 未連線 / `0` AST 斷線 / `0` 短路** | `0 / 0 / 0` |
-| **鐵律 #3（`DRC`）** | **`0` errors**（對照 `high_speed_4layer.kicad_dru`） | `0` |
-| **鐵律 #4（`SI/EMC`）** | **`0` errors, `0` warnings** | `0` 未豁免錯誤 |
-| **差動對偏斜與異層佈線** | `ETH_RX` `0.258 mm`、`ETH_TX` `0.165 mm`、`USB_D` `0.000 mm`（`B.Cu` + `9` 顆 GND 回流孔） | `<= 1.5 mm` / `<= 1.0 mm` |
-| **佈線統計** | `399` 條線段、`109` 顆過孔 | 100% 通過 DRC |
+| **鐵律 #3（`DRC`）** | **`0` errors**（對照 `high_speed_4layer.kicad_dru` 每對獨立 skew 規則） | `0` |
+| **鐵律 #4（`SI/EMC/PI`）** | **`0` errors, `2` warnings**（`2` 筆 `SI-003` 回流孔警告、**`0` 筆 `PI-001` 警告**，由 `4` warn / `32` info 降為 `0`） | `0` 未豁免錯誤 |
+| **差動對偏斜與補救逃逸** | `ETH_RX` `0.020 mm`、`ETH_TX` `0.050 mm`、`USB_D` `0.020 mm`；`residual_2via=['ETH_RX_CM']` | `<= 1.5 mm` / `<= 1.0 mm` |
+| **佈線統計與 Gerber 驗證** | `436` 條線段、`121` 顆過孔；Gerber `passed=True`（`159` 孔、`0` 重複） | 100% 通過 DRC |
 
 ### 3. 單面水洗 DIY 三方擺件對照（`demo/run_comparison.py`）
 
@@ -287,7 +291,7 @@ python ./scripts/import_pkg_pinout.py --pkg ./demo/demo3_artix7_fpga_carrier/xc7
 
 ## 適用邊界、防呆限制與選配元件
 
-- **明確超出範圍**：SPICE 電路模擬、`> 6 GHz` 全波 3D 電磁場求解、自動化大型 BGA / FPGA（`> 256` 球腳）/ HDI 微盲埋孔 / DDR4 / PCIe 扇出（僅支援對既有 `.kicad_pcb` 靜態稽核）、拼板或軟硬結合板 3D 彎折包絡（拼板請使用 KiKit / KiBot），以及**除 AMD/Xilinx `*pkg.txt` 可透過 `import_pkg_pinout.py` 生成分 Bank 多單元 `.kicad_sym` 外，不支援任意 IC 從零自動生成多單元符號**（既有其他多單元電路圖請走 Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`）。
+- **明確超出範圍**：SPICE 電路模擬、`> 6 GHz` 全波 3D 電磁場求解、超大型或極細間距 BGA（`> 256` 球腳或 `< 0.80 mm` 間距）／HDI 微盲埋孔／DDR3-DDR4-PCIe byte-lane 等長調諧（原生 BGA 扇出支援 ≤ 256 球腳 `>= 0.80 mm` 間距與 6 層以上 VIP；DDR3 byte-lane 等長順延至 `v0.7.1`；其餘僅支援對既有 `.kicad_pcb` 靜態稽核）、拼板或軟硬結合板 3D 彎折包絡（拼板請使用 KiKit / KiBot），以及**除 AMD/Xilinx `*pkg.txt` 可透過 `import_pkg_pinout.py` 生成分 Bank 多單元 `.kicad_sym` 外，不支援任意 IC 從零自動生成多單元符號**（既有其他多單元電路圖請走 Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`）。
 - **通用方框備援符號 ERC 邊界**：若執行環境缺乏本機 KiCad `.kicad_sym` 符號庫（`--no-kicad-lib` 或無 KiCad 的 CI 環境），備援方框腳位會以 `passive` 定義，因此 `kicad-cli sch erc` 無法抓出該元件的未驅動電源或輸出衝突。
 - **JLCPCB SMT 貼片方向覆核**：送單前請務必於 JLCPCB 3D 貼片預覽頁面確認元件零度旋轉方向（可於 `design.json` 以 `jlcpcb_rot_offset` 微調角度）。
 - **選配外部 FreeRouting 附加元件**：2–6 層板預設由零 Java 的內建 A\* 引擎直接完成。僅當低速網路數多且流程報告主動發出 `freerouting_advisory`（低速網路 `>= 80` 條，或內建 A\* 後仍剩 `>= 5` 條低速未連線）時，方可視需求安裝 **Java 25+** 與獨立 `freerouting-executable.jar`（`>= 2.1`，因 FreeRouting 採 GPLv3 而本專案採 MIT 授權故不隨附打包）以啟用 `--routing-strategy hybrid`。

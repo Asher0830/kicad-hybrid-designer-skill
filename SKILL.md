@@ -17,7 +17,7 @@ A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining *
 
 - **Circuit simulation / SPICE analysis** (transient waveforms, Bode plots, analog bias design) — use a circuit simulator or analog design skill first.
 - **Full-wave 3D EM / > 6 GHz RF & microwave cavities** — `calc_impedance.py` uses closed-form microstrip/CBCPWG approximations, not a 3D field solver.
-- **Very large BGA (> 256-ball) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; native BGA fan-out (`dog-bone` + 6L+ VIP via `routing.astar.enable_vip`) supports packages up to **256 balls (`>= 0.65 mm` pitch)**. Use KiCad GUI or commercial EDA for > 256-ball BGAs, microvia/HDI fan-out, and tight matched-group DDR3/DDR4/PCIe byte-lane tuning (`v0.7.1`). Best suited for 2–6 layer embedded/IoT/FPGA carrier boards with fine-pitch QFNs/LQFPs, ≤ 256-ball BGAs, and high-speed interfaces (USB 2.0, 100M/1G Ethernet, HDMI/TMDS, CAN-FD, LVDS, SPI, RF 50 Ω).
+- **Very large BGA (> 256-ball) & HDI/DDR4/PCIe auto-design** — audit existing `.kicad_pcb` files only; native BGA fan-out (`dog-bone` + 6L+ VIP via `routing.astar.enable_vip`) supports packages up to **256 balls (`>= 0.80 mm` pitch)**. Use KiCad GUI or commercial EDA for > 256-ball / `< 0.80 mm` pitch BGAs, microvia/HDI fan-out, and tight matched-group DDR3/DDR4/PCIe byte-lane tuning (`v0.7.1`). Best suited for 2–6 layer embedded/IoT/FPGA carrier boards with fine-pitch QFNs/LQFPs, ≤ 256-ball BGAs, and high-speed interfaces (USB 2.0, 100M/1G Ethernet, HDMI/TMDS, CAN-FD, LVDS, SPI, RF 50 Ω).
 - **Panelization or rigid-flex 3D mechanical bend envelopes** — use KiKit/KiBot for panelization; placement heuristics assume planar rigid PCBs.
 
 ## Built-In Pure Python Capabilities Matrix

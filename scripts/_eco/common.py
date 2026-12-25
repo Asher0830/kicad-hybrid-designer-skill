@@ -360,14 +360,18 @@ def extract_pcb_pours(root: list, nets: dict[int, str]) -> list[tuple[int, dict[
 
         net_sub = find_sub(item, "net")
         net_id = 0
+        raw_net_str = ""
         if net_sub and len(net_sub) >= 2:
             try:
                 net_id = int(net_sub[1])
             except (TypeError, ValueError):
                 net_id = 0
+                raw_net_str = str(net_sub[1]).strip()
         net_name_sub = find_sub(item, "net_name")
         if net_name_sub and len(net_name_sub) >= 2:
             net_name = str(net_name_sub[1])
+        elif raw_net_str:
+            net_name = raw_net_str
         else:
             net_name = nets.get(net_id, "")
 

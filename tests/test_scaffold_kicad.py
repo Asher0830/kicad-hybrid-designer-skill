@@ -968,5 +968,49 @@ class TestTier5AdversarialScaffold(unittest.TestCase):
                 self.assertEqual(non_lib_violations, [], msg=f"DRC violations: {drc_data}")
 
 
+class TestKiCad10Regressions(unittest.TestCase):
+    def test_version_sort_key_orders_kicad10_before_9_and_7(self) -> None:
+        from _kicad_env import _version_sort_key
+
+        paths = [
+            r"C:\Program Files\KiCad\7.0\share\kicad\footprints",
+            r"C:\Program Files\KiCad\9.0\share\kicad\footprints",
+            r"C:\Program Files\KiCad\10.0\share\kicad\footprints",
+            r"C:\Program Files\KiCad\10.1\share\kicad\footprints",
+        ]
+        ordered = sorted(paths, key=_version_sort_key, reverse=True)
+        self.assertEqual(
+            ordered,
+            [
+                r"C:\Program Files\KiCad\10.1\share\kicad\footprints",
+                r"C:\Program Files\KiCad\10.0\share\kicad\footprints",
+                r"C:\Program Files\KiCad\9.0\share\kicad\footprints",
+                r"C:\Program Files\KiCad\7.0\share\kicad\footprints",
+            ],
+        )
+
+    def test_board_router_filters_non_copper_paste_only_subpads(self) -> None:
+        from _routing.astar import BoardRouter
+        from _routing.common import RoutingRules
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "GND")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Package_DFN_QFN:QFN-4" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1") (property "Value" "IC")\n'
+            '    (pad "5" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu" "F.Mask") (net 1 "GND"))\n'
+            '    (pad "5" smd roundrect (at -0.7 -0.7) (size 1.0 1.0) (layers "F.Paste") (roundrect_rratio 0.25))\n'
+            '  )\n'
+            ')\n'
+        )
+        root = _sexp.parse_sexp(pcb_text)
+        router = BoardRouter(root, RoutingRules(), grid_mm=0.25, allow_vias=True)
+        u1_pads = [p for p in router.pads if p.get("ref") == "U1"]
+        self.assertEqual(len(u1_pads), 1)
+        self.assertIn("F.Cu", u1_pads[0]["layers"])
+
+
 if __name__ == "__main__":
     unittest.main()

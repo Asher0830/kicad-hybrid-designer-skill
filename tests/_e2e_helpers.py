@@ -562,6 +562,8 @@ def _route_board_nets(
                     found = cur
                     break
                 for dx, dy in dirs:
+                    if pdir != (0, 0) and (pdir[0] * dx + pdir[1] * dy) < 0:
+                        continue
                     nx_, ny_ = cx + dx, cy + dy
                     is_goal = (nx_, ny_) == (ex, ey) and cl in goal_ls
                     if not is_goal and not cell_ok(nx_, ny_, cl, nid, rw, clr_try):
@@ -625,6 +627,26 @@ def _route_board_nets(
         else:
             segs_out.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4), layers[start[2]], nid, rw])
         segs_out = chamfer_net(segs_out, nid)
+        dh_changed = True
+        while dh_changed and len(segs_out) >= 2:
+            dh_changed = False
+            for dh_i in range(len(segs_out) - 1):
+                sa, sb = segs_out[dh_i], segs_out[dh_i + 1]
+                if sa[4] != sb[4] or sa[5] != sb[5]:
+                    continue
+                if (round(sa[2] * 100), round(sa[3] * 100)) != (round(sb[0] * 100), round(sb[1] * 100)):
+                    continue
+                v1x, v1y = sa[0] - sa[2], sa[1] - sa[3]
+                v2x, v2y = sb[2] - sb[0], sb[3] - sb[1]
+                l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                if l1 < 1e-4 or l2 < 1e-4:
+                    continue
+                ang = math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))))
+                if ang < 88.0:
+                    sa[2], sa[3] = sb[2], sb[3]
+                    segs_out.pop(dh_i + 1)
+                    dh_changed = True
+                    break
         for s in segs_out:
             mark_seg(s[0], s[1], s[2], s[3], lay_idx[s[4]], nid, rw)
         used_segs.extend(segs_out)
@@ -1020,6 +1042,93 @@ def _route_board_nets(
                                 used_segs.append([px_, py_, qx_, qy_, lay, nid, s1[6]])
                                 fixed_any = True
                                 break
+                    if not fixed_any and ang < 85.0:
+                        if l1 < l2:
+                            i1, e1, vx1, vy1, l1, i2, e2, vx2, vy2, l2 = i2, e2, vx2, vy2, l2, i1, e1, vx1, vy1, l1
+                        s1, s2 = used_segs[i1], used_segs[i2]
+                        cx, cy = (s1[0], s1[1]) if e1 == 0 else (s1[2], s1[3])
+                        # Micro-jog collapse: absorb short (<= 0.40 mm) hop to unprotected deg-2 vertex
+                        mj_repaired = False
+                        for s_can, e_can, l_can in ((s2, e2, l2), (s1, e1, l1)):
+                            if l_can > 0.40:
+                                continue
+                            qx_m = s_can[2] if e_can == 0 else s_can[0]
+                            qy_m = s_can[3] if e_can == 0 else s_can[1]
+                            p_q = (round(qx_m * 100), round(qy_m * 100))
+                            if p_q in protected_centers:
+                                continue
+                            kq = (nid, lay, p_q[0], p_q[1])
+                            q_inc = adj.get(kq, ())
+                            if len(q_inc) != 2:
+                                continue
+                            i_nxt, e_nxt, _, _ = q_inc[1] if used_segs[q_inc[0][0]] is s_can else q_inc[0]
+                            s_nxt = used_segs[i_nxt]
+                            if s_nxt is s_can:
+                                continue
+                            rx_m = s_nxt[2] if e_nxt == 0 else s_nxt[0]
+                            ry_m = s_nxt[3] if e_nxt == 0 else s_nxt[1]
+                            if math.hypot(rx_m - cx, ry_m - cy) < 0.06:
+                                continue
+                            # Check angles at (cx, cy)
+                            nv_c = (rx_m - cx, ry_m - cy)
+                            c_vecs = [nv_c]
+                            ok_mj = True
+                            for i_o, e_o, _, _ in inc:
+                                so = used_segs[i_o]
+                                if so is s_can:
+                                    continue
+                                ox_o = so[2] if e_o == 0 else so[0]
+                                oy_o = so[3] if e_o == 0 else so[1]
+                                ov = (ox_o - cx, oy_o - cy)
+                                if math.hypot(*ov) < 1e-6:
+                                    ok_mj = False
+                                    break
+                                c_vecs.append(ov)
+                            if ok_mj:
+                                for va_i in range(len(c_vecs)):
+                                    for vb_i in range(va_i + 1, len(c_vecs)):
+                                        ax_v, ay_v = c_vecs[va_i]
+                                        bx_v, by_v = c_vecs[vb_i]
+                                        ca = (ax_v * bx_v + ay_v * by_v) / (math.hypot(ax_v, ay_v) * math.hypot(bx_v, by_v))
+                                        if math.degrees(math.acos(max(-1.0, min(1.0, ca)))) < 86.0:
+                                            ok_mj = False
+                                            break
+                                    if not ok_mj:
+                                        break
+                            # Check angles at (rx_m, ry_m)
+                            if ok_mj:
+                                kr = (nid, lay, round(rx_m * 100), round(ry_m * 100))
+                                r_vecs = [(cx - rx_m, cy - ry_m)]
+                                for i_r, e_r, _, _ in adj.get(kr, ()):
+                                    sr = used_segs[i_r]
+                                    if sr is s_nxt:
+                                        continue
+                                    ox_r = sr[2] if e_r == 0 else sr[0]
+                                    oy_r = sr[3] if e_r == 0 else sr[1]
+                                    ov = (ox_r - rx_m, oy_r - ry_m)
+                                    if math.hypot(*ov) < 1e-6:
+                                        ok_mj = False
+                                        break
+                                    r_vecs.append(ov)
+                                if ok_mj:
+                                    for va_i in range(len(r_vecs)):
+                                        for vb_i in range(va_i + 1, len(r_vecs)):
+                                            ax_v, ay_v = r_vecs[va_i]
+                                            bx_v, by_v = r_vecs[vb_i]
+                                            ca = (ax_v * bx_v + ay_v * by_v) / (math.hypot(ax_v, ay_v) * math.hypot(bx_v, by_v))
+                                            if math.degrees(math.acos(max(-1.0, min(1.0, ca)))) < 86.0:
+                                                ok_mj = False
+                                                break
+                                        if not ok_mj:
+                                            break
+                            if ok_mj:
+                                s_nxt[0], s_nxt[1], s_nxt[2], s_nxt[3] = cx, cy, rx_m, ry_m
+                                used_segs.remove(s_can)
+                                fixed_any = True
+                                mj_repaired = True
+                                break
+                        if mj_repaired:
+                            break
                     if not fixed_any and (_px, _py) not in protected_centers and ang < 85.0:
                         if l1 < l2:
                             i1, e1, vx1, vy1, l1, i2, e2, vx2, vy2, l2 = i2, e2, vx2, vy2, l2, i1, e1, vx1, vy1, l1

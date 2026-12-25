@@ -331,7 +331,9 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
 
             crtyd_xs: list[float] = []
             crtyd_ys: list[float] = []
-            for g_tag in ("fp_rect", "fp_line", "fp_poly"):
+            crtyd_polys: list[list[tuple[float, float]]] = []
+            crtyd_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            for g_tag in ("fp_rect", "fp_line", "fp_poly", "fp_circle"):
                 for g_node in find_all_sub(item, g_tag):
                     g_layer_sub = find_sub(g_node, "layer")
                     g_layer = str(g_layer_sub[1]) if g_layer_sub and len(g_layer_sub) >= 2 else ""
@@ -346,13 +348,61 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
                                 g_pts = [(s_xy[0], s_xy[1]), (e_xy[0], s_xy[1]), (e_xy[0], e_xy[1]), (s_xy[0], e_xy[1])]
                             else:
                                 g_pts = [s_xy, e_xy]
+                    elif g_tag == "fp_circle":
+                        c_xy = parse_xy(find_sub(g_node, "center"))
+                        e_xy = parse_xy(find_sub(g_node, "end"))
+                        if c_xy and e_xy:
+                            rad = math.hypot(e_xy[0] - c_xy[0], e_xy[1] - c_xy[1])
+                            if rad > 1e-6:
+                                g_pts = [
+                                    (c_xy[0] + rad * math.cos(2.0 * math.pi * k / 16.0),
+                                     c_xy[1] + rad * math.sin(2.0 * math.pi * k / 16.0))
+                                    for k in range(16)
+                                ]
                     else:
                         g_pts = _extract_poly_pts(find_sub(g_node, "pts"), max_sagitta_mm=0.05)
-                    for lx_g, ly_g in g_pts:
-                        wx_g, wy_g = local_to_board_xy(lx_g, ly_g, fx, fy, fp_rot)
+                    if not g_pts:
+                        continue
+                    w_pts = [local_to_board_xy(lx_g, ly_g, fx, fy, fp_rot) for lx_g, ly_g in g_pts]
+                    for wx_g, wy_g in w_pts:
                         crtyd_xs.append(wx_g)
                         crtyd_ys.append(wy_g)
-            if crtyd_xs and crtyd_ys:
+                    if g_tag == "fp_line" and len(w_pts) == 2:
+                        crtyd_lines.append((w_pts[0], w_pts[1]))
+                    elif len(w_pts) >= 3:
+                        crtyd_polys.append([(_rf(px), _rf(py)) for px, py in w_pts])
+            if crtyd_lines:
+                rem = list(crtyd_lines)
+                while rem:
+                    a, b = rem.pop(0)
+                    chain = [a, b]
+                    changed = True
+                    while changed:
+                        changed = False
+                        for i, (p, q) in enumerate(rem):
+                            if math.hypot(chain[-1][0] - p[0], chain[-1][1] - p[1]) <= 0.02:
+                                chain.append(q)
+                            elif math.hypot(chain[-1][0] - q[0], chain[-1][1] - q[1]) <= 0.02:
+                                chain.append(p)
+                            elif math.hypot(chain[0][0] - q[0], chain[0][1] - q[1]) <= 0.02:
+                                chain.insert(0, p)
+                            elif math.hypot(chain[0][0] - p[0], chain[0][1] - p[1]) <= 0.02:
+                                chain.insert(0, q)
+                            else:
+                                continue
+                            rem.pop(i)
+                            changed = True
+                            break
+                    if len(chain) >= 4 and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= 0.05:
+                        loop = [(_rf(px), _rf(py)) for px, py in chain[:-1]]
+                        dedup: list[tuple[float, float]] = []
+                        for pt in loop:
+                            if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-4:
+                                dedup.append(pt)
+                        if len(dedup) >= 3:
+                            crtyd_polys.append(dedup)
+            has_real_courtyard = bool(crtyd_xs and crtyd_ys)
+            if has_real_courtyard:
                 courtyard_bbox = [_rf(min(crtyd_xs)), _rf(min(crtyd_ys)), _rf(max(crtyd_xs)), _rf(max(crtyd_ys))]
             elif fp_pads:
                 courtyard_bbox = [
@@ -375,6 +425,8 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
                     "layer": fp_layer,
                     "locked": is_item_locked(item),
                     "courtyard_bbox": courtyard_bbox,
+                    "courtyard_polys": crtyd_polys,
+                    "has_real_courtyard": has_real_courtyard,
                     "pads": fp_pads,
                 }
             )

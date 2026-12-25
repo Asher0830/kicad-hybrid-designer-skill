@@ -22,7 +22,14 @@
     },
     "power_current_a": 2.0,
     "temp_rise_c": 20.0,
-    "copper_oz": 1.0
+    "copper_oz": 1.0,
+    "rail_currents_a": {
+      "VBUS": 0.8,
+      "SW_NODE": 1.0,
+      "AP_BST": 0.05,
+      "+3V3": 0.8,
+      "GND": 1.0
+    }
   },
   "netclasses": {
     "POWER": [

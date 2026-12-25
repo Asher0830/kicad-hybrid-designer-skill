@@ -154,6 +154,78 @@ class TestFinePitchCourtyardAndBundles(unittest.TestCase):
             for dr in rep["diff_pairs"]:
                 self.assertLessEqual(abs(dr["skew_mm"]), 0.15 + 1e-4, dr)
 
+    def test_stepped_courtyard_corner_notch_enforces_full_3w_clearance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pretty = tmp / "Stepped.pretty"
+            pretty.mkdir()
+            # 12-segment cross-shaped F.CrtYd loop: body [-3,-3]..[3,3], horizontal wings [-5,-2]..[5,2]
+            verts = [
+                (-3.0, -3.0), (3.0, -3.0), (3.0, -2.0), (5.0, -2.0),
+                (5.0, 2.0), (3.0, 2.0), (3.0, 3.0), (-3.0, 3.0),
+                (-3.0, 2.0), (-5.0, 2.0), (-5.0, -2.0), (-3.0, -2.0),
+            ]
+            lines = [
+                '(footprint "CrossCy"',
+                '  (layer "F.Cu")',
+                '  (property "Reference" "U" (at 0 -5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))',
+                '  (property "Value" "IC" (at 0 5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))',
+                '  (pad "1" smd rect (at -4.0 0.0) (size 1.0 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))',
+                '  (pad "2" smd rect (at 4.0 0.0) (size 1.0 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))',
+            ]
+            for i in range(len(verts)):
+                x0, y0 = verts[i]
+                x1, y1 = verts[(i + 1) % len(verts)]
+                lines.append(
+                    f'  (fp_line (start {x0:.3f} {y0:.3f}) (end {x1:.3f} {y1:.3f}) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))'
+                )
+            lines.append(")")
+            (pretty / "CrossCy.kicad_mod").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            raw = {
+                "schema_version": "2.0",
+                "project": "stepped_cy",
+                "board": {"width_mm": 40.0, "height_mm": 40.0, "origin_mm": [0.0, 0.0], "layers": 4},
+                "components": [
+                    {
+                        "ref": "U1", "value": "IC", "lib_id": "Custom:IC",
+                        "footprint": "Stepped:CrossCy", "x_mm": 20.0, "y_mm": 20.0, "locked": True,
+                        "pins": {"1": "CLK_A", "2": "CLK_B"},
+                    }
+                ],
+                "netclasses": {"HS_CLK": ["CLK_A", "CLK_B"]},
+                "routes": [],
+            }
+            contract = validate_and_normalize_contract(raw)
+            pcb_root = build_kicad_pcb(contract, footprint_dirs=[pretty], no_kicad_lib=False)
+            pcb_path = tmp / "stepped_cy.kicad_pcb"
+            pcb_path.write_text(dump_sexp(pcb_root) + "\n", encoding="utf-8")
+            rules = RoutingRules.from_sources(pcb_path, dru_path=DRU_PATH, contract=contract)
+            router = BoardRouter(pcb_root, rules, contract=contract)
+            ox, oy = router.origin_x, router.origin_y
+
+            # Reference trace CLK_A inside wing (y=0.0) and in corner cutout (y=2.5, inside AABB [-5,-3]..[5,3] but outside polygon!)
+            router.commit_polyline("CLK_A", "F.Cu", [(ox + 23.2, oy + 20.0), (ox + 24.8, oy + 20.0)], 0.15, role="hs")
+            router.commit_polyline("CLK_A", "F.Cu", [(ox + 23.2, oy + 22.5), (ox + 24.8, oy + 22.5)], 0.15, role="hs")
+            # Inside horizontal wing (center-to-center 0.40 mm -> edge gap 0.25 mm >= 0.15 mm fanout)
+            self.assertTrue(
+                router.seg_ok("CLK_B", "F.Cu", ox + 23.3, oy + 20.4, ox + 24.7, oy + 20.4, 0.075, stub_mode=False),
+                "Inside stepped courtyard wing, fanout clearance (0.15 mm) must be permitted",
+            )
+            self.assertTrue(
+                router.point_ok("CLK_B", "F.Cu", ox + 24.0, oy + 20.4, 0.075, is_via=False, stub_mode=False),
+                "point_ok inside stepped courtyard wing must relax clearance",
+            )
+            # In empty corner cutout (x=23.3..24.7, y=22.9 -> edge gap 0.25 mm < 0.45 mm 3W!)
+            self.assertFalse(
+                router.seg_ok("CLK_B", "F.Cu", ox + 23.3, oy + 22.9, ox + 24.7, oy + 22.9, 0.075, stub_mode=False),
+                "In stepped courtyard corner cutout, full 3W clearance (0.45 mm) must be enforced!",
+            )
+            self.assertFalse(
+                router.point_ok("CLK_B", "F.Cu", ox + 24.0, oy + 22.9, 0.075, is_via=False, stub_mode=False),
+                "point_ok in stepped courtyard corner cutout must enforce full 3W clearance",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

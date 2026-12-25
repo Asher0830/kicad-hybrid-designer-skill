@@ -631,6 +631,7 @@ def _append_extra_diff_dru_rules(
     tmds_diff: dict[str, Any] | None = None,
     lvds_diff: dict[str, Any] | None = None,
     can_diff: dict[str, Any] | None = None,
+    include_class_skew: bool = True,
 ) -> None:
     specs = (
         (tmds_diff, "TMDS_DIFF", "Computed TMDS 100-Ohm Differential Pair", 0.15),
@@ -648,11 +649,11 @@ def _append_extra_diff_dru_rules(
                 f"  (condition \"A.NetClass == '{nc_name}'\")",
                 f"  (constraint track_width (min {w_d:.3f}mm) (opt {w_d:.3f}mm))",
                 f"  (constraint diff_pair_gap (min {g_d:.3f}mm) (opt {g_d:.3f}mm))",
-                f"  (constraint skew (max {skew_max:g}mm))",
-                ")",
-                "",
             ]
         )
+        if include_class_skew:
+            lines.append(f"  (constraint skew (max {skew_max:g}mm))")
+        lines.extend([")", ""])
 
 
 def _build_dru_snippet(
@@ -662,6 +663,7 @@ def _build_dru_snippet(
     eth_diff: dict[str, Any] | None = None,
     eth_pairs: dict[str, dict[str, str]] | None = None,
     all_diff_pairs: list[tuple[str, str, str, float]] | None = None,
+    pair_skew_limits: list[tuple[str, str, str, float]] | None = None,
     tmds_diff: dict[str, Any] | None = None,
     lvds_diff: dict[str, Any] | None = None,
     can_diff: dict[str, Any] | None = None,
@@ -675,6 +677,7 @@ def _build_dru_snippet(
     w_diff = dp["width_mm"]
     g_diff = dp["gap_mm"]
     w_pwr_ext = pwr["external_width_mm"]
+    include_class_skew = all_diff_pairs is None
 
     lines = [
         "(version 1)",
@@ -693,10 +696,10 @@ def _build_dru_snippet(
         "  (condition \"A.NetClass == 'DIFF_PAIR'\")",
         f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
         f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
-        "  (constraint skew (max 0.5mm))",
-        ")",
-        "",
     ]
+    if include_class_skew:
+        lines.append("  (constraint skew (max 0.5mm))")
+    lines.extend([")", ""])
 
     if include_usb_eth:
         lines.extend(
@@ -705,11 +708,11 @@ def _build_dru_snippet(
                 "  (condition \"A.NetClass == 'USB_DIFF'\")",
                 f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
                 f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
-                "  (constraint skew (max 1.0mm))",
-                ")",
-                "",
             ]
         )
+        if include_class_skew:
+            lines.append("  (constraint skew (max 1.0mm))")
+        lines.extend([")", ""])
         if eth_diff is not None:
             w_eth = eth_diff["width_mm"]
             g_eth = eth_diff["gap_mm"]
@@ -736,7 +739,26 @@ def _build_dru_snippet(
                     ]
                 )
 
-    _append_extra_diff_dru_rules(lines, tmds_diff=tmds_diff, lvds_diff=lvds_diff, can_diff=can_diff)
+    _append_extra_diff_dru_rules(
+        lines,
+        tmds_diff=tmds_diff,
+        lvds_diff=lvds_diff,
+        can_diff=can_diff,
+        include_class_skew=include_class_skew,
+    )
+
+    for base, p_net, n_net, skew_max in (pair_skew_limits or ()):
+        p_esc = p_net.replace("'", "\\'")
+        n_esc = n_net.replace("'", "\\'")
+        lines.extend(
+            [
+                f'(rule "Computed Diff Pair {base} Skew"',
+                f'  (condition "A.NetName == \'{p_esc}\' || A.NetName == \'{n_esc}\'")',
+                f"  (constraint skew (max {skew_max:g}mm))",
+                ")",
+                "",
+            ]
+        )
 
     for base, p_net, n_net, intra_gap in (all_diff_pairs or ()):
         p_esc = p_net.replace("'", "\\'")
@@ -1020,22 +1042,26 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)
     eth_pairs = _extract_eth_diff_pairs(netclasses_map.get("ETH_DIFF") or [])
     all_diff_pairs: list[tuple[str, str, str, float]] = []
-    for nc_name, pair_gap, allow_hl in (
-        ("DIFF_PAIR", dp["gap_mm"], False),
-        ("USB_DIFF", dp["gap_mm"], False),
-        ("ETH_DIFF", eth_dp["gap_mm"], False),
-        ("TMDS_DIFF", eth_dp["gap_mm"], False),
-        ("LVDS", eth_dp["gap_mm"], False),
-        ("CAN_DIFF", can_dp["gap_mm"], True),
+    pair_skew_limits: list[tuple[str, str, str, float]] = []
+    for nc_name, pair_gap, skew_max, allow_hl in (
+        ("DIFF_PAIR", dp["gap_mm"], 0.5, False),
+        ("USB_DIFF", dp["gap_mm"], 1.0, False),
+        ("ETH_DIFF", eth_dp["gap_mm"], None, False),
+        ("TMDS_DIFF", eth_dp["gap_mm"], 0.15, False),
+        ("LVDS", eth_dp["gap_mm"], 0.25, False),
+        ("CAN_DIFF", can_dp["gap_mm"], 1.0, True),
     ):
         for base, sides in _extract_eth_diff_pairs(netclasses_map.get(nc_name) or [], allow_hl=allow_hl).items():
             all_diff_pairs.append((base, sides["P"], sides["N"], float(pair_gap)))
+            if skew_max is not None:
+                pair_skew_limits.append((base, sides["P"], sides["N"], float(skew_max)))
     dru_snippet = _build_dru_snippet(
         summary,
         include_usb_eth=include_usb_eth,
         eth_diff=eth_dp if "ETH_DIFF" in netclasses_map else None,
         eth_pairs=eth_pairs,
         all_diff_pairs=all_diff_pairs,
+        pair_skew_limits=pair_skew_limits,
         tmds_diff=eth_dp if "TMDS_DIFF" in netclasses_map else None,
         lvds_diff=eth_dp if "LVDS" in netclasses_map else None,
         can_diff=can_dp if "CAN_DIFF" in netclasses_map else None,

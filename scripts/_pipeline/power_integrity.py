@@ -588,6 +588,34 @@ def _measure_parallel_cut(
     return best[0], best[1], best[2]
 
 
+def _measure_narrow_run_len_mm(
+    mask: bytearray,
+    w_cell: list[float],
+    bx: int,
+    by: int,
+    dir_code: int,
+    nx: int,
+    ny: int,
+    g: float,
+    ref_w: float,
+) -> float:
+    """Measure contiguous narrow-channel length (mm) perpendicular to the cut direction."""
+    perp_dx, perp_dy = ((0, 1), (1, 0), (1, -1), (1, 1))[dir_code]
+    step_mm = math.hypot(perp_dx, perp_dy) * g
+    w_lim = max(ref_w * 1.5, ref_w + g) + 1e-6
+    steps = 1
+    for sign in (-1, 1):
+        cx, cy = bx + sign * perp_dx, by + sign * perp_dy
+        while 0 <= cx < nx and 0 <= cy < ny:
+            midx = cy * nx + cx
+            if not mask[midx] or w_cell[midx] > w_lim:
+                break
+            steps += 1
+            cx += sign * perp_dx
+            cy += sign * perp_dy
+    return steps * step_mm
+
+
 def _find_valid_tie_components(
     mask: bytearray,
     tie_set: set[int],
@@ -633,6 +661,7 @@ def _sweep_widest_path_neck(
     nx: int,
     ny: int,
     g: float,
+    max_neckdown_len_mm: float = DEFAULT_MAX_NECKDOWN_LEN_MM,
 ) -> dict[str, Any] | None:
     """Bucketed Union-Find sweep identifying minimum tie-bridging parallel neck width."""
     tie_set = {ty * nx + tx for tx, ty in tie_cells}
@@ -640,16 +669,21 @@ def _sweep_widest_path_neck(
     if remaining <= 0:
         return None
 
+    comp_tot: dict[int, int] = defaultdict(int)
+    for t in tie_set:
+        if comp_id[t] in valid_comps:
+            comp_tot[comp_id[t]] += 1
+
     buckets: dict[int, list[int]] = defaultdict(list)
     for idx, val in enumerate(w_cell):
         if mask[idx] and comp_id[idx] in valid_comps:
             buckets[int(round(val * 1000.0))].append(idx)
 
     parent = list(range(nx * ny))
-    has_tie = bytearray(nx * ny)
+    tie_cnt = [0] * (nx * ny)
     for t in tie_set:
         if comp_id[t] in valid_comps:
-            has_tie[t] = 1
+            tie_cnt[t] = 1
     active = bytearray(nx * ny)
 
     def _find(a: int) -> int:
@@ -678,9 +712,9 @@ def _sweep_widest_path_neck(
                         rr = _find(vi)
                         if rr not in nbr_all_roots:
                             nbr_all_roots.append(rr)
-                        if has_tie[rr] and rr not in nbr_tie_roots:
+                        if tie_cnt[rr] and rr not in nbr_tie_roots:
                             nbr_tie_roots.append(rr)
-            if has_tie[idx] and idx not in nbr_tie_roots:
+            if tie_cnt[idx] and idx not in nbr_tie_roots:
                 nbr_tie_roots.append(idx)
 
             if len(nbr_tie_roots) >= 2:
@@ -688,22 +722,31 @@ def _sweep_widest_path_neck(
                     mask, active, _find, nbr_tie_roots[0], nbr_tie_roots[1],
                     ix, iy, d_code[idx], nx, ny, g, w_cell[idx],
                 )
-                if par_w < best_w:
-                    best_w = par_w
-                    best_single = w_cell[idx]
-                    best_webs = webs
-                    best_len = neck_len
-                    best_xy = (x0 + (ix + 0.5) * g, y0 + (iy + 0.5) * g)
+                min_side = min(tie_cnt[r] for r in nbr_tie_roots)
+                tot_c = comp_tot[comp_id[idx]]
+                eff_neck_len = neck_len
+                if tot_c >= 6 and min_side == 1 and not math.isinf(best_w):
+                    eff_neck_len = max(
+                        neck_len,
+                        _measure_narrow_run_len_mm(mask, w_cell, ix, iy, d_code[idx], nx, ny, g, w_cell[idx]),
+                    )
+                if not (tot_c >= 6 and min_side == 1 and eff_neck_len <= max_neckdown_len_mm and not math.isinf(best_w)):
+                    if par_w < best_w:
+                        best_w = par_w
+                        best_single = w_cell[idx]
+                        best_webs = webs
+                        best_len = eff_neck_len
+                        best_xy = (x0 + (ix + 0.5) * g, y0 + (iy + 0.5) * g)
                 remaining -= len(nbr_tie_roots) - 1
 
             cur_r = _find(idx)
-            tie_flag = has_tie[cur_r]
+            tc = tie_cnt[cur_r]
             for rr in nbr_all_roots:
                 r2 = _find(rr)
                 if r2 != cur_r:
                     parent[r2] = cur_r
-                    tie_flag = 1 if (tie_flag or has_tie[r2]) else 0
-            has_tie[cur_r] = tie_flag
+                    tc += tie_cnt[r2]
+            tie_cnt[cur_r] = tc
             if remaining <= 0:
                 break
         if remaining <= 0:
@@ -729,6 +772,7 @@ def analyze_polygon_min_neck_mm(
     grid_mm: float | None = None,
     foreign_antipads: list[tuple[float, float, float]] | None = None,
     higher_priority_polys: list[list[tuple[float, float]]] | None = None,
+    max_neckdown_len_mm: float = DEFAULT_MAX_NECKDOWN_LEN_MM,
 ) -> dict[str, Any] | None:
     """Measure the narrowest current-carrying copper neck between ties inside a polygon."""
     if len(poly) < 3 or len(tie_points) < 2:
@@ -775,7 +819,10 @@ def analyze_polygon_min_neck_mm(
     if len(tie_cells) < 2:
         return None
     w_cell, d_code = _compute_run_spans(mask, nx, ny, g)
-    return _sweep_widest_path_neck(mask, w_cell, d_code, tie_cells, x0, y0, nx, ny, g)
+    return _sweep_widest_path_neck(
+        mask, w_cell, d_code, tie_cells, x0, y0, nx, ny, g,
+        max_neckdown_len_mm=max_neckdown_len_mm,
+    )
 
 
 def _arc_len_approx(start: tuple[float, float], mid: tuple[float, float], end: tuple[float, float]) -> float:
@@ -817,6 +864,108 @@ def _via_reaches_layer(via: dict[str, Any], layer: str, copper_layers: list[str]
         ia, ib, it = copper_layers.index(vlayers[0]), copper_layers.index(vlayers[1]), copper_layers.index(layer)
         return min(ia, ib) <= it <= max(ia, ib)
     return False
+
+
+def _poly_bbox(poly: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [float(p[0]) for p in poly]
+    ys = [float(p[1]) for p in poly]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _is_minor_pour_fragment(poly: list[tuple[float, float]], max_area_on_layer: float) -> bool:
+    """Return True for a small secondary fill fragment alongside a primary pour on the same layer."""
+    x0, y0, x1, y1 = _poly_bbox(poly)
+    bw, bh = x1 - x0, y1 - y0
+    return (bw * bh < 0.08 * max_area_on_layer) and (max(bw, bh) < 10.0)
+
+
+def _layer_pour_polys_with_bbox(
+    zones: list[dict[str, Any]],
+    layer: str,
+) -> list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]]:
+    """Collect same-layer filled polygons (or unfilled zone outlines) paired with their bounding boxes."""
+    out: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]] = []
+    for z in zones:
+        filled = [fp["points"] for fp in (z.get("filled_polygons") or ()) if fp.get("layer") == layer and len(fp.get("points") or ()) >= 3]
+        if filled:
+            for poly in filled:
+                out.append((poly, _poly_bbox(poly)))
+        elif layer in (z.get("layers") or ()) and len(z.get("polygon") or ()) >= 3:
+            poly = z["polygon"]
+            out.append((poly, _poly_bbox(poly)))
+    return out
+
+
+def _prim_inside_pour(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+    polys_with_bbox: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]],
+) -> bool:
+    """Return True if start, mid, and end all lie inside a same-layer, same-net copper pour."""
+    for poly, (x0, y0, x1, y1) in polys_with_bbox:
+        if x0 <= mid[0] <= x1 and y0 <= mid[1] <= y1:
+            if _point_in_poly(start, poly) and _point_in_poly(mid, poly) and _point_in_poly(end, poly):
+                return True
+    return False
+
+
+def _escape_vias_for_layer(
+    net_vias: list[dict[str, Any]],
+    net_pads: list[dict[str, Any]],
+    layer: str,
+    copper_layers: list[str],
+) -> list[dict[str, Any]]:
+    """Return same-net vias reaching `layer` located within 2.5 mm of any same-net pad."""
+    esc: list[dict[str, Any]] = []
+    for v in net_vias:
+        if not _via_reaches_layer(v, layer, copper_layers):
+            continue
+        vx, vy = float(v["at"][0]), float(v["at"][1])
+        if any(math.hypot(vx - float(p["at"][0]), vy - float(p["at"][1])) <= 2.5 for p in net_pads):
+            esc.append(v)
+    return esc
+
+
+def _parallel_plane_oz_sum(
+    zones: list[dict[str, Any]],
+    net_vias: list[dict[str, Any]],
+    net_pads: list[dict[str, Any]],
+    copper_layers: list[str],
+    params: dict[str, Any],
+) -> tuple[set[str], float | None]:
+    """Identify parallel large power/GND planes sharing DC current across multiple bridges."""
+    plane_areas: dict[str, float] = {}
+    for z in zones:
+        filled_list = list(z.get("filled_polygons") or ())
+        if filled_list:
+            for fp in filled_list:
+                pts = fp.get("points") or ()
+                if len(pts) < 3:
+                    continue
+                x0, y0, x1, y1 = _poly_bbox(pts)
+                ly = str(fp["layer"])
+                plane_areas[ly] = max(plane_areas.get(ly, 0.0), (x1 - x0) * (y1 - y0))
+        elif len(z.get("polygon") or ()) >= 3:
+            x0, y0, x1, y1 = _poly_bbox(z["polygon"])
+            area = (x1 - x0) * (y1 - y0)
+            for ly in z.get("layers") or ():
+                sly = str(ly)
+                plane_areas[sly] = max(plane_areas.get(sly, 0.0), area)
+    if not plane_areas:
+        return set(), None
+    max_area = max(plane_areas.values())
+    par_layers = {ly for ly, ar in plane_areas.items() if ar >= 200.0 and ar >= 0.5 * max_area}
+    if len(par_layers) < 2:
+        return set(), None
+    bridges = len(net_vias) + sum(1 for p in net_pads if p.get("type") == "thru_hole")
+    if bridges < 2:
+        return set(), None
+    tot_oz = sum(
+        resolve_layer_copper_oz(ly, copper_layers, outer_oz=params["copper_oz"], inner_oz=params["inner_copper_oz"])[0]
+        for ly in par_layers
+    )
+    return par_layers, (tot_oz if tot_oz > 0.0 else None)
 
 
 def _point_in_poly(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
@@ -900,14 +1049,19 @@ def _check_trace_necks(
     net_pads: list[dict[str, Any]],
     copper_layers: list[str],
     params: dict[str, Any],
+    *,
+    zones: list[dict[str, Any]] | None = None,
+    net_vias: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, float | None, float | None]:
-    """Detect narrow power trace runs while exempting short fine-pitch pad escapes."""
+    """Detect narrow power trace runs while exempting submerged traces and short pad escapes."""
     findings: list[dict[str, Any]] = []
     global_min_w: float | None = None
     peak_j: float | None = None
     max_dt: float | None = None
     max_neck_len = float(params["max_neckdown_len_mm"])
     temp_rise = float(params["temp_rise_c"])
+    zone_list = list(zones or ())
+    via_list = list(net_vias or ())
 
     for layer in sorted(set(segs_by_layer) | set(arcs_by_layer)):
         layer_oz, is_internal = resolve_layer_copper_oz(
@@ -915,11 +1069,15 @@ def _check_trace_necks(
         )
         cur_a, req_w, mode, _ = _rail_budget(net, layer_oz, is_internal, params)
         thresh_w = (0.85 * req_w) if mode == "pro_inferred" else (0.98 * req_w if mode == "current" else req_w)
+        pour_polys = _layer_pour_polys_with_bbox(zone_list, layer)
 
         items: list[tuple[tuple[float, float], tuple[float, float], float, float]] = []
         for s in segs_by_layer.get(layer, ()):
             w = float(s.get("width") or 0.0)
             if w <= 0.0:
+                continue
+            mid = (0.5 * (s["start"][0] + s["end"][0]), 0.5 * (s["start"][1] + s["end"][1]))
+            if pour_polys and _prim_inside_pour(s["start"], mid, s["end"], pour_polys):
                 continue
             ln = math.hypot(s["end"][0] - s["start"][0], s["end"][1] - s["start"][1])
             items.append((s["start"], s["end"], w, ln))
@@ -927,6 +1085,8 @@ def _check_trace_necks(
         for a in arcs_by_layer.get(layer, ()):
             w = float(a.get("width") or 0.0)
             if w <= 0.0:
+                continue
+            if pour_polys and _prim_inside_pour(a["start"], a["mid"], a["end"], pour_polys):
                 continue
             ln = _arc_len_approx(a["start"], a["mid"], a["end"])
             items.append((a["start"], a["end"], w, ln))
@@ -941,8 +1101,8 @@ def _check_trace_necks(
         if not narrow:
             continue
         layer_pads = [p for p in net_pads if _pad_on_layer(p, layer)]
+        esc_vias = _escape_vias_for_layer(via_list, net_pads, layer, copper_layers) if is_internal else []
         for comp in _group_narrow_runs(narrow):
-
             run_len = sum(narrow[k][3] for k in comp)
             min_it = min((narrow[k] for k in comp), key=lambda x: x[2])
             min_w = min_it[2]
@@ -951,8 +1111,12 @@ def _check_trace_necks(
                 math.hypot(ep[0] - p["at"][0], ep[1] - p["at"][1]) <= 0.5 * math.hypot(*p.get("size", (0.5, 0.5))) + 0.20
                 for k in comp for ep in (narrow[k][0], narrow[k][1]) for p in layer_pads
             )
+            touches_escape = touches_pad or (is_internal and any(
+                math.hypot(ep[0] - v["at"][0], ep[1] - v["at"][1]) <= 0.5 * float(v.get("size") or 0.6) + 0.15
+                for k in comp for ep in (narrow[k][0], narrow[k][1]) for v in esc_vias
+            ))
             j_val = dc_current_density_a_mm2(cur_a, min_w, layer_oz) if cur_a is not None else None
-            if touches_pad and run_len <= max_neck_len:
+            if touches_escape and run_len <= max_neck_len:
                 if cur_a is not None and cur_a >= 2.0 and min_w < 0.5 * req_w and (j_val or 0.0) > 150.0:
                     sev = "info"
                 else:
@@ -1038,12 +1202,33 @@ def _check_pour_necks(
     board_data: dict[str, Any],
     copper_layers: list[str],
     params: dict[str, Any],
+    *,
+    net_vias: list[dict[str, Any]] | None = None,
+    net_pads: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, float | None, float | None]:
     findings: list[dict[str, Any]] = []
     min_neck_global: float | None = None
     peak_j: float | None = None
     max_dt: float | None = None
     temp_rise = float(params["temp_rise_c"])
+    max_neck_len = float(params["max_neckdown_len_mm"])
+    max_j = params.get("max_current_density_a_mm2")
+    via_list = list(net_vias) if net_vias is not None else [v for v in (board_data.get("vias") or ()) if v.get("net") == net]
+    pad_list = list(net_pads) if net_pads is not None else [
+        p for fp in (board_data.get("footprints") or ()) if not fp.get("dnp")
+        for p in (fp.get("pads") or ()) if p.get("net") == net
+    ]
+    par_layers, tot_par_oz = _parallel_plane_oz_sum(zones, via_list, pad_list, copper_layers, params)
+    layer_poly_counts: dict[str, int] = defaultdict(int)
+    layer_max_area: dict[str, float] = {}
+    for z in zones:
+        for fp in (z.get("filled_polygons") or ()):
+            pts = fp.get("points") or ()
+            if len(pts) >= 3:
+                ly = str(fp["layer"])
+                x0, y0, x1, y1 = _poly_bbox(pts)
+                layer_poly_counts[ly] += 1
+                layer_max_area[ly] = max(layer_max_area.get(ly, 0.0), (x1 - x0) * (y1 - y0))
 
     for zone in zones:
         clr = float(zone.get("clearance_mm") or 0.25)
@@ -1057,10 +1242,18 @@ def _check_pour_necks(
             targets = [(ly, poly, False) for ly in zlayers if len(poly) >= 3]
 
         for layer, poly, is_filled in targets:
+            if is_filled and layer_poly_counts[layer] > 1 and _is_minor_pour_fragment(poly, layer_max_area[layer]):
+                continue
             layer_oz, is_internal = resolve_layer_copper_oz(
                 layer, copper_layers, outer_oz=params["copper_oz"], inner_oz=params["inner_copper_oz"]
             )
             cur_a, req_w, mode, _ = _rail_budget(net, layer_oz, is_internal, params)
+            eff_cur_a = cur_a
+            if mode == "current" and cur_a is not None and tot_par_oz is not None and layer in par_layers:
+                eff_cur_a = cur_a * (layer_oz / tot_par_oz)
+                w_ipc = ipc2221_required_width_mm(eff_cur_a, temp_rise, layer_oz, internal=is_internal)
+                w_j = eff_cur_a / (float(max_j) * layer_oz * COPPER_MM_PER_OZ) if max_j else 0.0
+                req_w = max(w_ipc, w_j)
             ties, foreign_ap = _collect_pour_ties_and_foreign(net, layer, clr, board_data, copper_layers)
             hp_polys: list[list[tuple[float, float]]] = []
             if not is_filled:
@@ -1072,46 +1265,50 @@ def _check_pour_necks(
                 poly, ties,
                 foreign_antipads=None if is_filled else foreign_ap,
                 higher_priority_polys=None if is_filled else hp_polys,
+                max_neckdown_len_mm=max_neck_len,
             )
             if res is None:
                 continue
             nw = float(res["min_neck_mm"])
-            nlen = float(res["neck_length_mm"])
-            min_neck_global = nw if min_neck_global is None else min(min_neck_global, nw)
-            if cur_a is not None:
-                peak_j = max(peak_j or 0.0, dc_current_density_a_mm2(cur_a, nw, layer_oz))
-                max_dt = max(max_dt or 0.0, ipc2221_temp_rise_c(cur_a, nw, layer_oz, internal=is_internal))
+            p_webs = max(1, int(res.get("parallel_webs") or 1))
+            eff_nw = nw * p_webs
+            nlen = float(res.get("neck_length_mm") or 0.0)
+            min_neck_global = eff_nw if min_neck_global is None else min(min_neck_global, eff_nw)
+            if eff_cur_a is not None:
+                peak_j = max(peak_j or 0.0, dc_current_density_a_mm2(eff_cur_a, eff_nw, layer_oz))
+                max_dt = max(max_dt or 0.0, ipc2221_temp_rise_c(eff_cur_a, eff_nw, layer_oz, internal=is_internal))
 
-            if mode == "current" and nw < 0.98 * req_w:
+            if mode == "current" and eff_nw < 0.98 * req_w:
                 sev = "warning"
-            elif mode == "pro_inferred" and nw < 0.85 * req_w:
-                sev = "warning" if nw < 0.60 * req_w else "info"
-            elif mode == "geometry" and nw < 0.50:
+            elif mode == "pro_inferred" and eff_nw < 0.85 * req_w:
+                sev = "warning" if eff_nw < 0.60 * req_w else "info"
+            elif mode == "geometry" and eff_nw < 0.50:
                 sev = "info"
             else:
                 continue
 
-            j_val = dc_current_density_a_mm2(cur_a, nw, layer_oz) if cur_a is not None else None
-            r_mohm = dc_resistance_mohm(nlen, nw, layer_oz)
+            j_val = dc_current_density_a_mm2(eff_cur_a, eff_nw, layer_oz) if eff_cur_a is not None else None
+            r_mohm = dc_resistance_mohm(nlen, eff_nw, layer_oz)
             findings.append({
                 "kind": "pour_neck",
                 "net": net,
                 "layer": layer,
                 "at_mm": res["at_mm"],
                 "min_neck_mm": nw,
-                "parallel_webs": res["parallel_webs"],
+                "effective_neck_mm": round(eff_nw, 3),
+                "parallel_webs": p_webs,
                 "required_width_mm": round(req_w, 3) if mode != "geometry" else 0.5,
                 "neck_length_mm": nlen,
                 "copper_oz": round(layer_oz, 3),
-                "assumed_current_a": round(cur_a, 3) if cur_a is not None else None,
+                "assumed_current_a": round(eff_cur_a, 3) if eff_cur_a is not None else None,
                 "current_density_a_mm2": round(j_val, 1) if j_val is not None else None,
-                "max_current_a": round(ipc2221_max_current_a(nw, temp_rise, layer_oz, internal=is_internal), 3),
-                "est_temp_rise_c": round(ipc2221_temp_rise_c(cur_a, nw, layer_oz, internal=is_internal), 1) if cur_a is not None else None,
+                "max_current_a": round(ipc2221_max_current_a(eff_nw, temp_rise, layer_oz, internal=is_internal), 3),
+                "est_temp_rise_c": round(ipc2221_temp_rise_c(eff_cur_a, eff_nw, layer_oz, internal=is_internal), 1) if eff_cur_a is not None else None,
                 "est_resistance_mohm": round(r_mohm, 2),
-                "est_ir_drop_mv": round(cur_a * r_mohm, 2) if cur_a is not None else None,
+                "est_ir_drop_mv": round(eff_cur_a * r_mohm, 2) if eff_cur_a is not None else None,
                 "severity": sev,
                 "message": (
-                    f"Power pour '{net}' on {layer} pinches to {nw:.3f} mm ({res['parallel_webs']} web(s)) "
+                    f"Power pour '{net}' on {layer} pinches to {nw:.3f} mm ({p_webs} web(s), eff {eff_nw:.3f} mm) "
                     f"at {res['at_mm']}"
                     + (f" (J={j_val:.1f} A/mm^2)" if j_val is not None else "")
                 ),
@@ -1150,6 +1347,14 @@ def _build_layer_components(
                 polys = [z["polygon"]]
             for poly in polys:
                 prims.append({"kind": "poly", "poly": poly, "pts": [], "len": 0.0})
+        poly_prims = [it for it in prims if it["kind"] == "poly"]
+        poly_count = len(poly_prims)
+        max_poly_area = max(
+            ((_poly_bbox(it["poly"])[2] - _poly_bbox(it["poly"])[0]) * (_poly_bbox(it["poly"])[3] - _poly_bbox(it["poly"])[1]) for it in poly_prims),
+            default=0.0,
+        )
+        for it in poly_prims:
+            it["major"] = (poly_count <= 1) or (not _is_minor_pour_fragment(it["poly"], max_poly_area))
         for ref, p in net_pads:
             if _pad_on_layer(p, layer):
                 prims.append({"kind": "pad", "ref": ref, "pad": p, "pts": [p["at"]], "len": 0.0})
@@ -1196,13 +1401,18 @@ def _build_layer_components(
             pads_here = [it for it in items if it["kind"] == "pad"]
             seg_len = sum(it["len"] for it in items)
             polys_here = [it["poly"] for it in items if it["kind"] == "poly"]
-            has_pwr_pad = any(_ACTIVE_OR_PWR_REF_RE.match(it["ref"]) for it in pads_here)
-            is_trunk = (
-                len(pads_here) >= 2
-                or seg_len >= 8.0
-                or bool(polys_here)
-                or (has_pwr_pad and seg_len > max_neck_len)
-            )
+            has_major_poly = any(it.get("major") for it in items if it["kind"] == "poly")
+            active_pwr_refs = {it["ref"] for it in pads_here if _ACTIVE_OR_PWR_REF_RE.match(it["ref"])}
+            if zones:
+                is_trunk = has_major_poly or seg_len >= 8.0 or len(active_pwr_refs) >= 2
+            else:
+                has_pwr_pad = bool(active_pwr_refs)
+                is_trunk = (
+                    len(active_pwr_refs) >= 2
+                    or seg_len >= 8.0
+                    or has_major_poly
+                    or (has_pwr_pad and seg_len > max_neck_len)
+                )
             layer_comps.append({"layer": layer, "items": items, "polys": polys_here, "is_trunk": is_trunk})
         comps_by_layer[layer] = layer_comps
     return comps_by_layer
@@ -1378,10 +1588,12 @@ def check_power_copper_necking(
     for net in pwr_nets:
         net_pad_dicts = [p for _, p in pads_by_net.get(net, ())]
         f_tr, min_tw, j_tr, dt_tr = _check_trace_necks(
-            net, segs_net_ly.get(net, {}), arcs_net_ly.get(net, {}), net_pad_dicts, copper_layers, eff_params
+            net, segs_net_ly.get(net, {}), arcs_net_ly.get(net, {}), net_pad_dicts, copper_layers, eff_params,
+            zones=zones_by_net.get(net, ()), net_vias=vias_by_net.get(net, ()),
         )
         f_pr, min_pn, j_pr, dt_pr = _check_pour_necks(
-            net, zones_by_net.get(net, ()), all_zones, board_data, copper_layers, eff_params
+            net, zones_by_net.get(net, ()), all_zones, board_data, copper_layers, eff_params,
+            net_vias=vias_by_net.get(net, ()), net_pads=net_pad_dicts,
         )
         f_va, v_cnt, j_va, dt_va = _check_via_capacities(
             net, segs_net_ly.get(net, {}), arcs_net_ly.get(net, {}), zones_by_net.get(net, ()),

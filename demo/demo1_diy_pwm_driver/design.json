@@ -13,7 +13,13 @@
     "mode": "diy-water-wash",
     "power_current_a": 3.0,
     "temp_rise_c": 20.0,
-    "copper_oz": 1.0
+    "copper_oz": 1.0,
+    "rail_currents_a": {
+      "+12V": 3.0,
+      "GND": 3.0,
+      "LOAD_SW": 3.0,
+      "VCC_555": 0.05
+    }
   },
   "netclasses": {
     "POWER": ["+12V", "GND", "LOAD_SW", "VCC_555"],

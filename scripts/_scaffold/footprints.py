@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any
 
 if __package__ == "scripts._scaffold":
+    from .._kicad_env import _version_sort_key
     from .._sexp import QuotedStr, find_sub
 else:
+    from _kicad_env import _version_sort_key
     from _sexp import QuotedStr, find_sub
 
 from .contract import _SMD_2PIN_PRESETS, _rf, _sort_pin_key, new_uuid
@@ -68,7 +70,7 @@ def find_footprint_dirs(explicit_dirs: list[str | Path] | str | Path | None = No
         "/opt/homebrew/share/kicad/footprints",
     ]
     for pat in std_patterns:
-        for match in sorted(glob.glob(pat), reverse=True):
+        for match in sorted(glob.glob(pat), key=_version_sort_key, reverse=True):
             _add(Path(match))
 
     return dirs

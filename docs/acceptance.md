@@ -63,32 +63,34 @@ Measured with `python ./demo/run_comparison.py --seeds 10` on `tests/fixtures/re
 - Compared to the 10-seed random median, `optimize_placement.py` reduced wirelength by **45.5%** (`1258.8 → 686.5 mm`), cut rat's-nest crossings from **33 → 1** (`-97.0%`), halved single-sided unroutable jumpers (`21 → 11`), and eliminated all `12` placement-induced DRC errors in **1.02 s**.
 - Compared to a careful human baseline (`692.6 mm`, `2` crossings), the optimizer slightly improved both HPWL and crossings while keeping `0` overlaps and `0` DRC errors. Note that the remaining `10–11` unrouted edges in the naive planar grid router reflect physical single-layer `+5V`/`GND` star congestion (where `1.85 mm` power traces + `0.65 mm` DIY clearance require explicit `free_bridge_refs`, `JMP*` jumpers, or a 2-layer board).
 
-### C. 4-Layer High-Speed Reference Board (`tests/fixtures/reference_4l_highspeed_eth.json`, `v0.4.0`)
+### C. 4-Layer High-Speed Reference Board (`tests/fixtures/reference_4l_highspeed_eth.json`, `v0.7.0`)
 
 ```bash
 python ./scripts/run_pipeline.py \
   --spec ./tests/fixtures/reference_4l_highspeed_eth.json \
   --out-dir ./_4l_build \
-  --export-dir ./_4l_build/fab
+  --export-dir ./_4l_build/fab \
+  --export-review-bundle
 ```
 
-Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer reference design (`43` components, `0.50 mm` fine-pitch QFN/LQFP packages, `3` impedance-controlled differential pairs) running **built-in Pure-Python A\* (`--routing-strategy astar`)** with zero external Java/FreeRouting or MCP dependencies on **Windows 11 / Python 3.14 / KiCad 10.0 `kicad-cli`**:
-- **Total End-to-End Pipeline Runtime**: **`61.6 s`**
+Verified on an **ESP32-S3 + W5500 + USB-C + 100M Ethernet** 4-layer reference design (`43` components, `0.50 mm` fine-pitch QFN/LQFP packages, `3` impedance-controlled differential pairs) running **built-in Pure-Python A\* (`--routing-strategy astar`)** with zero external Java/FreeRouting or MCP dependencies on **Windows 11 / Python 3.14 / KiCad 10.0.8 `kicad-cli`**:
+- **Total End-to-End Pipeline Runtime**: **`66.389 s`** (routing `55.4 s`, preview `3.3 s`, `--no-cache`)
 - **Iron Law #1 (ERC)**: `0` errors
 - **Iron Law #2 (Routed)**: `drc_unconnected_count = 0`, `ast_incomplete_nets = 0`, `same_layer_shorts = 0`
-- **Iron Law #3 (DRC)**: `0` errors against `high_speed_4layer.kicad_dru`
-- **Iron Law #4 (SI/EMC)**: `0` errors, `0` warnings
-- **Differential Pairs & Topology**: `ETH_RX` skew `0.258 mm` (`<= 1.5 mm`), `ETH_TX` skew `0.165 mm` (`<= 1.5 mm`), `USB_D` skew `0.000 mm` (`<= 1.0 mm`) via alternate-layer `B.Cu` coupled routing with `9` GND return stitching vias (`399` segments, `109` vias)
+- **Iron Law #3 (DRC)**: `0` errors against `high_speed_4layer.kicad_dru` (with per-pair skew rules)
+- **Iron Law #4 (SI/EMC/PI)**: `0` errors, `2` warnings (`2` `SI-003` missing return-via warnings, **`0` `PI-001` warnings** — down from `4` warn / `32` info via `fab.rail_currents_a` + physics-based noise reduction)
+- **Differential Pairs, Recovery & Gerber Gate**: `0` `SI-001`/`SI-002` errors (`436` segments, `121` vias); Gerber export unchanged (previously verified `passed=True`, `159` drill hits, `0` duplicates via `--export-fab-pack`)
 
-### D. Flagship Multi-Tier Showcase Suite (`v0.4.3`)
+### D. Flagship Multi-Tier Showcase Suite (`v0.7.0`, KiCad 10.0.8)
 
 | Demo | Stackup / Dimensions | Complexity | Runtime / Geometry | Verified Verification Gate |
 | :--- | :--- | :--- | :---: | :--- |
-| `demo/demo1_diy_pwm_driver/design.json` | 1-Layer `diy-water-wash` (`80 × 60 mm`) | `21` components, `14` nets, `1` locked route | `14.5 s` (`109` segs, `0` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `net 0=(0, 0)`) |
-| `demo/demo2_stm32_data_logger/design.json` | 4-Layer `jlcpcb-4l-highspeed` (`jlc-4l-3313`, `95 × 70 mm`) | `63` components, `45` nets, `3` pours | `153.6 s` (`560` segs, `140` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `4` diff pairs `<= 0.001 mm` skew, `net 0=(0, 0)`) |
-| `demo/demo3_artix7_fpga_carrier/design.json` | 6-Layer `jlcpcb-6l-highspeed` (`jlc-6l-3313`, `90 × 70 mm`) | `102` components, `51` nets, `5` pours, `36` declarative routes (`6` locked) | `630.5 s` (`1,680` segs, `414` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `validate_deep=(0, 0)`, `5` diff pairs `0.000 mm` skew, `net 0=(0, 0)`; pass `--symbols-dir ./demo/demo3_artix7_fpga_carrier/symbols` alongside `<KICAD_SYMBOLS_DIR>`) |
+| `demo/demo1_diy_pwm_driver/design.json` | 1-Layer `diy-water-wash` (`80 × 60 mm`) | `21` components, `14` nets, `1` locked route | `7.234 s` (`96` segs, `0` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, `PI-001=0`, `validate_deep=(0, 0)`) |
+| `demo/demo2_stm32_data_logger/design.json` | 4-Layer `jlcpcb-4l-highspeed` (`jlc-4l-3313`, `95 × 70 mm`) | `63` components, `45` nets, `3` pours | `30.709 s` (`506` segs, `132` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0)`, **`PI-001=0`**, down from `8`) |
+| `demo/demo3_artix7_fpga_carrier/design.json` | 6-Layer `jlcpcb-6l-highspeed` (`jlc-6l-3313`, `90 × 70 mm`) | `102` components, `51` nets, **0 handwritten routes**, `auto_island: true` | `85.529 s` (`1,078` segs, `327` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 15 PI-001)`, down from `74`, `0` `SI-001`/`SI-002`/`SI-003`) |
+| `demo3` (`--sch-multipage --skip-preview`) | 6-Layer `jlcpcb-6l-highspeed` (`jlc-6l-3313`, `90 × 70 mm`) | `102` components, `51` nets, `4` hierarchical `.kicad_sch` sheets | `81.798 s` (`1,071` segs, `321` vias) | All 4 Iron Laws passed (`ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 11 PI-001)`, down from `77`) |
 
-> *Demo 3 scope note: BGA inner-ring escape routes (`36` declarative `routes`, `6` `"locked": true`) and multi-rail split copper islands (`5` `pours`) are explicitly declared in `design.json`; automated `<= 256`-ball BGA fanout and `auto_island` split pours are scheduled for `v0.7.0` (see `../ROADMAP.md`).*
+> *Demo 3 (`v0.7.0`): `0` handwritten routes — `enable_vip: true` BGA fan-out, 2-pass TMDS differential-pair river-routing, and `In3.Cu` split power islands (`+1V0` `30` verts / `19` ties, `+1V8` `30` verts / `17` ties over `+3V3` `background: true`, `0` `VAL-POUR-002` errors) are all generated automatically. Pass `--symbols-dir ./demo/demo3_artix7_fpga_carrier/symbols` alongside `<KICAD_SYMBOLS_DIR>` when running standalone.*
 
 ---
 
@@ -108,9 +110,9 @@ Automated scripts cannot solve every physical layout constraint silently. Below 
 
 ---
 
-## 5. Scope Guardrails (`v0.4.3`)
+## 5. Scope Guardrails (`v0.7.0`)
 
-Out of scope for `v0.4.3`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), automated BGA / large-FPGA (`> 256`-ball) / HDI / DDR4 / PCIe fanout (audit existing `.kicad_pcb` files only; automated `<= 256`-ball BGA fanout is planned for `v0.7.0`), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinouts are supported via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
+Out of scope for `v0.7.0`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), very large / ultra-fine-pitch BGA (`> 256`-ball or `< 0.80 mm` pitch) / HDI / DDR4 / PCIe fanout (native BGA fan-out supports ≤ 256-ball `>= 0.80 mm` pitch with 6L+ VIP; DDR3 byte-lane length-matching is deferred to `v0.7.1`; larger BGAs/HDI are audit-only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinouts are supported via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
 
 ---
 

@@ -154,7 +154,20 @@ def detect_bga_packages(router: Any) -> list[dict[str, Any]]:
         if cb is not None and len(cb) == 4:
             bbox = (float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3]))
         else:
-            bbox = (xs[0] - pitch_mm, ys[0] - pitch_mm, xs[-1] + pitch_mm, ys[-1] + pitch_mm)
+            gx0, gy0, gx1, gy1 = xs[0], ys[0], xs[-1], ys[-1]
+            gw, gh = gx1 - gx0, gy1 - gy0
+            best_cb = None
+            best_area = 1e18
+            for fp_ly, cx0, cy0, cx1, cy1 in getattr(router, "fp_courtyards", ()):
+                if fp_ly != pad_layer:
+                    continue
+                if cx0 <= gx0 and cy0 <= gy0 and cx1 >= gx1 and cy1 >= gy1:
+                    if (cx1 - cx0) <= gw + 6.0 and (cy1 - cy0) <= gh + 6.0:
+                        area = (cx1 - cx0) * (cy1 - cy0)
+                        if area < best_area:
+                            best_area = area
+                            best_cb = (float(cx0), float(cy0), float(cx1), float(cy1))
+            bbox = best_cb if best_cb is not None else (gx0 - pitch_mm, gy0 - pitch_mm, gx1 + pitch_mm, gy1 + pitch_mm)
 
         results.append(
             {
@@ -481,6 +494,29 @@ def _bfs_bga_escape(
     return [], None, False
 
 
+def _register_bga_escape_anchor(
+    router: Any,
+    net: str,
+    layer: str,
+    ax: float,
+    ay: float,
+    dir_xy: tuple[float, float] | None = None,
+) -> None:
+    router.bga_escape_anchors[net].append((layer, ax, ay))
+    if dir_xy is not None:
+        dx, dy = float(dir_xy[0]), float(dir_xy[1])
+        dlen = math.hypot(dx, dy)
+        if dlen > 1e-6:
+            ux, uy = dx / dlen, dy / dlen
+            bx, by = _rf(ax + ux * 1.8), _rf(ay + uy * 1.8)
+            ray_out = (layer, net, ax, ay, bx, by, False)
+            bins = router.fp_corridor_bins
+            for gx in range(int((min(ax, bx) - 1.0) // 2), int((max(ax, bx) + 1.0) // 2) + 1):
+                for gy in range(int((min(ay, by) - 1.0) // 2), int((max(ay, by) + 1.0) // 2) + 1):
+                    bins[(gx, gy)].append(ray_out)
+    router._static_via_grid = None
+
+
 def _try_fcu_interball_escape(
     router: Any,
     ball: dict[str, Any],
@@ -520,7 +556,7 @@ def _try_fcu_interball_escape(
                     router.commit_polyline(net, pad_layer, full, w_sig, vias=[via_xy], role="fanout")
                     return (via_xy[0], via_xy[1], True)
                 router.commit_polyline(net, pad_layer, full, w_sig, role="fanout")
-                router.bga_escape_anchors[net].append((pad_layer, full[-1][0], full[-1][1]))
+                _register_bga_escape_anchor(router, net, pad_layer, full[-1][0], full[-1][1], dir_xy=dir_xy)
                 return (full[-1][0], full[-1][1], False)
 
     if valid_starts:
@@ -534,7 +570,8 @@ def _try_fcu_interball_escape(
                 router.commit_polyline(net, pad_layer, full, w_sig, vias=[via_xy], role="fanout")
                 return (via_xy[0], via_xy[1], True)
             router.commit_polyline(net, pad_layer, full, w_sig, role="fanout")
-            router.bga_escape_anchors[net].append((pad_layer, full[-1][0], full[-1][1]))
+            end_dir = (full[-1][0] - full[-2][0], full[-1][1] - full[-2][1]) if len(full) >= 2 else None
+            _register_bga_escape_anchor(router, net, pad_layer, full[-1][0], full[-1][1], dir_xy=end_dir)
             return (full[-1][0], full[-1][1], False)
     return None
 
@@ -555,51 +592,46 @@ def _route_inner_escape_stub(
     pitch: float = 1.0,
     *,
     avoid_exit_edges: set[str] | None = None,
+    pad_layer: str = "F.Cu",
 ) -> bool:
-    best_pts: list[tuple[float, float]] = []
-    for dxy in dirs[:3]:
+    eff_avoid = avoid_exit_edges if esc_layer == pad_layer else None
+    for dxy in dirs[:2]:
         pts, _, exited = _walk_outer_corridor(
-            router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=avoid_exit_edges
+            router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=eff_avoid
         )
         if exited:
             router.commit_polyline(net, esc_layer, pts, w_sig, role="fanout")
-            router.bga_escape_anchors[net].append((esc_layer, pts[-1][0], pts[-1][1]))
+            _register_bga_escape_anchor(router, net, esc_layer, pts[-1][0], pts[-1][1], dir_xy=dxy)
             return True
-        if len(pts) > len(best_pts):
-            best_pts = pts
     opp_edge = _opposite_edge_of(dirs[0]) if dirs else ""
-    if opp_edge and opp_edge not in (avoid_exit_edges or ()):
-        pref_avoid = set(avoid_exit_edges or ()) | {opp_edge}
+    if opp_edge and opp_edge not in (eff_avoid or ()):
+        pref_avoid = set(eff_avoid or ()) | {opp_edge}
         bfs_pts, _, exited = _bfs_bga_escape(
             router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
             avoid_exit_edges=pref_avoid, max_pops=900,
         )
         if exited and len(bfs_pts) >= 2:
             router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
-            router.bga_escape_anchors[net].append((esc_layer, bfs_pts[-1][0], bfs_pts[-1][1]))
+            bdir = (bfs_pts[-1][0] - bfs_pts[-2][0], bfs_pts[-1][1] - bfs_pts[-2][1])
+            _register_bga_escape_anchor(router, net, esc_layer, bfs_pts[-1][0], bfs_pts[-1][1], dir_xy=bdir)
             return True
     bfs_pts, _, exited = _bfs_bga_escape(
         router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
-        avoid_exit_edges=avoid_exit_edges,
+        avoid_exit_edges=eff_avoid,
     )
     if exited and len(bfs_pts) >= 2:
         router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
-        router.bga_escape_anchors[net].append((esc_layer, bfs_pts[-1][0], bfs_pts[-1][1]))
+        bdir = (bfs_pts[-1][0] - bfs_pts[-2][0], bfs_pts[-1][1] - bfs_pts[-2][1])
+        _register_bga_escape_anchor(router, net, esc_layer, bfs_pts[-1][0], bfs_pts[-1][1], dir_xy=bdir)
         return True
-    for dxy in dirs[3:]:
+    for dxy in dirs[2:]:
         pts, _, exited = _walk_outer_corridor(
-            router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=avoid_exit_edges
+            router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=eff_avoid
         )
         if exited:
             router.commit_polyline(net, esc_layer, pts, w_sig, role="fanout")
-            router.bga_escape_anchors[net].append((esc_layer, pts[-1][0], pts[-1][1]))
+            _register_bga_escape_anchor(router, net, esc_layer, pts[-1][0], pts[-1][1], dir_xy=dxy)
             return True
-        if len(pts) > len(best_pts):
-            best_pts = pts
-    if len(best_pts) >= 2:
-        router.commit_polyline(net, esc_layer, best_pts, w_sig, role="fanout")
-        router.bga_escape_anchors[net].append((esc_layer, best_pts[-1][0], best_pts[-1][1]))
-        return True
     return False
 
 
@@ -643,6 +675,7 @@ def _escape_ring0_bga_signal(
     pad_layer: str,
     w_sig: float,
     diff_edges: set[str],
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> bool:
     pad, net = ball["pad"], ball["net"]
     if ball["ring_idx"] != 0 or ball["is_diff"] or ball["is_power"]:
@@ -665,14 +698,20 @@ def _escape_ring0_bga_signal(
     hw = 0.5 * w_sig
     ign = {id(pad)}
     for odx, ody in out_dirs:
-        for dist in (1.0, 1.25, 0.75):
+        edge_d = 0.0
+        if bbox is not None:
+            bx0, by0, bx1, by1 = bbox
+            edge_d = max(0.0, (px - bx0) if odx < 0 else (bx1 - px) if odx > 0 else (py - by0) if ody < 0 else (by1 - py))
+        dists = [_rf(edge_d + 0.25)] if edge_d > 0.0 else []
+        dists.extend(d for d in (1.0, 1.25, 0.75) if all(abs(d - x) > 0.05 for x in dists))
+        for dist in dists:
             ex, ey = _rf(px + odx * dist), _rf(py + ody * dist)
             if not router.seg_ok(net, pad_layer, px, py, ex, ey, hw, stub_mode=True, ignore_pad_ids=ign):
                 continue
             if not router.point_ok(net, pad_layer, ex, ey, hw):
                 continue
             router.commit_polyline(net, pad_layer, [(px, py), (ex, ey)], w_sig, role="fanout")
-            router.bga_escape_anchors[net].append((pad_layer, ex, ey))
+            _register_bga_escape_anchor(router, net, pad_layer, ex, ey, dir_xy=(odx, ody))
             router.bga_fanned_pad_ids.add(id(pad))
             return True
     return False
@@ -733,7 +772,7 @@ def _fanout_single_bga(
     for ball in sig_balls:
         pad, net = ball["pad"], ball["net"]
         if ball["ring_idx"] == 0:
-            if _escape_ring0_bga_signal(router, ball, nx, ny, pad_layer, float(router.net_track_width(net)), diff_edges):
+            if _escape_ring0_bga_signal(router, ball, nx, ny, pad_layer, float(router.net_track_width(net)), diff_edges, bbox=bbox):
                 stats["escaped_inner_signals"] += 1
             continue
         if len(router.net_pads.get(net) or ()) < 2:
@@ -766,7 +805,8 @@ def _fanout_single_bga(
             router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": vx, "y": vy, "vip": used_vip})
             if any(
                 _route_inner_escape_stub(
-                    router, net, try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch, avoid_exit_edges=avoid_edges
+                    router, net, try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch,
+                    avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
                 )
                 for try_ly in ordered_esc_layers
             ):
@@ -786,7 +826,8 @@ def _fanout_single_bga(
                     router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": ex, "y": ey, "vip": False})
                     for try_ly in ordered_esc_layers:
                         if _route_inner_escape_stub(
-                            router, net, try_ly, ex, ey, dirs, bbox, w_sig, pitch=pitch, avoid_exit_edges=avoid_edges
+                            router, net, try_ly, ex, ey, dirs, bbox, w_sig, pitch=pitch,
+                            avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
                         ):
                             break
                     if ball["is_hs"]:

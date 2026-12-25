@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 if __package__ == "scripts._scaffold":
+    from .._kicad_env import _version_sort_key
     from .._sexp import QuotedStr, find_all_sub, find_sub, parse_sexp
 else:
+    from _kicad_env import _version_sort_key
     from _sexp import QuotedStr, find_all_sub, find_sub, parse_sexp
 
 from .contract import _rf, new_uuid
@@ -79,7 +81,7 @@ def find_symbol_dirs(explicit_dirs: list[str | Path] | str | Path | None = None)
         "/opt/homebrew/share/kicad/symbols",
     ]
     for pat in std_patterns:
-        for match in sorted(glob.glob(pat), reverse=True):
+        for match in sorted(glob.glob(pat), key=_version_sort_key, reverse=True):
             _add(Path(match))
 
     return dirs

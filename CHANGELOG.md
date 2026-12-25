@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `jlc-4l-2116`, `jlc-6l-2116`, and `jlc-6l-7628` stackups plus custom `resources/stackups/*.json` loading in `scripts/calc_impedance.py`.
   - Added `resources/rf_50ohm.kicad_dru` and `resources/high_voltage_creepage.kicad_dru` templates, and cross-version footprint library aliasing (`Connector_Video <-> Connector_HDMI`) in `scripts/_scaffold/footprints.py`.
 - **Track 7B — Native BGA Fan-Out, Fine-Pitch River-Routing & Copper Cleanup (`scripts/_routing/bga_fanout.py`, `scripts/_routing/fine_pitch.py`, `scripts/_routing/astar.py`)**:
-  - Added native pure-stdlib BGA fan-out supporting packages up to 256 balls (`>= 0.65 mm` pitch) with 4-quadrant dog-bone escape, optional 6L+ VIP (`routing.astar.enable_vip`), ring-0 outward stubs with `bga_escape_anchors`, `diff_edges`/`diff_sigs` dog-bone avoidance, checkerboard multi-layer escape across inner/bottom layers, and destination-aware preferred-side BFS escape.
+  - Added native pure-stdlib BGA fan-out supporting packages up to 256 balls (`>= 0.80 mm` pitch) with 4-quadrant dog-bone escape, optional 6L+ VIP (`routing.astar.enable_vip`), ring-0 outward stubs with `bga_escape_anchors`, `diff_edges`/`diff_sigs` dog-bone avoidance, checkerboard multi-layer escape across inner/bottom layers, and destination-aware preferred-side BFS escape.
   - Added fine-pitch courtyard track-vs-via clearance relaxation, 2-pass ordered differential-pair river-route bundle routing (`scripts/_routing/fine_pitch.py`), 45° chamfered U-trombone meander fallback, collinear overlap deduplication, same-net redundant copper & 1-hop acute hairpin pruning (protecting `prefanout_soft`, failed nets, true preloaded segment IDs, and pad-interior anchor contacts), `auto_island` `plane_nets_via_only`, PathFinder endpoint history-cost bumping, and unconditional final `SI-003` return-via sweep. (DDR3 byte-lane length-matching is deferred to `v0.7.1`.)
 - **Track 7C — Auto Power Split Islands & Multi-Page Hierarchical Schematics (`scripts/_routing/auto_island.py`, `scripts/_scaffold/`, `scripts/scaffold_kicad.py`, `scripts/run_pipeline.py`)**:
   - Added post-routing, pre-refill inner-layer split power island generation (`auto_island: true` over `background: true` plane pours) using orthogonal Voronoi partitioning, flood-fill bridging, and AABB-culled greedy polygon simplification (`<= 30` vertices, `0` `VAL-POUR-002` errors).
@@ -23,18 +23,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Flagship Demo 3 Upgrade & Test Suites (`demo/demo3_artix7_fpga_carrier/design.json`, `tests/`)**:
   - Upgraded `demo/demo3_artix7_fpga_carrier/design.json` from 36 handwritten `routes` and handwritten `In3.Cu` polygons to **0 handwritten routes**, `TMDS_DIFF`, `routing.astar.enable_vip: true`, and `In3.Cu` `+1V0`/`+1V8` `auto_island: true` over `+3V3` `background: true` (`demo3` spec shrunk from ~3,991 to ~2,148 lines; `tests/test_demo_specs.py` updated accordingly).
   - Added 5 new test suites (`tests/test_netclasses_v070.py`, `tests/test_bga_fanout.py`, `tests/test_fine_pitch_courtyard.py`, `tests/test_auto_island.py`, `tests/test_validate_gerbers.py`) and updated import-hygiene allowlists in `tests/test_scaffold_kicad.py` (`netclasses`) and `tests/test_v020_phase5.py` (`validate_gerbers`).
-  - Full suite: `382` tests (`348` passed, `33` skipped, `0` failures; single pre-existing local-only error on `test_scaffold_kicad.py:842` due to Ubuntu KiCad 7.0.11 `fp_text value` format). All 10 enforced/new v0.7.0 modules pass 120-line AST lint (`OVER_120: []`) and `compileall`.
-  - Flagship Demo 3 v0.7.0 end-to-end verification (`--skip-kicad-cli --skip-preview --no-cache --export-review-bundle`; `0` handwritten routes; only the 4 inner-plane nets `+1V0`/`+1V8`/`+3V3`/`GND` await headless `pcbnew` pour fill under `--skip-kicad-cli`):
+  - **KiCad 10.0.8 Compatibility & Closed-Loop Hardening**:
+    - Version-aware KiCad library sorting (`10.x` before `9.x`/`7.x`) in `scripts/_scaffold/footprints.py` and `scripts/_scaffold/symbols.py`, plus KiCad 10 string `(net "<name>")` support across `scripts/_routing/auto_island.py` and `scripts/_eco/common.py`.
+    - Replaced class-wide differential `skew` rules in `resources/high_speed_4layer.kicad_dru` with per-pair skew rules emitted by `scripts/calc_impedance.py`.
+    - Updated `scripts/_pipeline/power_integrity.py` (`eff_nw = nw * parallel_webs` in `_check_pour_necks`, `zones`-gated `is_trunk`), and filtered empty Gerber/mask/zero-drill blockers in `scripts/run_pipeline.py` when `not require_routed or routing_skipped`.
+    - Added true stepped/cross-shaped closed `F.CrtYd`/`B.CrtYd` polygon extraction (`courtyard_polys`, `has_real_courtyard`, `fp_circle` 16-gon) in `scripts/_routing/common.py` and exact polygon courtyard intersection in `scripts/_routing/astar.py`, resolving KiCad 10 DRU `"Fine-Pitch Pad Fanout Clearance"` false positives while keeping track-vs-via courtyard relaxation intact.
+    - Hardened `scripts/_routing/astar.py` (`_prune_redundant_same_net_copper` preloaded width, cycle-chord pruning on `failed_nets`, octilinear Pass 4 Subcase B + Subcase C dog-leg; PathFinder via-blocker scoring using `"at"`, non-failed diff-pair protection, monotonic quality-key acceptance; `route_residual_2via_escape` stitch-via relocation and VIP multi-layer awareness; `place_gnd_stitch_near` duplicate-via guard), `scripts/_routing/bga_fanout.py` (`fp_courtyards` fallback and `pad_layer`-aware escape stubs), and `scripts/_routing/auto_island.py` (4-neighbor bridge stroke).
+    - Added per-rail `fab.rail_currents_a` budgets to `demo1`, `demo2`, `ref4l`, and `demo3` contracts (leaving `fab.power_current_a` and `astar.py` unchanged) and physics-based `PI-001` noise reduction in `scripts/_pipeline/power_integrity.py` (submerged-trace exclusion, inner-layer escape-via stub exemption, single-tie plane pocket filtering using true narrow-run length `_measure_narrow_run_len_mm`, minor secondary fill-fragment skipping, parallel dual-plane current sharing, and active/long trunk gating in `_build_layer_components`).
+    - Added `tests/test_power_integrity.py` coverage for all 4 new `PI-001` noise-reduction behaviors.
+  - Flagship Demo 3 & cross-tier live verification on **Windows 11 / Python 3.14 / KiCad 10.0.8** (`--no-cache`, zero handwritten routes on Demo 3, all 4 Iron Laws `all_passed == True`):
 
-| Metric | Value |
-| :--- | :--- |
-| Wall Time (`elapsed_sec`) | `65.755 s` (`validate_deep=0.321 s`, `routing=58.11 s`, `zone_refill=4.885 s`, `verification=1.668 s`) |
-| Routing Output | `796` segments, `281` vias, `failed_connections=[]`, `ripup_reroute_rounds=1` (`3` recovered), `0` shorts |
-| BGA Fan-Out (`U1`, 256-ball, 1.0 mm) | `power_vias=75`, `signal_vias=16`, `vip_vias=56`, `escaped_inner_signals=19`, `warnings=[]` |
-| Diff-Pair Bundles | `4/4` TMDS river-routed (`astar_fallback=[]`): `TMDS_CLK=0.000 mm`, `TMDS_D0=0.001 mm`, `TMDS_D1=0.001 mm`, `TMDS_D2=0.000 mm` (`<= 0.15 mm`); `USB_D=0.048 mm` (`<= 1.0 mm`) |
-| Auto-Island (`In3.Cu`) | `+1V0`: `30` verts / `20` ties / `1` comp (bridged); `+1V8`: `30` verts / `17` ties / `1` comp (bridged); `0` warnings, `0` `VAL-POUR-002` errors |
-| SI/EMC Audit | `error_count=0`, `warning_count=0`, `waived_count=0` (`0` sharp bends, `0` skew warnings, `0` missing return vias, `0` far decaps, `0` keepout intrusions, `0` diff vias) |
-| Review Bundle | `reports/review_bundle.json` (`schema_version="1.0"`, `15` keys) |
+| Target | Wall Time | Segs / Vias | 4 Iron Laws (`ERC/Unconn/DRC/SI`) | Key Highlights |
+| :--- | ---: | :---: | :---: | :--- |
+| `demo1_diy_pwm_driver` (1L) | `7.234 s` | `96 / 0` | `0 / 0 / 0 / (0, 0)` | `validate_deep=(0, 0)`, `PI-001=0` |
+| `demo2_stm32_data_logger` (4L) | `30.709 s` | `506 / 132` | `0 / 0 / 0 / (0, 0)` | `4` diff pairs (`skew=0`), **`PI-001=0`** (down from `8`) |
+| `reference_4l_highspeed_eth` (4L) | `66.389 s` | `436 / 121` | `0 / 0 / 0 / (0, 2)` | `0` `SI-001`/`SI-002`, `2` `SI-003` warnings, **`PI-001=0`** (down from `4` warn / `32` info) |
+| `demo3_artix7_fpga_carrier` (6L) | `85.529 s` | `1,078 / 327` | `0 / 0 / 0 / (0, 15*)` | `bga_fanout` + TMDS river-routed (`skew=0`) + `auto_island`, **`PI-001=15`** (down from `74`) |
+| `demo3` (`--sch-multipage --skip-preview`) | `81.798 s` | `1,071 / 321` | `0 / 0 / 0 / (0, 11*)` | `4` `.kicad_sch` sheets, `ERC=0`, `0` DRC, `0` SI errors, **`PI-001=11`** (down from `77`) |
+
+  - *Notes: `SI` reports `(unwaived_errors, unwaived_warnings)`; Demo 3 warnings (`15*`, `11*`) are genuine `PI-001` power-integrity advisories after adding per-rail `fab.rail_currents_a` budgets and physics-based noise reduction in `scripts/_pipeline/power_integrity.py` (`0` `SI-001`/`SI-002`/`SI-003` errors). `ref4l` has `0` `SI-001`/`SI-002`/`PI-001` and `2` `SI-003` warnings (`missing_return_vias=2`). Gerber export (`--export-fab-pack`) was untouched and previously verified via `validate_gerbers.py` (`passed=True`, `0` dup hits).*
 
 ## [0.6.0] - 2026-12-23
 

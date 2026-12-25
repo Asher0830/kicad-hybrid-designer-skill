@@ -1174,6 +1174,8 @@ def _stage_export(
     fab_mode: str,
     spec_path: Path,
     eff_contract: dict[str, Any],
+    require_routed: bool = True,
+    routing_skipped: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
     """Stage 5: Optional lightweight manufacturing pack export."""
     if export_dir is None:
@@ -1200,7 +1202,12 @@ def _stage_export(
             gerber_val = validate_gerbers.validate_gerbers(export_dir, contract=eff_contract)
             write_utf8_no_bom(export_dir / "gerber_validation.json", json.dumps(gerber_val, indent=2) + "\n")
             if not gerber_val["passed"]:
-                export_errors = [*export_errors, *(f"GERBER: {e}" for e in gerber_val["errors"])]
+                blocking_errs = list(gerber_val["errors"])
+                if not require_routed or routing_skipped:
+                    _unrouted_tokens = ("Empty copper Gerber layer", "zero drill hits", "Empty solder mask layer")
+                    blocking_errs = [e for e in blocking_errs if not any(tok in e for tok in _unrouted_tokens)]
+                if blocking_errs:
+                    export_errors = [*export_errors, *(f"GERBER: {e}" for e in blocking_errs)]
         manifest = {
             "export_dir": str(export_dir),
             "kicad_cli_used": True,
@@ -1447,6 +1454,8 @@ def _run_post_build_stages(
         export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
         kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
         spec_path=spec_path, eff_contract=eff_contract,
+        require_routed=require_routed,
+        routing_skipped=(str((stages.get("routing") or {}).get("strategy") or "") == "skip"),
     )
     if export_stage is not None:
         stages["export"] = export_stage

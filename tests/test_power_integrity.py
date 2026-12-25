@@ -485,6 +485,275 @@ class TestPowerIntegrityCliContractAndPipeline(unittest.TestCase):
             self.assertIn("info_count", rb["si_emc_summary"])
             self.assertEqual(rb["si_emc_summary"]["power_integrity"]["params"]["rail_currents_a"]["+5V"], 3.5)
 
+    def test_parallel_webs_effective_width_and_zones_gated_trunk(self) -> None:
+        from unittest import mock
+
+        # 1) eff_nw = nw * parallel_webs prevents false positive on split return webs
+        board_web = {
+            "copper_layers": ["F.Cu", "In1.Cu", "B.Cu"],
+            "segments": [],
+            "arcs": [],
+            "vias": [
+                {"net": "+5V", "at": (3.0, 6.0), "size": 0.6, "drill": 0.3, "layers": ["F.Cu", "B.Cu"]},
+                {"net": "+5V", "at": (17.0, 6.0), "size": 0.6, "drill": 0.3, "layers": ["F.Cu", "B.Cu"]},
+            ],
+            "copper_zones": [
+                {
+                    "net": "+5V",
+                    "layer": "In1.Cu",
+                    "priority": 0,
+                    "clearance_mm": 0.2,
+                    "polygon": _rect_poly(0.0, 0.0, 20.0, 12.0),
+                    "filled_polygons": [],
+                }
+            ],
+            "footprints": [],
+        }
+        params_web = pi.resolve_power_audit_params(power_current_a=2.0, inner_copper_oz=0.5, temp_rise_c=20.0)
+        with mock.patch.object(
+            pi,
+            "analyze_polygon_min_neck_mm",
+            return_value={"min_neck_mm": 1.5, "parallel_webs": 3, "at_mm": [10.0, 6.0]},
+        ):
+            res_web = pi.check_power_copper_necking(board_web, params=params_web)
+        self.assertEqual([f for f in res_web["findings"] if f["kind"] == "pour_neck"], [])
+
+        # 2) zones-gated is_trunk: single short isolated segment on a pourless board is NOT flagged as trunk
+        board_short = {
+            "copper_layers": ["F.Cu", "B.Cu"],
+            "segments": [
+                {"net": "+5V", "layer": "F.Cu", "start": (10.0, 10.0), "end": (12.0, 10.0), "width": 0.25},
+            ],
+            "arcs": [],
+            "vias": [
+                {"net": "+5V", "at": (12.0, 10.0), "size": 0.5, "drill": 0.25, "layers": ["F.Cu", "B.Cu"]},
+            ],
+            "copper_zones": [],
+            "footprints": [
+                {
+                    "ref": "C1",
+                    "value": "100nF",
+                    "dnp": False,
+                    "pads": [
+                        {"net": "+5V", "at": (10.0, 10.0), "size": (0.8, 0.8), "layers": ["F.Cu"], "type": "smd"},
+                    ],
+                }
+            ],
+        }
+        params_short = pi.resolve_power_audit_params(power_current_a=2.0, copper_oz=1.0, temp_rise_c=20.0)
+        res_short = pi.check_power_copper_necking(board_short, params=params_short)
+        self.assertEqual([f for f in res_short["findings"] if f["kind"] == "via_capacity"], [])
+
+    def test_submerged_trace_and_inner_escape_via_exemptions(self) -> None:
+        # 1) Narrow trace completely submerged inside same-net pour -> 0 trace_neck findings;
+        #    narrow trace outside pour -> caught.
+        board = {
+            "copper_layers": ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            "segments": [
+                {"net": "+3V3", "layer": "In2.Cu", "start": (5.0, 5.0), "end": (15.0, 5.0), "width": 0.25},
+                {"net": "+3V3", "layer": "In2.Cu", "start": (35.0, 5.0), "end": (45.0, 5.0), "width": 0.25},
+            ],
+            "arcs": [],
+            "vias": [],
+            "copper_zones": [
+                {
+                    "net": "+3V3",
+                    "layers": ["In2.Cu"],
+                    "priority": 0,
+                    "clearance_mm": 0.2,
+                    "polygon": _rect_poly(0.0, 0.0, 20.0, 10.0),
+                    "filled_polygons": [{"layer": "In2.Cu", "points": _rect_poly(0.0, 0.0, 20.0, 10.0)}],
+                }
+            ],
+            "footprints": [],
+        }
+        params = pi.resolve_power_audit_params(power_current_a=1.0, inner_copper_oz=0.5, temp_rise_c=20.0)
+        res = pi.check_power_copper_necking(board, params=params)
+        t_hits = [f for f in res["findings"] if f["kind"] == "trace_neck"]
+        self.assertEqual(len(t_hits), 1, t_hits)
+        self.assertAlmostEqual(t_hits[0]["at_mm"][0], 40.0, places=1)
+
+        # 2) Inner-layer short pad-escape via stub (<= 3.0 mm touching via <= 2.5 mm from SMD pad) exempted;
+        #    mid-trunk (no pad-escape via) and long (> 3.0 mm) runs still caught.
+        board_esc = {
+            "copper_layers": ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            "segments": [
+                {"net": "+1V8", "layer": "In2.Cu", "start": (10.0, 10.0), "end": (12.5, 10.0), "width": 0.25},
+                {"net": "+1V8", "layer": "In2.Cu", "start": (30.0, 10.0), "end": (32.5, 10.0), "width": 0.25},
+                {"net": "+1V8", "layer": "In2.Cu", "start": (50.0, 10.0), "end": (54.0, 10.0), "width": 0.25},
+            ],
+            "arcs": [],
+            "vias": [
+                {"net": "+1V8", "at": (10.0, 10.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                {"net": "+1V8", "at": (50.0, 10.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            ],
+            "copper_zones": [],
+            "footprints": [
+                {
+                    "ref": "U1",
+                    "value": "IC",
+                    "dnp": False,
+                    "pads": [
+                        {"net": "+1V8", "at": (9.0, 10.0), "size": (0.5, 0.5), "layers": ["F.Cu"], "type": "smd"},
+                        {"net": "+1V8", "at": (49.0, 10.0), "size": (0.5, 0.5), "layers": ["F.Cu"], "type": "smd"},
+                    ],
+                }
+            ],
+        }
+        res_esc = pi.check_power_copper_necking(board_esc, params=params)
+        esc_hits = sorted([f for f in res_esc["findings"] if f["kind"] == "trace_neck"], key=lambda x: x["at_mm"][0])
+        self.assertEqual(len(esc_hits), 2, esc_hits)
+        self.assertAlmostEqual(esc_hits[0]["at_mm"][0], 31.25, places=1)
+        self.assertAlmostEqual(esc_hits[1]["at_mm"][0], 52.0, places=1)
+
+    def test_single_tie_pocket_minor_fragment_and_parallel_plane_sharing(self) -> None:
+        # 1) Large multi-tie plane with a short (<= 3.0 mm) single-tie pocket -> ignored
+        single_tie_poly = [
+            (0.0, 8.0), (3.0, 8.0), (3.0, 9.75), (4.0, 9.75), (4.0, 0.0), (24.0, 0.0),
+            (24.0, 20.0), (4.0, 20.0), (4.0, 10.25), (3.0, 10.25), (3.0, 12.0), (0.0, 12.0),
+        ]
+        ties_single = [(1.5, 10.0), (8.0, 4.0), (14.0, 4.0), (20.0, 4.0), (8.0, 16.0), (14.0, 16.0), (20.0, 16.0)]
+        res_single = pi.analyze_polygon_min_neck_mm(single_tie_poly, ties_single, grid_mm=0.25, max_neckdown_len_mm=3.0)
+        self.assertIsNotNone(res_single)
+        self.assertGreaterEqual(res_single["min_neck_mm"], 10.0, res_single)
+
+        # 2) Same 1.0 mm bridge, but long neck (> 3.0 mm) -> still caught
+        long_single_poly = [
+            (0.0, 8.0), (3.0, 8.0), (3.0, 9.75), (8.0, 9.75), (8.0, 0.0), (28.0, 0.0),
+            (28.0, 20.0), (8.0, 20.0), (8.0, 10.25), (3.0, 10.25), (3.0, 12.0), (0.0, 12.0),
+        ]
+        ties_long = [(1.5, 10.0), (12.0, 4.0), (18.0, 4.0), (24.0, 4.0), (12.0, 16.0), (18.0, 16.0), (24.0, 16.0)]
+        res_long = pi.analyze_polygon_min_neck_mm(long_single_poly, ties_long, grid_mm=0.25, max_neckdown_len_mm=3.0)
+        self.assertIsNotNone(res_long)
+        self.assertLess(res_long["min_neck_mm"], 1.5, res_long)
+
+        # 3) Genuine 3-vs-3 multi-tie split across short 0.5 mm bridge -> still caught
+        split_poly = [
+            (0.0, 0.0), (10.0, 0.0), (10.0, 9.75), (11.0, 9.75), (11.0, 0.0), (21.0, 0.0),
+            (21.0, 20.0), (11.0, 20.0), (11.0, 10.25), (10.0, 10.25), (10.0, 20.0), (0.0, 20.0),
+        ]
+        ties_split = [(3.0, 5.0), (3.0, 10.0), (3.0, 15.0), (18.0, 5.0), (18.0, 10.0), (18.0, 15.0)]
+        res_split = pi.analyze_polygon_min_neck_mm(split_poly, ties_split, grid_mm=0.25, max_neckdown_len_mm=3.0)
+        self.assertIsNotNone(res_split)
+        self.assertLess(res_split["min_neck_mm"], 1.2, res_split)
+
+        # 4) Minor secondary filled_polygon fragment (< 8% area & < 10 mm) skipped;
+        #    parallel dual planes (In1.Cu + In4.Cu) share DC current equally at 0.5 oz each.
+        main_poly = _rect_poly(0.0, 0.0, 40.0, 20.0)
+        tiny_sliver = [
+            (50.0, 0.0), (52.0, 0.0), (52.0, 2.0), (52.5, 2.0), (52.5, 0.0), (54.5, 0.0),
+            (54.5, 2.5), (52.5, 2.5), (52.5, 2.3), (52.0, 2.3), (52.0, 2.5), (50.0, 2.5),
+        ]
+        board_par = {
+            "copper_layers": ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"],
+            "segments": [],
+            "arcs": [],
+            "vias": [
+                {"net": "GND", "at": (5.0, 10.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                {"net": "GND", "at": (35.0, 10.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                {"net": "GND", "at": (51.0, 1.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                {"net": "GND", "at": (53.5, 1.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            ],
+            "copper_zones": [
+                {
+                    "net": "GND",
+                    "layers": ["In1.Cu", "In4.Cu"],
+                    "priority": 0,
+                    "clearance_mm": 0.2,
+                    "polygon": main_poly,
+                    "filled_polygons": [
+                        {"layer": "In1.Cu", "points": main_poly},
+                        {"layer": "In1.Cu", "points": tiny_sliver},
+                        {"layer": "In4.Cu", "points": main_poly},
+                    ],
+                }
+            ],
+            "footprints": [],
+        }
+        # Pinched 1.0 mm bridge on 3-vs-3 dual planes at 1.0 A total -> 0.5 A per 0.5 oz inner plane (needs ~0.39 mm < 1.0 mm)
+        split_40 = [
+            (0.0, 0.0), (19.0, 0.0), (19.0, 9.5), (21.0, 9.5), (21.0, 0.0), (40.0, 0.0),
+            (40.0, 20.0), (21.0, 20.0), (21.0, 10.5), (19.0, 10.5), (19.0, 20.0), (0.0, 20.0),
+        ]
+        board_par["copper_zones"][0]["filled_polygons"][0]["points"] = split_40
+        board_par["copper_zones"][0]["filled_polygons"][2]["points"] = split_40
+        board_par["vias"].extend([
+            {"net": "GND", "at": (5.0, 5.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            {"net": "GND", "at": (5.0, 15.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            {"net": "GND", "at": (35.0, 5.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            {"net": "GND", "at": (35.0, 15.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+        ])
+        params_par = pi.resolve_power_audit_params(power_current_a=1.0, inner_copper_oz=0.5, temp_rise_c=20.0)
+        res_par = pi.check_power_copper_necking(board_par, params=params_par)
+        self.assertEqual([f for f in res_par["findings"] if f["kind"] == "pour_neck"], [], res_par["findings"])
+
+    def test_minor_sliver_and_passive_only_pair_not_flagged_as_via_trunk(self) -> None:
+        main_poly = _rect_poly(0.0, 0.0, 40.0, 20.0)
+        tiny_sliver = _rect_poly(50.0, 0.0, 53.0, 3.0)
+        board = {
+            "copper_layers": ["F.Cu", "In1.Cu", "B.Cu"],
+            "segments": [
+                # Passive-only 2-cap pair joined by 3.6 mm (< 8.0 mm)
+                {"net": "+5V", "layer": "F.Cu", "start": (10.0, 10.0), "end": (13.6, 10.0), "width": 0.4},
+                # Active long trunk (>= 8.0 mm) bridged by 1 via -> MUST still be flagged
+                {"net": "+5V", "layer": "F.Cu", "start": (10.0, 30.0), "end": (20.0, 30.0), "width": 0.4},
+                {"net": "+5V", "layer": "B.Cu", "start": (20.0, 30.0), "end": (30.0, 30.0), "width": 0.4},
+            ],
+            "arcs": [],
+            "vias": [
+                # Via stitching passive-only 2-cap pair to In1.Cu main plane
+                {"net": "+5V", "at": (13.6, 10.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                # Via stitching tiny sliver to F.Cu short stub
+                {"net": "+5V", "at": (51.5, 1.5), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+                # Via bridging real long trunk
+                {"net": "+5V", "at": (20.0, 30.0), "size": 0.45, "drill": 0.2, "layers": ["F.Cu", "B.Cu"]},
+            ],
+            "copper_zones": [
+                {
+                    "net": "+5V",
+                    "layers": ["In1.Cu"],
+                    "priority": 0,
+                    "clearance_mm": 0.2,
+                    "polygon": main_poly,
+                    "filled_polygons": [
+                        {"layer": "In1.Cu", "points": main_poly},
+                        {"layer": "In1.Cu", "points": tiny_sliver},
+                    ],
+                }
+            ],
+            "footprints": [
+                {
+                    "ref": "C1",
+                    "value": "10uF",
+                    "dnp": False,
+                    "pads": [{"net": "+5V", "at": (10.0, 10.0), "size": (0.8, 0.8), "layers": ["F.Cu"], "type": "smd"}],
+                },
+                {
+                    "ref": "C2",
+                    "value": "100nF",
+                    "dnp": False,
+                    "pads": [{"net": "+5V", "at": (13.6, 10.0), "size": (0.6, 0.6), "layers": ["F.Cu"], "type": "smd"}],
+                },
+                {
+                    "ref": "U1",
+                    "value": "REG",
+                    "dnp": False,
+                    "pads": [{"net": "+5V", "at": (10.0, 30.0), "size": (0.8, 0.8), "layers": ["F.Cu"], "type": "smd"}],
+                },
+                {
+                    "ref": "U2",
+                    "value": "LOAD",
+                    "dnp": False,
+                    "pads": [{"net": "+5V", "at": (30.0, 30.0), "size": (0.8, 0.8), "layers": ["B.Cu"], "type": "smd"}],
+                },
+            ],
+        }
+        params = pi.resolve_power_audit_params(power_current_a=1.5, inner_copper_oz=0.5, temp_rise_c=20.0)
+        res = pi.check_power_copper_necking(board, params=params)
+        va_hits = [f for f in res["findings"] if f["kind"] == "via_capacity"]
+        self.assertEqual(len(va_hits), 1, va_hits)
+        self.assertAlmostEqual(va_hits[0]["at_mm"][0], 20.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

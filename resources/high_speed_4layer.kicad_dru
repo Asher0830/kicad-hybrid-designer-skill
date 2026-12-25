@@ -12,31 +12,6 @@
   (constraint clearance (min 0.45mm))
 )
 
-(rule "Generic Differential Pair Skew Limit"
-  (condition "A.NetClass == 'DIFF_PAIR'")
-  (constraint skew (max 0.5mm))
-)
-
-(rule "USB Differential Pair Skew Limit"
-  (condition "A.NetClass == 'USB_DIFF'")
-  (constraint skew (max 1.0mm))
-)
-
-(rule "TMDS Differential Pair Skew Limit"
-  (condition "A.NetClass == 'TMDS_DIFF'")
-  (constraint skew (max 0.15mm))
-)
-
-(rule "LVDS Differential Pair Skew Limit"
-  (condition "A.NetClass == 'LVDS'")
-  (constraint skew (max 0.25mm))
-)
-
-(rule "CAN Differential Pair Skew Limit"
-  (condition "A.NetClass == 'CAN_DIFF'")
-  (constraint skew (max 1.0mm))
-)
-
 (rule "RF 50-Ohm Keepout Zone Disallow"
   (condition "A.insideArea('RF_KEEPOUT')")
   (constraint disallow track zone)

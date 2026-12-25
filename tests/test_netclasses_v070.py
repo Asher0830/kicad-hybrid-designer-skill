@@ -141,6 +141,31 @@ class TestNetClassSSOT(unittest.TestCase):
             found = resolve_footprint_file("Connector_Video:HDMI_Test", [Path(td)])
             self.assertEqual(found, target)
 
+    def test_per_pair_skew_rules_and_no_class_wide_skew(self) -> None:
+        dru_path = Path(__file__).resolve().parent.parent / "resources" / "high_speed_4layer.kicad_dru"
+        dru_text = dru_path.read_text(encoding="utf-8")
+        self.assertNotIn("(constraint skew", dru_text)
+
+        contract = {
+            "project": "skew_ssot_test",
+            "board": {"width_mm": 80, "height_mm": 60, "layers": 4},
+            "fab": {"mode": "jlcpcb-4l-highspeed", "stackup": "jlc-4l-3313"},
+            "netclasses": {
+                "TMDS_DIFF": ["TMDS_CLK_P", "TMDS_CLK_N", "TMDS_D0_P", "TMDS_D0_N"],
+                "CAN_DIFF": ["CAN_H", "CAN_L"],
+            },
+            "components": [],
+        }
+        fab_rules = calc_impedance.compute_fab_rules(contract)
+        merged = fab_rules["merged_dru"]
+        self.assertIn('Computed Diff Pair TMDS_CLK Skew', merged)
+        self.assertIn('Computed Diff Pair TMDS_D0 Skew', merged)
+        self.assertIn('Computed Diff Pair CAN Skew', merged)
+        self.assertIn("A.NetName == 'TMDS_CLK_P' || A.NetName == 'TMDS_CLK_N'", merged)
+        self.assertIn("A.NetName == 'CAN_H' || A.NetName == 'CAN_L'", merged)
+        self.assertNotIn("A.inDiffPair('TMDS_DIFF')", merged)
+        self.assertNotIn("A.inDiffPair('CAN_DIFF')", merged)
+
 
 if __name__ == "__main__":
     unittest.main()

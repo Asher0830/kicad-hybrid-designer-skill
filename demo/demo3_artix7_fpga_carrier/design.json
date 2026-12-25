@@ -28,7 +28,17 @@
     },
     "power_current_a": 1.2,
     "temp_rise_c": 20.0,
-    "copper_oz": 1.0
+    "copper_oz": 1.0,
+    "rail_currents_a": {
+      "+5V": 1.0,
+      "+1V0": 0.8,
+      "+1V8": 0.3,
+      "+3V3": 0.5,
+      "SW_1V0": 0.8,
+      "SW_1V8": 0.3,
+      "SW_3V3": 0.5,
+      "GND": 1.0
+    }
   },
   "netclasses": {
     "POWER": [

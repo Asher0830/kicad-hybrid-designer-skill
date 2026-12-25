@@ -15,7 +15,7 @@ if __package__ == "scripts._routing":
         check_pour_coverage_and_occlusion,
     )
     from .._scaffold.contract import new_uuid
-    from .._sexp import QuotedStr, find_all_sub, find_sub
+    from .._sexp import QuotedStr, find_all_sub, find_sub, resolve_net_name
 else:
     from _routing.common import extract_routing_context
     from _scaffold._validate_geometry import (
@@ -25,7 +25,7 @@ else:
         check_pour_coverage_and_occlusion,
     )
     from _scaffold.contract import new_uuid
-    from _sexp import QuotedStr, find_all_sub, find_sub
+    from _sexp import QuotedStr, find_all_sub, find_sub, resolve_net_name
 
 
 def _rf(val: float) -> float:
@@ -262,7 +262,7 @@ def _bridge_components(
             px, py = node
             mask[px * ny + py] = 1
             main_comp.add((px, py))
-            for dx, dy in ((1, 0), (0, 1)):
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 sx, sy = px + dx, py + dy
                 if 0 <= sx < nx and 0 <= sy < ny:
                     si = sx * ny + sy
@@ -432,7 +432,7 @@ def _simplify_orth_poly(
     cur = _merge_collinear_orth(poly)
     if len(cur) <= max_verts:
         return cur
-    own_req = [max(0.0, min(0.24, _min_dist_to_poly_edges_2d(ox, oy, cur) - 1e-4)) for ox, oy, _ in own_pts]
+    own_req = [max(0.0, min(0.55, _min_dist_to_poly_edges_2d(ox, oy, cur) - 1e-4)) for ox, oy, _ in own_pts]
     for_req = [max(0.10, min(0.24, _min_dist_to_poly_edges_2d(fx, fy, cur) - 1e-4)) for fx, fy, _ in foreign_pts]
     cur_area = abs(_signed_area(cur))
     while len(cur) > max_verts:
@@ -572,7 +572,7 @@ def _process_layer_islands(
                 cx, cy = _cell_coords(x0, y0, ix, iy, grid_mm)
                 d_own = min(math.hypot(cx - ox_t, cy - oy_t) for ox_t, oy_t, _ in own_ties)
                 d_oth = min((math.hypot(cx - tx, cy - ty) for _, (tx, ty, _) in other_pour_ties), default=1e9)
-                if d_own <= 0.65 or d_own < d_oth - 1e-4:
+                if d_own <= 0.95 or d_own < d_oth - 1e-4:
                     mask[idx] = 1
 
         tie_cells: set[tuple[int, int]] = set()
@@ -680,12 +680,17 @@ def generate_auto_islands(
         all_pour_errs.extend(errs)
 
     if replaced_keys:
+        id_to_net = {v: k for k, v in net_to_id.items()}
         kept: list[Any] = []
         for node in pcb_root:
             if isinstance(node, list) and node and node[0] == "zone":
                 nn = find_sub(node, "net_name")
+                if nn and len(nn) >= 2:
+                    znet = str(nn[1])
+                else:
+                    n_sub = find_sub(node, "net")
+                    znet = resolve_net_name(n_sub[1], id_to_net) if (n_sub and len(n_sub) >= 2) else ""
                 ly_n = find_sub(node, "layer")
-                znet = str(nn[1]) if (nn and len(nn) >= 2) else ""
                 zly = str(ly_n[1]) if (ly_n and len(ly_n) >= 2) else ""
                 if (znet, zly) in replaced_keys:
                     continue
