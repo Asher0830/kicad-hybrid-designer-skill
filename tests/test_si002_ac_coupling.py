@@ -231,6 +231,37 @@ class TestSi002AcCoupling(unittest.TestCase):
         ]
         self.assertEqual(bad, [], msg=bad)
 
+    def test_zero_ohm_vendor_prefixed_values_and_pcie_merge(self) -> None:
+        for val in (
+            "0", "0.0", "0R", "0R0", "0ohm", "0 Ω",
+            "R_0R_0402", "R_0R_22.4A_0603", "0R_0402", "0R 0402", "RES-0R0-0402",
+        ):
+            self.assertTrue(audit_si_emc._is_zero_ohm_resistor_value(val), msg=val)
+        for val in (
+            "R_470R_0402", "R_200R_0402", "R_4x100R_0402_array",
+            "0.1R", "0.05R", "1.0R", "10.0R", "0R1", "0R05", "0402", "100ohm",
+        ):
+            self.assertFalse(audit_si_emc._is_zero_ohm_resistor_value(val), msg=val)
+
+        fps = [
+            _make_fp("U1", "CM4", [("1", 0.0, 0.0, "NVMe.TX1_P"), ("2", 0.0, 2.0, "NVMe.TX1_N")]),
+            _make_fp("R216", "R_0R_0402", [("1", 10.0, 0.0, "NVMe.TX1_P"), ("2", 11.0, 0.0, "T1_P")]),
+            _make_fp("R217", "R_0R_0402", [("1", 10.0, 2.0, "NVMe.TX1_N"), ("2", 11.0, 2.0, "T1_N")]),
+            _make_fp("J2", "M2", [("1", 21.0, 0.0, "T1_P"), ("2", 21.0, 2.0, "T1_N")]),
+        ]
+        segs = [
+            _seg("NVMe.TX1_P", 0.0, 0.0, 10.0, 0.0),
+            _seg("T1_P", 11.0, 0.0, 21.0, 0.0),
+            _seg("NVMe.TX1_N", 0.0, 2.0, 10.0, 2.0),
+            _seg("T1_N", 11.0, 2.0, 21.0, 2.0),
+        ]
+        metrics, warns = audit_si_emc.analyze_diff_pair_skews(segs, max_skew_mm=0.5, footprints=fps)
+        self.assertEqual(warns, [])
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(metrics[0]["p_nets"], ["NVMe.TX1_P", "T1_P"])
+        self.assertEqual(metrics[0]["n_nets"], ["NVMe.TX1_N", "T1_N"])
+        self.assertEqual({e["ref"] for e in metrics[0]["series_elements"]}, {"R216", "R217"})
+
 
 if __name__ == "__main__":
     unittest.main()

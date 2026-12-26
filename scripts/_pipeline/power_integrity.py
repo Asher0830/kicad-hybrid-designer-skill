@@ -28,13 +28,13 @@ COPPER_TEMP_COEFF = 0.00393
 
 _POWER_NETCLASSES = frozenset({"POWER"})
 _PWR_NON_RAIL_RE = re.compile(
-    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK)(?![A-Z0-9])",
+    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK|FB|CEC|HPD|SCL|SDA)(?![A-Z0-9])",
     re.IGNORECASE,
 )
 _PWR_DIFF_SENSE_RE = re.compile(r"^V(?:IN|OUT|REF|SENSE)[+-]$", re.IGNORECASE)
 _PWR_VOLT_RE = re.compile(r"(?<![A-Z0-9])[+-]?\d+(?:\.\d+)?V\d*[A-Z]?(?![A-Z0-9])", re.IGNORECASE)
 _PWR_KW_RE = re.compile(
-    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBAT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
+    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBATT?|BATT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
     re.IGNORECASE,
 )
 _PWR_RAIL_RE = re.compile(r"^\+?\d+V\d+$", re.IGNORECASE)

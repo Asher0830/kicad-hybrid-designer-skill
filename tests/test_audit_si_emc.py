@@ -1229,6 +1229,49 @@ class TestPhase1SiEmcCalibration(unittest.TestCase):
         self.assertEqual(suggestions[1]["priority"], "medium")
         self.assertEqual(suggestions[1]["severity"], "warning")
 
+    def test_blind_test_regressions_si001_0deg_pi001_batt_fb_hdmi_and_si003_power_skip(self) -> None:
+        from scripts._pipeline import power_integrity as pi
+
+        # [SI-001] 0.0 deg collinear overlap on HS nets must not fall through into warning
+        for hs_net in ("UART_TX", "/Compute module/USB.D_N"):
+            overlap = [
+                {"net": hs_net, "layer": "F.Cu", "start": (0.0, 0.0), "end": (10.0, 0.0)},
+                {"net": hs_net, "layer": "F.Cu", "start": (10.0, 0.0), "end": (4.0, 0.0)},
+            ]
+            self.assertEqual(audit_si_emc.check_acute_bends(overlap), [], msg=hs_net)
+
+        bend_90 = [
+            {"net": "UART_TX", "layer": "F.Cu", "start": (0.0, 0.0), "end": (10.0, 0.0)},
+            {"net": "UART_TX", "layer": "F.Cu", "start": (10.0, 0.0), "end": (10.0, 10.0)},
+        ]
+        hits_90 = audit_si_emc.check_acute_bends(bend_90)
+        self.assertEqual(len(hits_90), 1)
+        self.assertEqual(hits_90[0]["severity"], "warning")
+
+        # [PI-001] +BATT/VBAT/VBATT included; FB_* and *.{CEC,HPD,SCL,SDA} excluded
+        for pwr_ok in ("+BATT", "VBAT", "VBATT", "/Power/+BATT"):
+            self.assertTrue(pi.is_power_audit_net(pwr_ok), msg=pwr_ok)
+            self.assertTrue(audit_si_emc.is_pwr_name(pwr_ok), msg=pwr_ok)
+        for pwr_no in (
+            "/Supply/FB_3V3",
+            "/Supply/FB_5V",
+            "/Compute module/Pf_5V.CEC",
+            "/Compute module/Pf_5V.HPD",
+            "/Compute module/Pf_5V.SCL",
+            "/Compute module/Pf_5V.SDA",
+        ):
+            self.assertFalse(pi.is_power_audit_net(pwr_no), msg=pwr_no)
+            self.assertFalse(audit_si_emc.is_pwr_name(pwr_no), msg=pwr_no)
+
+        # [SI-003] power-net vias must be skipped even when leaf starts with USB_
+        vias = [
+            {"at": (10.0, 10.0), "net": "/USB/USB_3V3"},
+            {"at": (12.0, 10.0), "net": "/USB/USB_1V2"},
+            {"at": (14.0, 10.0), "net": "/USB_N"},
+        ]
+        ret_hits = audit_si_emc.check_return_vias(vias, 2.0)
+        self.assertEqual([h["net"] for h in ret_hits], ["/USB_N"])
+
 
 if __name__ == "__main__":
     unittest.main()

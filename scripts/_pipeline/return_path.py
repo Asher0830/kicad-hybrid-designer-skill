@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import pairwise
 
 if __package__ == "scripts._pipeline":
@@ -28,11 +28,16 @@ def _coords(p: Point) -> list[float]:
     return [round(q, 3) for q in p]
 
 
+def _poly_area(pts: list[Point]) -> float:
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, [*pts[1:], pts[0]]))) * 0.5
+
+
 class _Island:
     """Even-odd scanlines preserve KiCad's keyhole cuts through filled polygons."""
 
     def __init__(self, net: str, priority: int, pts: list[Point], filled: bool):
         self.net, self.priority, self.filled = net, priority, filled
+        self.area = _poly_area(pts)
         xs, ys = zip(*pts)
         self.bounds = min(xs), min(ys), max(xs), max(ys)
         self.rows = defaultdict(list)
@@ -247,8 +252,43 @@ def _severity(net: str, classes: set[str], pairs: set[str], groups: set[str]) ->
     return None
 
 
+def _local_plane_net(at: Point, via_size: float, islands: list[_Island], fallback: str) -> str:
+    hits = [i.net for i in islands if i.contains(*at)]
+    if hits:
+        return next((n for n in hits if is_gnd_name(n)), hits[0])
+    vx, vy = at
+    base_r = max(0.0, float(via_size or 0.6)) / 2.0
+    max_r = base_r + 1.5
+    cands = [
+        i for i in islands
+        if i.bounds[0] <= vx + max_r and i.bounds[2] >= vx - max_r
+        and i.bounds[1] <= vy + max_r and i.bounds[3] >= vy - max_r
+    ]
+    for extra in (0.5, 1.0, 1.5):
+        r = base_r + extra
+        found: Counter[str] = Counter()
+        for k in range(8):
+            ang = k * (math.pi / 4.0)
+            px, py = vx + r * math.cos(ang), vy + r * math.sin(ang)
+            for isl in cands:
+                if isl.contains(px, py):
+                    found[isl.net] += 1
+                    break
+        if found:
+            gnd_found = {n: c for n, c in found.items() if is_gnd_name(n)}
+            pool = gnd_found or found
+            return max(pool, key=pool.__getitem__)
+    return fallback
+
+
 def _via_checks(data, paths, planes, refs, severity):
     layers = data["copper_layers"]
+    dominant: dict[str, str] = {}
+    for ly, isls in planes.items():
+        areas: dict[str, float] = defaultdict(float)
+        for isl in isls:
+            areas[isl.net] += isl.area
+        dominant[ly] = max(areas, key=areas.__getitem__) if areas else ""
     by_terminal = defaultdict(set)
     for (net, layer), tracks in paths.items():
         for track in tracks:
@@ -268,10 +308,10 @@ def _via_checks(data, paths, planes, refs, severity):
         planes_used = sorted({refs[ly] for ly in touched if ly in refs}, key=layers.index)
         if len(planes_used) < 2:
             continue
-        nearby = []
-        for ly in planes_used:
-            candidates = [i.net for i in planes[ly] if i.contains(*at)]
-            nearby.extend(candidates or [i.net for i in planes[ly]])
+        nearby = [_local_plane_net(at, via.get("size", 0.6), planes[ly], dominant[ly]) for ly in planes_used]
+        nearby = [n for n in nearby if n]
+        if not nearby:
+            continue
         return_net = next((n for n in nearby if is_gnd_name(n)), nearby[0])
         matches = []
         for hole in data["vias"]:

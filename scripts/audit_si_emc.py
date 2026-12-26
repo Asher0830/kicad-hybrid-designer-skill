@@ -176,13 +176,13 @@ _CAP_UNIT_SCALE_UF = {
 
 
 _PWR_NON_RAIL_RE = re.compile(
-    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK)(?![A-Z0-9])",
+    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK|FB|CEC|HPD|SCL|SDA)(?![A-Z0-9])",
     re.IGNORECASE,
 )
 _PWR_DIFF_SENSE_RE = re.compile(r"^V(?:IN|OUT|REF|SENSE)[+-]$", re.IGNORECASE)
 _PWR_VOLT_RE = re.compile(r"(?<![A-Z0-9])[+-]?\d+(?:\.\d+)?V\d*[A-Z]?(?![A-Z0-9])", re.IGNORECASE)
 _PWR_KW_RE = re.compile(
-    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBAT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
+    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBATT?|BATT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
     re.IGNORECASE,
 )
 _HS_NON_SIGNAL_RE = re.compile(
@@ -797,7 +797,7 @@ def check_acute_bends(
                     angle_deg = math.degrees(math.acos(cos_ang))
                     if 1.0 <= angle_deg < 85.0:
                         sev = "error"
-                    elif angle_deg <= 92.0 and hs_90_enabled:
+                    elif 85.0 <= angle_deg <= 92.0 and hs_90_enabled:
                         sev = "warning"
                     else:
                         continue
@@ -1193,17 +1193,20 @@ def _compute_diff_net_length_mm(
     return raw_total, raw_total, False
 
 
-_ZERO_OHM_RE = re.compile(r"^0+(?:\.0+)?\s*(?:R0*|OHM|Ω)?$", re.IGNORECASE)
-_AC_PWR_EXACT_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VDD|VCC|VBUS|VIN|VSYS|VBAT|\+?\d+V\d+|\d+\.\d+V)$", re.IGNORECASE)
+_ZERO_OHM_RE = re.compile(
+    r"(?:^0+(?:\.0+)?$)|(?:(?<![A-Z0-9.])0+(?:\.0+)?\s*(?:R0*|OHM|Ω)(?![A-Z0-9.]))",
+    re.IGNORECASE,
+)
+_AC_PWR_EXACT_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VDD|VCC|VBUS|VIN|VSYS|VBATT?|\+?BATT|\+?\d+V\d+|\d+\.\d+V)$", re.IGNORECASE)
 _PASSIVE_REF_RE = re.compile(r"^([CR])(?:\d+|_|$)", re.IGNORECASE)
 
 
 def _is_zero_ohm_resistor_value(value: str | None) -> bool:
-    """Return True only for 0 / 0.0 / 0R / 0R0 / 0ohm / 0Ω jumper resistors."""
+    """Return True for 0-ohm jumper resistor values (including vendor-prefixed/packaged forms)."""
     text = str(value or "").strip()
     if not text:
         return False
-    return bool(_ZERO_OHM_RE.match(text))
+    return bool(_ZERO_OHM_RE.search(text))
 
 
 def _is_power_or_gnd_net(
@@ -1605,7 +1608,7 @@ def check_return_vias(
     warnings: list[dict] = []
     for v in vias:
         name = v["net"]
-        if not name or is_gnd_name(name):
+        if not name or is_gnd_name(name) or is_pwr_name(name):
             continue
         if has_pro:
             classes = _resolve_net_classes(name, pro_netclasses, pro_patterns)

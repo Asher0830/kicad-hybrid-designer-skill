@@ -80,3 +80,51 @@ class TestReturnPath(unittest.TestCase):
         )
         self.assertEqual(len(gaps3), 1)
 
+    def test_si008_prefers_local_or_dominant_plane_over_distant_higher_priority_gndd(self):
+        # Keyhole cutout around (6, 4) inside large priority=0 GND plane [0..30, 0..10]
+        gnd_with_hole = [
+            (0, 0), (30, 0), (30, 10), (0, 10),
+            (0, 4), (5.3, 4), (5.3, 3.3), (6.7, 3.3), (6.7, 4.7), (5.3, 4.7), (5.3, 4), (0, 4),
+        ]
+        # Keyhole cutout around (45, 5) inside small priority=5 GNDD island [40..50, 0..10]
+        gndd_with_hole = [
+            (40, 0), (50, 0), (50, 10), (40, 10),
+            (40, 5), (44.3, 5), (44.3, 4.3), (45.7, 4.3), (45.7, 5.7), (44.3, 5.7), (44.3, 5), (40, 5),
+        ]
+        zones = []
+        for ly in ("In1.Cu", "In2.Cu"):
+            zones.append({"net": "GND", "layers": [ly], "priority": 0,
+                          "filled_polygons": [{"layer": ly, "points": gnd_with_hole}]})
+            zones.append({"net": "GNDD", "layers": [ly], "priority": 5,
+                          "filled_polygons": [{"layer": ly, "points": gndd_with_hole}]})
+        # Signal via at (6, 4) with nearby GND stitch at (6, 5) must NOT be hijacked by GNDD
+        segs = [
+            track("F.Cu", (1, 4), (6, 4)), track("B.Cu", (6, 4), (12, 4)),
+            track("F.Cu", (41, 5), (45, 5)), track("B.Cu", (45, 5), (49, 5)),
+        ]
+        v_gnd_area = {"net": "USB_P", "at": (6, 4), "layers": ["F.Cu", "B.Cu"], "size": 0.4}
+        stitch_gnd = {"net": "GND", "at": (6, 5), "layers": ["F.Cu", "B.Cu"], "size": 0.4}
+        # Signal via at (45, 5) inside GNDD island with no GNDD stitch must flag GNDD
+        v_gndd_area = {"net": "USB_P", "at": (45, 5), "layers": ["F.Cu", "B.Cu"], "size": 0.4}
+        _, stitches, _ = run(segs, zones, [v_gnd_area, stitch_gnd, v_gndd_area])
+        self.assertEqual(len(stitches), 1)
+        self.assertEqual(stitches[0]["via_at_mm"], [45, 5])
+        self.assertEqual(stitches[0]["reference_net"], "GNDD")
+
+        # Huge cutout (> probe ring max_r) falls back to largest-area net (GND), not priority=5 GNDD
+        big_void_gnd = [
+            (0, 0), (30, 0), (30, 10), (0, 10),
+            (0, 5), (10, 5), (10, 1), (20, 1), (20, 9), (10, 9), (10, 5), (0, 5),
+        ]
+        zones_void = []
+        for ly in ("In1.Cu", "In2.Cu"):
+            zones_void.append({"net": "GND", "layers": [ly], "priority": 0,
+                               "filled_polygons": [{"layer": ly, "points": big_void_gnd}]})
+            zones_void.append({"net": "GNDD", "layers": [ly], "priority": 5,
+                               "filled_polygons": [{"layer": ly, "points": [(40, 0), (45, 0), (45, 5), (40, 5)]}]})
+        v_void = {"net": "USB_P", "at": (15, 5), "layers": ["F.Cu", "B.Cu"], "size": 0.4}
+        segs_void = [track("F.Cu", (11, 5), (15, 5)), track("B.Cu", (15, 5), (19, 5))]
+        _, stitches_void, _ = run(segs_void, zones_void, [v_void])
+        self.assertEqual(len(stitches_void), 1)
+        self.assertEqual(stitches_void[0]["reference_net"], "GND")
+
