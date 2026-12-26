@@ -141,9 +141,9 @@ FAB_DESIGN_RULES: dict[str, dict[str, float]] = {
         "min_via_annular_width": 0.1,
     },
     "jlcpcb-6l-highspeed": {
-        "min_through_hole_diameter": 0.2,
+        "min_through_hole_diameter": 0.15,
         "min_track_width": 0.12,
-        "min_via_diameter": 0.45,
+        "min_via_diameter": 0.35,
         "min_via_annular_width": 0.1,
     },
     "rf-50ohm": {

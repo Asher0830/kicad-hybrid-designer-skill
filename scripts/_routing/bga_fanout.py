@@ -610,11 +610,13 @@ def _route_inner_escape_stub(
             _register_bga_escape_anchor(router, net, esc_layer, pts[-1][0], pts[-1][1], dir_xy=dxy)
             return True
     opp_edge = _opposite_edge_of(dirs[0]) if dirs else ""
+    pref_pops = 2000 if pitch < 0.95 else 900
+    fallback_pops = 1200 if pitch < 0.95 else 450
     if opp_edge and opp_edge not in (eff_avoid or ()):
         pref_avoid = set(eff_avoid or ()) | {opp_edge}
         bfs_pts, _, exited = _bfs_bga_escape(
             router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
-            avoid_exit_edges=pref_avoid, max_pops=900,
+            avoid_exit_edges=pref_avoid, max_pops=pref_pops,
         )
         if exited and len(bfs_pts) >= 2:
             router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
@@ -623,7 +625,7 @@ def _route_inner_escape_stub(
             return True
     bfs_pts, _, exited = _bfs_bga_escape(
         router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
-        avoid_exit_edges=eff_avoid,
+        avoid_exit_edges=eff_avoid, max_pops=fallback_pops,
     )
     if exited and len(bfs_pts) >= 2:
         router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
@@ -727,8 +729,9 @@ def _escape_poured_less_power_ball(router, ball, ref, cx, cy, esc_layers, bbox, 
     """Escape a power ball with no plane pour before signal traces can trap it."""
     dirs = _escape_directions(router, ball["net"], ref, float(ball["pad"]["x"]), float(ball["pad"]["y"]), cx, cy)
     for try_ly in esc_layers:
+        w_try = min(w_stub, 0.12) if (pitch < 0.95 and try_ly not in ("F.Cu", "B.Cu")) else w_stub
         if _route_inner_escape_stub(
-            router, ball["net"], try_ly, vx, vy, dirs, bbox, w_stub, pitch=pitch,
+            router, ball["net"], try_ly, vx, vy, dirs, bbox, w_try, pitch=pitch,
             avoid_exit_edges=diff_edges, pad_layer=pad_layer,
         ):
             break
@@ -807,9 +810,10 @@ def _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edg
                         if ball["is_hs"]:
                             router.pending_stitch.append((ex, ey))
     for ball, vx, vy, ordered_esc_layers, dirs, w_sig, avoid_edges in pending_stubs:
+        w_esc = min(w_sig, 0.12) if defer_stubs else w_sig
         if any(
             _route_inner_escape_stub(
-                router, ball["net"], try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch,
+                router, ball["net"], try_ly, vx, vy, dirs, bbox, w_esc, pitch=pitch,
                 avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
             )
             for try_ly in ordered_esc_layers

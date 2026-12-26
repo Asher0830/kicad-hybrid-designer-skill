@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -130,13 +131,26 @@ class TestPowerRoutingV071(unittest.TestCase):
             cli = _kicad_env.find_kicad_cli()
             if cli:
                 drc_out = tmp_p / "drc.json"
+                kcfg = tmp_p / "kicad_cfg"
+                kcfg.mkdir(parents=True, exist_ok=True)
+                env = os.environ.copy()
+                env["APPDATA"] = str(kcfg)
+                env["LOCALAPPDATA"] = str(kcfg)
+                env["KICAD_CONFIG_HOME"] = str(kcfg)
+                env["XDG_CONFIG_HOME"] = str(kcfg)
                 proc = subprocess.run(
                     [cli, "pcb", "drc", "--format", "json", "-o", str(drc_out), str(pcb_path)],
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, text=True, check=False, env=env,
+                )
+                filtered_stderr = "\n".join(
+                    line for line in proc.stderr.splitlines()
+                    if "hkcu\\software\\kicad-cli" not in line.lower() and "registry key" not in line.lower()
                 )
                 self.assertEqual(proc.returncode, 0, msg=f"kicad-cli stderr={proc.stderr} stdout={proc.stdout}")
-                self.assertNotIn("error", proc.stderr.lower())
-                self.assertNotIn("warning", proc.stderr.lower())
+                self.assertTrue(drc_out.is_file(), msg="kicad-cli did not emit drc.json")
+                json.loads(drc_out.read_text(encoding="utf-8"))
+                self.assertNotIn("error", filtered_stderr.lower())
+                self.assertNotIn("warning", filtered_stderr.lower())
 
     def test_widen_inner_power_trunks_uncongested_congested_and_short(self) -> None:
         contract = _sample_6l_contract()
