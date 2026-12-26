@@ -87,7 +87,7 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "category": "diff_pair_skew_warnings",
         "severity": "error",
         "basis": "USB 2.0 (1.0 mm) / IEEE 802.3 (1.5 mm) / generic diff pair (0.5 mm) intra-pair skew budget",
-        "description": "Differential pair main-path length mismatch exceeding NetClass skew budget",
+        "description": "Differential pair length exceeds NetClass skew budget or via counts differ",
     },
     "SI-003": {
         "category": "missing_return_vias",
@@ -383,6 +383,170 @@ def _extract_copper_zone(item: list, nets: dict[int, str]) -> dict | None:
     }
 
 
+def _collect_footprint(item, nets, footprints):
+    at_sub = find_sub(item, "at")
+    at = parse_xy(at_sub)
+    rot = 0.0
+    if at_sub and len(at_sub) >= 4 and not isinstance(at_sub[3], bool):
+        try:
+            rot = float(at_sub[3])
+        except (TypeError, ValueError):
+            rot = 0.0
+
+    layer_sub = find_sub(item, "layer")
+    layer = str(layer_sub[1]) if layer_sub and len(layer_sub) >= 2 else ""
+
+    ref = ""
+    value = ""
+    for prop in find_all_sub(item, "property"):
+        if len(prop) >= 3:
+            pname = str(prop[1])
+            if pname == "Reference" and not ref:
+                ref = str(prop[2])
+            elif pname == "Value" and not value:
+                value = str(prop[2])
+    if not ref or not value:
+        for fpt in find_all_sub(item, "fp_text"):
+            if len(fpt) >= 3:
+                ftype = str(fpt[1])
+                if ftype == "reference" and not ref:
+                    ref = str(fpt[2])
+                elif ftype == "value" and not value:
+                    value = str(fpt[2])
+
+    attr_sub = find_sub(item, "attr")
+    is_dnp = bool(attr_sub and any(str(tok).lower() == "dnp" for tok in attr_sub[1:]))
+    if not is_dnp:
+        dnp_sub = find_sub(item, "dnp")
+        if dnp_sub and (len(dnp_sub) == 1 or str(dnp_sub[1]).lower() in ("yes", "true", "1")):
+            is_dnp = True
+    if not is_dnp and re.search(r"(?<![A-Za-z0-9])(?:DNP|DNI|NM)(?![A-Za-z0-9])", value, re.IGNORECASE):
+        is_dnp = True
+
+    pads: list[dict] = []
+    pad_nets: set[str] = set()
+    for pad in find_all_sub(item, "pad"):
+        pad_type = str(pad[2]).lower() if len(pad) >= 3 else "smd"
+        pnet = find_sub(pad, "net")
+        net_name = ""
+        if pnet and len(pnet) >= 3:
+            net_name = str(pnet[2])
+        elif pnet and len(pnet) == 2:
+            net_name = resolve_net_name(str(pnet[1]), nets)
+        if net_name:
+            pad_nets.add(net_name)
+        pat = parse_xy(find_sub(pad, "at"))
+        size_sub = find_sub(pad, "size")
+        pw, ph = 0.5, 0.5
+        if size_sub and len(size_sub) >= 3:
+            try:
+                pw = float(size_sub[1])
+                ph = float(size_sub[2])
+            except (TypeError, ValueError):
+                pass
+        players_sub = find_sub(pad, "layers")
+        pad_layers = [str(x) for x in players_sub[1:]] if players_sub and len(players_sub) >= 2 else []
+        p_drill = _extract_drill_mm(pad, default=0.8 if pad_type == "thru_hole" else 0.0)
+        if at and pat is not None:
+            pads.append(
+                {
+                    "at": local_to_board_xy(pat[0], pat[1], at[0], at[1], rot),
+                    "net": net_name,
+                    "type": pad_type,
+                    "size": (pw, ph),
+                    "layers": pad_layers,
+                    "drill": p_drill,
+                }
+            )
+
+    if at and ref:
+        footprints.append(
+            {
+                "ref": ref,
+                "at": at,
+                "rot": rot,
+                "layer": layer,
+                "value": value,
+                "dnp": is_dnp,
+                "nets": sorted(pad_nets),
+                "pads": pads,
+            }
+        )
+
+
+def _collect_zone(item, nets, copper_zones, keepout_zones):
+    ko_sub = find_sub(item, "keepout")
+    if ko_sub is None:
+        cz = _extract_copper_zone(item, nets)
+        if cz is not None:
+            copper_zones.append(cz)
+        return
+
+    def _is_disallowed(rule_name: str) -> bool:
+        rule_sub = find_sub(ko_sub, rule_name)
+        return not (rule_sub and len(rule_sub) >= 2 and str(rule_sub[1]).lower() == "allowed")
+
+    disallow = {
+        "tracks": _is_disallowed("tracks"),
+        "vias": _is_disallowed("vias"),
+        "pads": _is_disallowed("pads"),
+        "footprints": _is_disallowed("footprints"),
+        "copperpour": _is_disallowed("copperpour"),
+    }
+    if not (disallow["tracks"] or disallow["vias"] or disallow["pads"] or disallow["footprints"]):
+        return
+
+    zlayers: list[str] = []
+    layer_sub = find_sub(item, "layer")
+    if layer_sub and len(layer_sub) >= 2:
+        zlayers.append(str(layer_sub[1]))
+    layers_sub = find_sub(item, "layers")
+    if layers_sub:
+        for tok in layers_sub[1:]:
+            ltok = str(tok)
+            if ltok not in zlayers:
+                zlayers.append(ltok)
+
+    pts = _extract_zone_poly_pts(find_sub(item, "polygon"))
+    if len(pts) < 3:
+        return
+
+    name_sub = find_sub(item, "name")
+    zname = str(name_sub[1]).strip() if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip() else f"KEEPOUT_{len(keepout_zones) + 1}"
+    keepout_zones.append(
+        {
+            "name": zname,
+            "layers": zlayers,
+            "points": pts,
+            "disallow": disallow,
+        }
+    )
+
+
+def _collect_via(item, vias, nets):
+    at = parse_xy(find_sub(item, "at"))
+    net_sub = find_sub(item, "net")
+    if at and net_sub and len(net_sub) >= 2:
+        layers_sub = find_sub(item, "layers")
+        via_layers = [str(x) for x in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
+        size_sub = find_sub(item, "size")
+        via_size = 0.6
+        if size_sub and len(size_sub) >= 2 and not isinstance(size_sub[1], bool):
+            try:
+                via_size = float(size_sub[1])
+            except (TypeError, ValueError):
+                via_size = 0.6
+        vias.append(
+            {
+                "at": at,
+                "net": _extract_net_from_sub(item, nets),
+                "layers": via_layers,
+                "size": via_size,
+                "drill": _extract_drill_mm(item, default=0.3),
+            }
+        )
+
+
 def extract_board_data(root: list) -> dict:
     nets: dict[int, str] = {}
     segments: list[dict] = []
@@ -459,163 +623,11 @@ def extract_board_data(root: list) -> dict:
                     }
                 )
         elif tag == "via":
-            at = parse_xy(find_sub(item, "at"))
-            net_sub = find_sub(item, "net")
-            if at and net_sub and len(net_sub) >= 2:
-                layers_sub = find_sub(item, "layers")
-                via_layers = [str(x) for x in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
-                size_sub = find_sub(item, "size")
-                via_size = 0.6
-                if size_sub and len(size_sub) >= 2 and not isinstance(size_sub[1], bool):
-                    try:
-                        via_size = float(size_sub[1])
-                    except (TypeError, ValueError):
-                        via_size = 0.6
-                vias.append(
-                    {
-                        "at": at,
-                        "net": _extract_net_from_sub(item, nets),
-                        "layers": via_layers,
-                        "size": via_size,
-                        "drill": _extract_drill_mm(item, default=0.3),
-                    }
-                )
+            _collect_via(item, vias, nets)
         elif tag == "footprint":
-            at_sub = find_sub(item, "at")
-            at = parse_xy(at_sub)
-            rot = 0.0
-            if at_sub and len(at_sub) >= 4 and not isinstance(at_sub[3], bool):
-                try:
-                    rot = float(at_sub[3])
-                except (TypeError, ValueError):
-                    rot = 0.0
-
-            layer_sub = find_sub(item, "layer")
-            layer = str(layer_sub[1]) if layer_sub and len(layer_sub) >= 2 else ""
-
-            ref = ""
-            value = ""
-            for prop in find_all_sub(item, "property"):
-                if len(prop) >= 3:
-                    pname = str(prop[1])
-                    if pname == "Reference" and not ref:
-                        ref = str(prop[2])
-                    elif pname == "Value" and not value:
-                        value = str(prop[2])
-            if not ref or not value:
-                for fpt in find_all_sub(item, "fp_text"):
-                    if len(fpt) >= 3:
-                        ftype = str(fpt[1])
-                        if ftype == "reference" and not ref:
-                            ref = str(fpt[2])
-                        elif ftype == "value" and not value:
-                            value = str(fpt[2])
-
-            attr_sub = find_sub(item, "attr")
-            is_dnp = bool(attr_sub and any(str(tok).lower() == "dnp" for tok in attr_sub[1:]))
-            if not is_dnp:
-                dnp_sub = find_sub(item, "dnp")
-                if dnp_sub and (len(dnp_sub) == 1 or str(dnp_sub[1]).lower() in ("yes", "true", "1")):
-                    is_dnp = True
-            if not is_dnp and re.search(r"(?<![A-Za-z0-9])(?:DNP|DNI|NM)(?![A-Za-z0-9])", value, re.IGNORECASE):
-                is_dnp = True
-
-            pads: list[dict] = []
-            pad_nets: set[str] = set()
-            for pad in find_all_sub(item, "pad"):
-                pad_type = str(pad[2]).lower() if len(pad) >= 3 else "smd"
-                pnet = find_sub(pad, "net")
-                net_name = ""
-                if pnet and len(pnet) >= 3:
-                    net_name = str(pnet[2])
-                elif pnet and len(pnet) == 2:
-                    net_name = resolve_net_name(str(pnet[1]), nets)
-                if net_name:
-                    pad_nets.add(net_name)
-                pat = parse_xy(find_sub(pad, "at"))
-                size_sub = find_sub(pad, "size")
-                pw, ph = 0.5, 0.5
-                if size_sub and len(size_sub) >= 3:
-                    try:
-                        pw = float(size_sub[1])
-                        ph = float(size_sub[2])
-                    except (TypeError, ValueError):
-                        pass
-                players_sub = find_sub(pad, "layers")
-                pad_layers = [str(x) for x in players_sub[1:]] if players_sub and len(players_sub) >= 2 else []
-                p_drill = _extract_drill_mm(pad, default=0.8 if pad_type == "thru_hole" else 0.0)
-                if at and pat is not None:
-                    pads.append(
-                        {
-                            "at": local_to_board_xy(pat[0], pat[1], at[0], at[1], rot),
-                            "net": net_name,
-                            "type": pad_type,
-                            "size": (pw, ph),
-                            "layers": pad_layers,
-                            "drill": p_drill,
-                        }
-                    )
-
-            if at and ref:
-                footprints.append(
-                    {
-                        "ref": ref,
-                        "at": at,
-                        "rot": rot,
-                        "layer": layer,
-                        "value": value,
-                        "dnp": is_dnp,
-                        "nets": sorted(pad_nets),
-                        "pads": pads,
-                    }
-                )
+            _collect_footprint(item, nets, footprints)
         elif tag == "zone":
-            ko_sub = find_sub(item, "keepout")
-            if ko_sub is None:
-                cz = _extract_copper_zone(item, nets)
-                if cz is not None:
-                    copper_zones.append(cz)
-                continue
-
-            def _is_disallowed(rule_name: str) -> bool:
-                rule_sub = find_sub(ko_sub, rule_name)
-                return not (rule_sub and len(rule_sub) >= 2 and str(rule_sub[1]).lower() == "allowed")
-
-            disallow = {
-                "tracks": _is_disallowed("tracks"),
-                "vias": _is_disallowed("vias"),
-                "pads": _is_disallowed("pads"),
-                "footprints": _is_disallowed("footprints"),
-                "copperpour": _is_disallowed("copperpour"),
-            }
-            if not (disallow["tracks"] or disallow["vias"] or disallow["pads"] or disallow["footprints"]):
-                continue
-
-            zlayers: list[str] = []
-            layer_sub = find_sub(item, "layer")
-            if layer_sub and len(layer_sub) >= 2:
-                zlayers.append(str(layer_sub[1]))
-            layers_sub = find_sub(item, "layers")
-            if layers_sub:
-                for tok in layers_sub[1:]:
-                    ltok = str(tok)
-                    if ltok not in zlayers:
-                        zlayers.append(ltok)
-
-            pts = _extract_zone_poly_pts(find_sub(item, "polygon"))
-            if len(pts) < 3:
-                continue
-
-            name_sub = find_sub(item, "name")
-            zname = str(name_sub[1]).strip() if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip() else f"KEEPOUT_{len(keepout_zones) + 1}"
-            keepout_zones.append(
-                {
-                    "name": zname,
-                    "layers": zlayers,
-                    "points": pts,
-                    "disallow": disallow,
-                }
-            )
+            _collect_zone(item, nets, copper_zones, keepout_zones)
 
     copper_layer_entries = [
         pair
@@ -945,6 +957,51 @@ def _dijkstra_distances(adj: dict[int, list[tuple[int, float]]], start: int) -> 
     return dist
 
 
+def _add_split_trace_edges(net_segs, net_arcs, layer_index, net_vias, _get_node, _add_edge):
+    # Collect all anchor points on each layer (endpoints + vias + pads) so T-junctions split segments.
+    anchors_by_layer: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for s in net_segs:
+        anchors_by_layer[s["layer"]].append(s["start"])
+        anchors_by_layer[s["layer"]].append(s["end"])
+    for a in net_arcs:
+        anchors_by_layer[a["layer"]].append(a["start"])
+        anchors_by_layer[a["layer"]].append(a["end"])
+    all_layers = set(anchors_by_layer.keys()) | set(layer_index.keys())
+    for v in net_vias:
+        vlayers = [str(ly) for ly in (v.get("layers") or []) if str(ly).endswith(".Cu")]
+        if not vlayers or "*.Cu" in vlayers or ("F.Cu" in vlayers and "B.Cu" in vlayers):
+            target_layers = [ly for ly in all_layers if ly.endswith(".Cu")] or ["F.Cu", "B.Cu"]
+        else:
+            target_layers = vlayers
+        for ly in target_layers:
+            anchors_by_layer[ly].append(v["at"])
+
+    for s in net_segs:
+        ly = s["layer"]
+        x1, y1 = s["start"]
+        x2, y2 = s["end"]
+        dx, dy = x2 - x1, y2 - y1
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-6:
+            continue
+        split_pts: list[tuple[float, tuple[float, float]]] = [(0.0, (x1, y1)), (1.0, (x2, y2))]
+        for pt in anchors_by_layer.get(ly, ()):
+            t = ((pt[0] - x1) * dx + (pt[1] - y1) * dy) / (seg_len * seg_len)
+            if 1e-4 < t < 1.0 - 1e-4:
+                proj_x, proj_y = x1 + t * dx, y1 + t * dy
+                if math.hypot(pt[0] - proj_x, pt[1] - proj_y) <= 0.05:
+                    split_pts.append((t, pt))
+        split_pts.sort(key=lambda item: item[0])
+        prev_node = _get_node(ly, split_pts[0][1])
+        prev_pt = split_pts[0][1]
+        for _, cur_pt in split_pts[1:]:
+            cur_node = _get_node(ly, cur_pt)
+            if cur_node != prev_node:
+                _add_edge(prev_node, cur_node, math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]))
+                prev_node = cur_node
+                prev_pt = cur_pt
+
+
 def _compute_diff_net_length_mm(
     net_name: str,
     net_segs: list[dict],
@@ -994,48 +1051,7 @@ def _compute_diff_net_length_mm(
         adj[u].append((v, w))
         adj[v].append((u, w))
 
-    # Collect all anchor points on each layer (endpoints + vias + pads) so T-junctions split segments.
-    anchors_by_layer: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for s in net_segs:
-        anchors_by_layer[s["layer"]].append(s["start"])
-        anchors_by_layer[s["layer"]].append(s["end"])
-    for a in net_arcs:
-        anchors_by_layer[a["layer"]].append(a["start"])
-        anchors_by_layer[a["layer"]].append(a["end"])
-    all_layers = set(anchors_by_layer.keys()) | set(layer_index.keys())
-    for v in net_vias:
-        vlayers = [str(ly) for ly in (v.get("layers") or []) if str(ly).endswith(".Cu")]
-        if not vlayers or "*.Cu" in vlayers or ("F.Cu" in vlayers and "B.Cu" in vlayers):
-            target_layers = [ly for ly in all_layers if ly.endswith(".Cu")] or ["F.Cu", "B.Cu"]
-        else:
-            target_layers = vlayers
-        for ly in target_layers:
-            anchors_by_layer[ly].append(v["at"])
-
-    for s in net_segs:
-        ly = s["layer"]
-        x1, y1 = s["start"]
-        x2, y2 = s["end"]
-        dx, dy = x2 - x1, y2 - y1
-        seg_len = math.hypot(dx, dy)
-        if seg_len < 1e-6:
-            continue
-        split_pts: list[tuple[float, tuple[float, float]]] = [(0.0, (x1, y1)), (1.0, (x2, y2))]
-        for pt in anchors_by_layer.get(ly, ()):
-            t = ((pt[0] - x1) * dx + (pt[1] - y1) * dy) / (seg_len * seg_len)
-            if 1e-4 < t < 1.0 - 1e-4:
-                proj_x, proj_y = x1 + t * dx, y1 + t * dy
-                if math.hypot(pt[0] - proj_x, pt[1] - proj_y) <= 0.05:
-                    split_pts.append((t, pt))
-        split_pts.sort(key=lambda item: item[0])
-        prev_node = _get_node(ly, split_pts[0][1])
-        prev_pt = split_pts[0][1]
-        for _, cur_pt in split_pts[1:]:
-            cur_node = _get_node(ly, cur_pt)
-            if cur_node != prev_node:
-                _add_edge(prev_node, cur_node, math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]))
-                prev_node = cur_node
-                prev_pt = cur_pt
+    _add_split_trace_edges(net_segs, net_arcs, layer_index, net_vias, _get_node, _add_edge)
 
     for a in net_arcs:
         u = _get_node(a["layer"], a["start"])
@@ -1341,10 +1357,10 @@ def analyze_diff_pair_skews(
             "via_diff": abs(vias_p - vias_n),
             "segments_by_net": {**segs_p, **segs_n},
             "series_elements": series_elems,
-            "within_limit": skew <= limit,
+            "within_limit": skew <= limit and vias_p == vias_n,
         }
         all_metrics.append(metric)
-        if skew > limit:
+        if not metric["within_limit"]:
             warnings.append(
                 {
                     "pair": base,
@@ -1764,15 +1780,7 @@ def _pad_hits_polygon(pad: dict, poly: list[tuple[float, float]], bbox: tuple[fl
     return False
 
 
-def check_keepout(
-    segments: list[dict],
-    boxes: list[tuple[float, float, float, float]],
-    arcs: list[dict] | None = None,
-    keepout_zones: list[dict] | None = None,
-    vias: list[dict] | None = None,
-    footprints: list[dict] | None = None,
-) -> list[dict]:
-    violations: list[dict] = []
+def _check_rectangular_keepouts(boxes, segments, violations, arcs, vias, footprints):
     for bx1, by1, bx2, by2 in boxes:
         x_lo, x_hi = min(bx1, bx2), max(bx1, bx2)
         y_lo, y_hi = min(by1, by2), max(by1, by2)
@@ -1828,6 +1836,18 @@ def check_keepout(
                             "box": [x_lo, y_lo, x_hi, y_hi],
                         }
                     )
+
+
+def check_keepout(
+    segments: list[dict],
+    boxes: list[tuple[float, float, float, float]],
+    arcs: list[dict] | None = None,
+    keepout_zones: list[dict] | None = None,
+    vias: list[dict] | None = None,
+    footprints: list[dict] | None = None,
+) -> list[dict]:
+    violations: list[dict] = []
+    _check_rectangular_keepouts(boxes, segments, violations, arcs, vias, footprints)
 
     for zone in keepout_zones or ():
         poly = zone.get("points") or []
@@ -2119,7 +2139,7 @@ def _parse_power_cli_options(
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_audit_arguments(argv):
     parser = argparse.ArgumentParser(description="Static SI / EMC / PI audit for KiCad .kicad_pcb files.")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb")
     parser.add_argument("--pro", help="Optional path to .kicad_pro for NetClass filtering (auto-detected if adjacent)")
@@ -2166,50 +2186,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any unwaived error OR warning finding remains",
     )
     args = parser.parse_args(argv)
+    return args
 
-    pcb_path = Path(args.pcb).resolve()
-    if not pcb_path.exists():
-        print(f"[FAIL] PCB file not found: {pcb_path}")
-        return 1
 
-    try:
-        waivers = _load_waivers(args.waive, args.waive_rule)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"[FAIL] Invalid waiver specification: {exc}", file=sys.stderr)
-        return 1
-
-    pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
-    try:
-        spec_data = _load_spec_json(args.spec)
-        pi_params = _parse_power_cli_options(args, pro_path, spec_data=spec_data)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"[FAIL] Invalid PI-001 power option: {exc}", file=sys.stderr)
-        return 1
-
-    boxes: list[tuple[float, float, float, float]] = []
-    for raw in args.keepout:
-        try:
-            parts = [float(x.strip()) for x in raw.split(",")]
-        except ValueError:
-            print(f"[FAIL] Invalid --keepout '{raw}'; expected 4 finite numbers 'x1,y1,x2,y2'")
-            return 1
-        if len(parts) != 4 or not all(math.isfinite(v) for v in parts):
-            print(f"[FAIL] Invalid --keepout '{raw}'; expected 4 finite numbers 'x1,y1,x2,y2'")
-            return 1
-        boxes.append((parts[0], parts[1], parts[2], parts[3]))
-
-    try:
-        root = parse_sexp(pcb_path.read_text(encoding="utf-8", errors="ignore"))
-    except ValueError as exc:
-        print(f"[FAIL] Failed to parse PCB S-expression: {exc}")
-        return 1
-    if not root:
-        print(f"[FAIL] Empty or invalid PCB S-expression: {pcb_path}")
-        return 1
-
-    data = extract_board_data(root)
-    pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
-
+def _collect_signal_findings(data, pro_netclasses, pro_patterns, args):
     acute_raw = _annotate_findings(
         check_acute_bends(
             data["segments"],
@@ -2248,6 +2228,13 @@ def main(argv: list[str] | None = None) -> int:
             bulk_cap_uf=args.bulk_cap_uf,
         ),
         "SI-004",
+    )
+    return acute_raw, all_diff_skews, skew_raw, ret_vias_raw, caps_raw
+
+
+def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_params, waivers, pcb_path, spec_data):
+    acute_raw, all_diff_skews, skew_raw, ret_vias_raw, caps_raw = _collect_signal_findings(
+        data, pro_netclasses, pro_patterns, args,
     )
     keepout_raw = _annotate_findings(
         check_keepout(
@@ -2340,6 +2327,58 @@ def main(argv: list[str] | None = None) -> int:
     }
     if isinstance(spec_data, dict) and spec_data.get("length_groups"):
         report["length_groups"] = evaluate_length_groups(data, list(spec_data["length_groups"]))
+    return report, error_count, warning_count, info_count
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_audit_arguments(argv)
+
+    pcb_path = Path(args.pcb).resolve()
+    if not pcb_path.exists():
+        print(f"[FAIL] PCB file not found: {pcb_path}")
+        return 1
+
+    try:
+        waivers = _load_waivers(args.waive, args.waive_rule)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] Invalid waiver specification: {exc}", file=sys.stderr)
+        return 1
+
+    pro_path = Path(args.pro).resolve() if args.pro else pcb_path.with_suffix(".kicad_pro")
+    try:
+        spec_data = _load_spec_json(args.spec)
+        pi_params = _parse_power_cli_options(args, pro_path, spec_data=spec_data)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] Invalid PI-001 power option: {exc}", file=sys.stderr)
+        return 1
+
+    boxes: list[tuple[float, float, float, float]] = []
+    for raw in args.keepout:
+        try:
+            parts = [float(x.strip()) for x in raw.split(",")]
+        except ValueError:
+            print(f"[FAIL] Invalid --keepout '{raw}'; expected 4 finite numbers 'x1,y1,x2,y2'")
+            return 1
+        if len(parts) != 4 or not all(math.isfinite(v) for v in parts):
+            print(f"[FAIL] Invalid --keepout '{raw}'; expected 4 finite numbers 'x1,y1,x2,y2'")
+            return 1
+        boxes.append((parts[0], parts[1], parts[2], parts[3]))
+
+    try:
+        root = parse_sexp(pcb_path.read_text(encoding="utf-8", errors="ignore"))
+    except ValueError as exc:
+        print(f"[FAIL] Failed to parse PCB S-expression: {exc}")
+        return 1
+    if not root:
+        print(f"[FAIL] Empty or invalid PCB S-expression: {pcb_path}")
+        return 1
+
+    data = extract_board_data(root)
+    pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
+
+    report, error_count, warning_count, info_count = _build_audit_report(
+        data, pro_netclasses, pro_patterns, args, boxes, pi_params, waivers, pcb_path, spec_data,
+    )
 
     if args.out_json:
         out_p = Path(args.out_json).resolve()

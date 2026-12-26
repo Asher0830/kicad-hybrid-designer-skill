@@ -269,7 +269,7 @@ def _parse_lcsc_api_payload(raw_bytes: bytes, lcsc_id: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"status": "skipped", "online_check_skipped": True, "reason": "unexpected response format"}
     result = data.get("result")
-    if data.get("code") in (404, 40004) or result is None:
+    if data.get("code") in (404, 40004) or (result is None and data.get("code") in (0, 200, "200")):
         return {"status": "not_found", "stock": 0, "library_type": "Unknown", "online_check_skipped": False}
     if not isinstance(result, dict):
         return {"status": "skipped", "online_check_skipped": True, "reason": "invalid result object"}
@@ -338,6 +338,16 @@ def check_lcsc_online(
                 cache[raw_id] = parsed
                 cache_dirty = True
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                results[raw_id] = {
+                    "lcsc": raw_id, "status": "not_found", "stock": 0, "library_type": "Unknown",
+                    "online_check_skipped": False, "cached": False, "fetched_at_epoch": now,
+                }
+                cache[raw_id] = results[raw_id]
+                cache_dirty = True
+                continue
             results[raw_id] = {
                 "lcsc": raw_id,
                 "status": "skipped",

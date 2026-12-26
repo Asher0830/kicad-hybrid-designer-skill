@@ -110,6 +110,13 @@ cd kicad-hybrid-designer-skill
 
 #### Scenario A：從規格出發一鍵閉環建板（`design.json` → 製造包）
 
+可用下列命令驗證附有宣告式走線的雙層 USB／SPI 範例。
+
+```bash
+python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json --out-dir ./_usb_spi_build --skip-kicad-cli --no-kicad-lib
+```
+
+
 ```bash
 # Demo 1：單面水洗 DIY PWM 風扇／LED 驅動板
 python ./scripts/run_pipeline.py \

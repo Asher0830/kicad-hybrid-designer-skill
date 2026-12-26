@@ -25,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
 if __package__ == "scripts":
     from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting, validate_gerbers
     from ._eco import run_forward_eco, write_utf8_no_bom
-    from ._kicad_env import detect_drc_refill_flag, find_kicad_python
+    from ._kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
     from ._pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
@@ -60,7 +60,7 @@ else:
     import route_freerouting
     import validate_gerbers
     from _eco import run_forward_eco, write_utf8_no_bom
-    from _kicad_env import detect_drc_refill_flag, find_kicad_python
+    from _kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
     from _pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
@@ -1560,6 +1560,7 @@ def _run_post_build_stages(
     )
 
 
+@respect_offline_mode
 def run_pipeline(
     spec_path: Path,
     out_dir: Path,

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from functools import wraps
 import glob
 import re
 import shutil
@@ -12,6 +14,21 @@ from typing import Any
 
 _DRC_REFILL_FLAG_CACHE: dict[str, str | None] = {}
 _KICAD_VERSION_CACHE: dict[str, tuple[int, int, int] | None] = {}
+
+
+_OFFLINE = ContextVar("kicad_offline", default=False)
+
+
+def respect_offline_mode(func):
+    """Keep format detection from starting KiCad in offline pipeline calls."""
+    @wraps(func)
+    def run(*args, **kwargs):
+        token = _OFFLINE.set(_OFFLINE.get() or bool(kwargs.get("skip_kicad_cli")))
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _OFFLINE.reset(token)
+    return run
 
 
 def _version_sort_key(path_str: str) -> tuple[tuple[int, ...], str]:
@@ -95,6 +112,8 @@ def detect_kicad_version(kicad_cli: str | None = None) -> tuple[int, int, int] |
             check=False,
             timeout=15.0,
         )
+        if proc.returncode:
+            return None
         out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
         matches = re.findall(r"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?(?!\d)", out)
         # kicad-cli prints version on the last non-empty line; prefer matches with plausible KiCad major >= 6
@@ -116,7 +135,7 @@ def kicad_format_profile(major: int | None = None) -> dict[str, Any]:
     boards open natively on KiCad 10 without legacy migration dialogs.
     """
     if major is None:
-        detected = detect_kicad_version()
+        detected = None if _OFFLINE.get() else detect_kicad_version()
         major = detected[0] if detected is not None else 10
     if major >= 10:
         return {

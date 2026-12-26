@@ -261,6 +261,27 @@ def evaluate_iron_laws(
     }
 
 
+def _rank_congested_components(stalled_nets, failed_diff_nets, contract):
+    trigger_nets = stalled_nets | failed_diff_nets
+    unlocked_hits: list[tuple[int, str]] = []
+    locked_hits: list[tuple[int, str]] = []
+    for comp in contract.get("components") or ():
+        if not isinstance(comp, dict):
+            continue
+        ref = str(comp.get("ref") or "").strip()
+        if not ref:
+            continue
+        pins = comp.get("pins") or {}
+        hits = sum(1 for n in pins.values() if str(n or "").strip() in trigger_nets)
+        if hits <= 0:
+            continue
+        if bool(comp.get("locked", False)):
+            locked_hits.append((hits, ref))
+        else:
+            unlocked_hits.append((hits, ref))
+    return unlocked_hits, locked_hits
+
+
 def _build_replacement_advisory_suggestion(
     *,
     connectivity: dict[str, Any],
@@ -318,23 +339,7 @@ def _build_replacement_advisory_suggestion(
     if len(stalled_nets) < 5 and not failed_diff_nets:
         return None
 
-    trigger_nets = stalled_nets | failed_diff_nets
-    unlocked_hits: list[tuple[int, str]] = []
-    locked_hits: list[tuple[int, str]] = []
-    for comp in contract.get("components") or ():
-        if not isinstance(comp, dict):
-            continue
-        ref = str(comp.get("ref") or "").strip()
-        if not ref:
-            continue
-        pins = comp.get("pins") or {}
-        hits = sum(1 for n in pins.values() if str(n or "").strip() in trigger_nets)
-        if hits <= 0:
-            continue
-        if bool(comp.get("locked", False)):
-            locked_hits.append((hits, ref))
-        else:
-            unlocked_hits.append((hits, ref))
+    unlocked_hits, locked_hits = _rank_congested_components(stalled_nets, failed_diff_nets, contract)
 
     if not unlocked_hits and not locked_hits:
         return None
@@ -385,25 +390,7 @@ def _build_replacement_advisory_suggestion(
     }
 
 
-def build_repair_suggestions(
-    *,
-    deep_validation: dict[str, Any] | None,
-    erc_report: dict[str, Any],
-    drc_report: dict[str, Any],
-    connectivity: dict[str, Any],
-    diy_errors: list[str],
-    si_report: dict[str, Any] | None,
-    fab_mode: str,
-    freerouting_skipped: bool = False,
-    board_origin_mm: list[float] | tuple[float, float] | None = None,
-    routing_stage: dict[str, Any] | None = None,
-    contract: dict[str, Any] | None = None,
-    bom_audit: dict[str, Any] | None = None,
-    cpl_audit: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
-    suggestions: list[dict[str, Any]] = []
-
+def _suggest_validation_and_cli_repairs(deep_validation, suggestions, erc_report, drc_report):
     if deep_validation:
         for err in deep_validation.get("errors") or []:
             suggestions.append(
@@ -491,7 +478,10 @@ def build_repair_suggestions(
             }
         )
 
-    unfilled_nets = {z["net"]: z for z in (connectivity.get("unfilled_pour_zones") or [])}
+
+def _suggest_connectivity_repairs(
+    connectivity, unfilled_nets, fab_mode, freerouting_skipped, suggestions, drc_report, diy_errors,
+):
     for net_info in connectivity.get("incomplete_nets") or []:
         net = net_info["net"]
         anchor = net_info["islands"][0]["anchor_mm"] if net_info.get("islands") else None
@@ -562,6 +552,8 @@ def build_repair_suggestions(
             }
         )
 
+
+def _suggest_si_repairs(si_report, suggestions):
     if si_report:
         findings = si_report.get("findings") or {}
         for item in findings.get("acute_or_90deg_bends") or []:
@@ -584,8 +576,9 @@ def build_repair_suggestions(
                     "code": "SI-002",
                     "at_mm": None,
                     "target": str(item.get("pair") or ""),
-                    "message": f"Diff pair '{item.get('pair')}' skew {item.get('skew_mm')} mm > {item.get('limit_mm')} mm.",
-                    "suggested_action": "Length-match P/N traces in design.json routes or via KiCad interactive length tuning.",
+                    "message": (f"Diff pair '{item.get('pair')}' skew {item.get('skew_mm')} mm "
+                                f"(limit {item.get('limit_mm')} mm), via difference {item.get('via_diff', 0)}."),
+                    "suggested_action": "Match P/N via counts and lengths in design.json routes or via KiCad interactive length tuning.",
                 }
             )
         for item in findings.get("missing_return_vias") or []:
@@ -673,6 +666,8 @@ def build_repair_suggestions(
                 }
             )
 
+
+def _suggest_assembly_repairs(bom_audit, suggestions, cpl_audit):
     if isinstance(bom_audit, dict):
         for item in bom_audit.get("findings") or []:
             sev = str(item.get("severity") or "warning").lower()
@@ -717,6 +712,37 @@ def build_repair_suggestions(
                     ),
                 }
             )
+
+
+def build_repair_suggestions(
+    *,
+    deep_validation: dict[str, Any] | None,
+    erc_report: dict[str, Any],
+    drc_report: dict[str, Any],
+    connectivity: dict[str, Any],
+    diy_errors: list[str],
+    si_report: dict[str, Any] | None,
+    fab_mode: str,
+    freerouting_skipped: bool = False,
+    board_origin_mm: list[float] | tuple[float, float] | None = None,
+    routing_stage: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
+    bom_audit: dict[str, Any] | None = None,
+    cpl_audit: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build actionable, coordinate-bearing repair suggestions for AI closed-loop iteration."""
+    suggestions: list[dict[str, Any]] = []
+
+    _suggest_validation_and_cli_repairs(deep_validation, suggestions, erc_report, drc_report)
+
+    unfilled_nets = {z["net"]: z for z in (connectivity.get("unfilled_pour_zones") or [])}
+    _suggest_connectivity_repairs(
+        connectivity, unfilled_nets, fab_mode, freerouting_skipped, suggestions, drc_report, diy_errors,
+    )
+
+    _suggest_si_repairs(si_report, suggestions)
+
+    _suggest_assembly_repairs(bom_audit, suggestions, cpl_audit)
 
     replacement_sug = _build_replacement_advisory_suggestion(
         connectivity=connectivity,

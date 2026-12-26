@@ -33,7 +33,7 @@ jobs:
           python ./scripts/scaffold_kicad.py --contract ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./_ci_demo
           python ./scripts/optimize_placement.py --pcb ./_ci_demo/usb_spi_mcu_2l.kicad_pcb --mode balanced --seed 42 --out-pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
           python ./scripts/audit_si_emc.py --pcb ./_ci_demo/usb_spi_mcu_2l.placed.kicad_pcb
-          python ./scripts/run_pipeline.py --spec ./tests/fixtures/t4_02_usb_spi_mcu.json --out-dir ./_ci_pipe --skip-kicad-cli --no-require-routed
+          python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json --out-dir ./_ci_pipe --skip-kicad-cli --no-kicad-lib
           rm -rf ./_ci_demo ./_ci_pipe
 
       - name: Run unittest suite
@@ -58,6 +58,24 @@ jobs:
             kicad/kicad:${{ matrix.kicad-version }} \
             python3 -m unittest discover -s tests -v
 
+  acceptance:
+    name: Board acceptance (${{ matrix.case }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [demo1, demo2, ref4l, demo3, demo3-multipage]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run live KiCad 10 acceptance
+        run: docker run --rm -v "${{ github.workspace }}:/work" -w /work kicad/kicad:10.0 python3 demo/run_acceptance.py "${{ matrix.case }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.case }}
+          path: _acceptance/*/reports/
+
   security:
     name: Security Scan (Bandit)
     runs-on: ubuntu-latest
@@ -79,6 +97,7 @@ jobs:
     name: CodeQL Analysis (Python)
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       security-events: write
       contents: read
     steps:

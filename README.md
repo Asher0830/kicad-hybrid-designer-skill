@@ -110,6 +110,13 @@ cd kicad-hybrid-designer-skill
 
 #### Scenario A: Spec-First Closed-Loop Builds (`design.json` → Fab Pack)
 
+Run the portable two-layer USB/SPI example with its declared routes:
+
+```bash
+python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json --out-dir ./_usb_spi_build --skip-kicad-cli --no-kicad-lib
+```
+
+
 ```bash
 # Demo 1: Single-sided DIY PWM fan/LED driver
 python ./scripts/run_pipeline.py \
