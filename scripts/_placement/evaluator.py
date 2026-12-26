@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from _sexp import is_gnd_name
+if __package__ == "scripts._placement":
+    from .._sexp import is_gnd_name
+else:
+    from _sexp import is_gnd_name
 
 from .geometry import (
     _comp_geom,
@@ -435,6 +438,54 @@ def _active_signal_nets(net_pins: dict[str, list[tuple[int, float, float]]]) -> 
 class IncrementalEvaluator:
     """Fast incremental placement evaluator maintaining exact parity with `evaluate_state`."""
 
+    def _initialize_component_geometry(self):
+        self.side_bboxes: list[dict[str, tuple[float, float, float, float]]] = []
+        self.bboxes: list[tuple[float, float, float, float]] = []
+        self.outline_hits: list[int] = []
+        self.outline_pens: list[float] = []
+        self.keepout_hits: list[int] = []
+        self.keepout_pens: list[float] = []
+        for c, (x, y, r) in zip(self.comps, self.state):
+            sb, bb = _comp_geom(c, x, y, r)
+            self.side_bboxes.append(sb)
+            self.bboxes.append(bb)
+            ohit, open_val = _comp_outline(c, bb, self.board, self.outline_polygons)
+            self.outline_hits.append(ohit)
+            self.outline_pens.append(open_val)
+            khit, kpen_val = _comp_keepout(c, sb, self.keepout_zones)
+            self.keepout_hits.append(khit)
+            self.keepout_pens.append(kpen_val)
+
+        self.outline_violations = sum(self.outline_hits)
+        self.outline_pen = math.fsum(self.outline_pens)
+        self.keepout_violations = sum(self.keepout_hits)
+        self.keepout_pen = math.fsum(self.keepout_pens)
+
+        self.group_hits: list[int] = []
+        self.group_pens: list[float] = []
+        for grp in self.proximity_groups:
+            ghit, gpen = _eval_proximity_group(grp, self.bboxes, self.comps)
+            self.group_hits.append(ghit)
+            self.group_pens.append(gpen)
+        self.group_violations = sum(self.group_hits)
+        self.group_pen = math.fsum(self.group_pens)
+
+        self.interp_pens: list[float] = [
+            _eval_interposer(con, self.comps, self.state, self.bboxes) for con in self.interposer_constraints
+        ]
+        self.interposer_pen = math.fsum(self.interp_pens)
+
+        self.corridor_pens: list[float] = [
+            _eval_bus_corridor(corr, self.comps, self.state, self.bboxes) for corr in self.bus_corridors
+        ]
+        self.corridor_pen = math.fsum(self.corridor_pens)
+
+        self.grid_info = _build_spread_grid(self.board, self.outline_polygons, self.keepout_zones)
+        self.comp_cells: list[tuple[tuple[int, float, float], ...]] = [
+            _comp_grid_contrib(c, bb, self.grid_info) for c, bb in zip(self.comps, self.bboxes)
+        ]
+        self.spread_pen = _eval_spread_from_contribs(self.comp_cells, self.grid_info)
+
     def __init__(
         self,
         problem: dict,
@@ -493,52 +544,7 @@ class IncrementalEvaluator:
         self.mov_indices: list[int] = mov if mov else list(range(self.n))
         self.mov_set: set[int] = set(self.mov_indices)
 
-        self.side_bboxes: list[dict[str, tuple[float, float, float, float]]] = []
-        self.bboxes: list[tuple[float, float, float, float]] = []
-        self.outline_hits: list[int] = []
-        self.outline_pens: list[float] = []
-        self.keepout_hits: list[int] = []
-        self.keepout_pens: list[float] = []
-        for c, (x, y, r) in zip(self.comps, self.state):
-            sb, bb = _comp_geom(c, x, y, r)
-            self.side_bboxes.append(sb)
-            self.bboxes.append(bb)
-            ohit, open_val = _comp_outline(c, bb, self.board, self.outline_polygons)
-            self.outline_hits.append(ohit)
-            self.outline_pens.append(open_val)
-            khit, kpen_val = _comp_keepout(c, sb, self.keepout_zones)
-            self.keepout_hits.append(khit)
-            self.keepout_pens.append(kpen_val)
-
-        self.outline_violations = sum(self.outline_hits)
-        self.outline_pen = math.fsum(self.outline_pens)
-        self.keepout_violations = sum(self.keepout_hits)
-        self.keepout_pen = math.fsum(self.keepout_pens)
-
-        self.group_hits: list[int] = []
-        self.group_pens: list[float] = []
-        for grp in self.proximity_groups:
-            ghit, gpen = _eval_proximity_group(grp, self.bboxes, self.comps)
-            self.group_hits.append(ghit)
-            self.group_pens.append(gpen)
-        self.group_violations = sum(self.group_hits)
-        self.group_pen = math.fsum(self.group_pens)
-
-        self.interp_pens: list[float] = [
-            _eval_interposer(con, self.comps, self.state, self.bboxes) for con in self.interposer_constraints
-        ]
-        self.interposer_pen = math.fsum(self.interp_pens)
-
-        self.corridor_pens: list[float] = [
-            _eval_bus_corridor(corr, self.comps, self.state, self.bboxes) for corr in self.bus_corridors
-        ]
-        self.corridor_pen = math.fsum(self.corridor_pens)
-
-        self.grid_info = _build_spread_grid(self.board, self.outline_polygons, self.keepout_zones)
-        self.comp_cells: list[tuple[tuple[int, float, float], ...]] = [
-            _comp_grid_contrib(c, bb, self.grid_info) for c, bb in zip(self.comps, self.bboxes)
-        ]
-        self.spread_pen = _eval_spread_from_contribs(self.comp_cells, self.grid_info)
+        self._initialize_component_geometry()
 
         self.active_overlaps: dict[tuple[int, int], float] = {}
         self.active_breathing: dict[tuple[int, int], float] = {}
@@ -626,30 +632,7 @@ class IncrementalEvaluator:
         ev.area = self.area
         return ev
 
-    def apply_moves(self, changes: dict[int, tuple[float, float, float]]) -> dict:
-        effective = {k: pose for k, pose in changes.items() if pose != self.state[k]}
-        if not effective:
-            return {"empty": True}
-
-        old_state = {k: self.state[k] for k in effective}
-        old_side_bboxes = {k: self.side_bboxes[k] for k in effective}
-        old_bboxes = {k: self.bboxes[k] for k in effective}
-        old_outline = {k: (self.outline_hits[k], self.outline_pens[k]) for k in effective}
-        old_outline_violations = self.outline_violations
-        old_outline_pen = self.outline_pen
-        old_keepout = {k: (self.keepout_hits[k], self.keepout_pens[k]) for k in effective}
-        old_keepout_violations = self.keepout_violations
-        old_keepout_pen = self.keepout_pen
-        old_group_violations = self.group_violations
-        old_group_pen = self.group_pen
-        old_interposer_pen = self.interposer_pen
-        old_corridor_pen = self.corridor_pen
-        old_comp_cells = {k: self.comp_cells[k] for k in effective}
-        old_spread_pen = self.spread_pen
-        old_area = self.area
-        old_crossings = self.crossings
-        old_weighted_crossings = self.weighted_crossings
-
+    def _update_moved_component_geometry(self, effective):
         dirty_net_set: set[int] = set()
         dirty_group_set: set[int] = set()
         dirty_interp_set: set[int] = set()
@@ -681,6 +664,60 @@ class IncrementalEvaluator:
         self.spread_pen = _eval_spread_from_contribs(self.comp_cells, self.grid_info)
         if area_dirty:
             self.area = self._compute_area()
+        return dirty_net_set, dirty_group_set, dirty_interp_set, dirty_corr_set
+
+    def _update_moved_component_overlaps(self, effective):
+        old_overlaps: dict[tuple[int, int], float | None] = {}
+        old_breathing: dict[tuple[int, int], float | None] = {}
+        changed_set = set(effective.keys())
+        for k in effective:
+            for j in range(self.n):
+                if j == k:
+                    continue
+                if j in changed_set and j < k:
+                    continue
+                a, b = (k, j) if k < j else (j, k)
+                pair = (a, b)
+                old_overlaps[pair] = self.active_overlaps.get(pair)
+                old_breathing[pair] = self.active_breathing.get(pair)
+                hit, pen, br_pen = _pair_overlap_and_breathing(a, b, self.side_bboxes, self.comps)
+                if hit:
+                    self.active_overlaps[pair] = pen
+                else:
+                    self.active_overlaps.pop(pair, None)
+                if br_pen > 0.0:
+                    self.active_breathing[pair] = br_pen
+                else:
+                    self.active_breathing.pop(pair, None)
+        return old_overlaps, old_breathing
+
+    def apply_moves(self, changes: dict[int, tuple[float, float, float]]) -> dict:
+        effective = {k: pose for k, pose in changes.items() if pose != self.state[k]}
+        if not effective:
+            return {"empty": True}
+
+        old_state = {k: self.state[k] for k in effective}
+        old_side_bboxes = {k: self.side_bboxes[k] for k in effective}
+        old_bboxes = {k: self.bboxes[k] for k in effective}
+        old_outline = {k: (self.outline_hits[k], self.outline_pens[k]) for k in effective}
+        old_outline_violations = self.outline_violations
+        old_outline_pen = self.outline_pen
+        old_keepout = {k: (self.keepout_hits[k], self.keepout_pens[k]) for k in effective}
+        old_keepout_violations = self.keepout_violations
+        old_keepout_pen = self.keepout_pen
+        old_group_violations = self.group_violations
+        old_group_pen = self.group_pen
+        old_interposer_pen = self.interposer_pen
+        old_corridor_pen = self.corridor_pen
+        old_comp_cells = {k: self.comp_cells[k] for k in effective}
+        old_spread_pen = self.spread_pen
+        old_area = self.area
+        old_crossings = self.crossings
+        old_weighted_crossings = self.weighted_crossings
+
+        dirty_net_set, dirty_group_set, dirty_interp_set, dirty_corr_set = self._update_moved_component_geometry(
+            effective,
+        )
 
         dirty_groups = sorted(dirty_group_set)
         old_groups = {g_idx: (self.group_hits[g_idx], self.group_pens[g_idx]) for g_idx in dirty_groups}
@@ -710,28 +747,7 @@ class IncrementalEvaluator:
                 )
             self.corridor_pen = math.fsum(self.corridor_pens)
 
-        old_overlaps: dict[tuple[int, int], float | None] = {}
-        old_breathing: dict[tuple[int, int], float | None] = {}
-        changed_set = set(effective.keys())
-        for k in effective:
-            for j in range(self.n):
-                if j == k:
-                    continue
-                if j in changed_set and j < k:
-                    continue
-                a, b = (k, j) if k < j else (j, k)
-                pair = (a, b)
-                old_overlaps[pair] = self.active_overlaps.get(pair)
-                old_breathing[pair] = self.active_breathing.get(pair)
-                hit, pen, br_pen = _pair_overlap_and_breathing(a, b, self.side_bboxes, self.comps)
-                if hit:
-                    self.active_overlaps[pair] = pen
-                else:
-                    self.active_overlaps.pop(pair, None)
-                if br_pen > 0.0:
-                    self.active_breathing[pair] = br_pen
-                else:
-                    self.active_breathing.pop(pair, None)
+        old_overlaps, old_breathing = self._update_moved_component_overlaps(effective)
 
         dirty_nets = sorted(dirty_net_set)
         old_net_hpwl = {n_idx: self.net_hpwl[n_idx] for n_idx in dirty_nets}
@@ -911,6 +927,42 @@ class IncrementalEvaluator:
 IncrementalPlacementEvaluator = IncrementalEvaluator
 
 
+def _evaluate_group_spacing(
+    proximity_groups, bboxes, comps, interposer_constraints, bus_corridors, side_bboxes, state,
+):
+    group_hits: list[int] = []
+    group_pens: list[float] = []
+    for grp in proximity_groups:
+        ghit, gpen = _eval_proximity_group(grp, bboxes, comps)
+        group_hits.append(ghit)
+        group_pens.append(gpen)
+    group_violations = sum(group_hits)
+    group_pen = math.fsum(group_pens)
+
+    interposer_pen = math.fsum(
+        _eval_interposer(con, comps, state, bboxes) for con in interposer_constraints
+    )
+    corridor_pen = math.fsum(
+        _eval_bus_corridor(corr, comps, state, bboxes) for corr in bus_corridors
+    )
+
+    overlaps = 0
+    overlap_pens: list[float] = []
+    breathing_pens: list[float] = []
+    n = len(comps)
+    for i in range(n):
+        for j in range(i + 1, n):
+            hit, pen, br_pen = _pair_overlap_and_breathing(i, j, side_bboxes, comps)
+            if hit:
+                overlaps += 1
+                overlap_pens.append(pen)
+            if br_pen > 0.0:
+                breathing_pens.append(br_pen)
+    overlap_pen = math.fsum(overlap_pens)
+    breathing_pen = math.fsum(breathing_pens)
+    return group_violations, group_pen, interposer_pen, corridor_pen, overlaps, overlap_pen, breathing_pen
+
+
 def evaluate_state(
     problem: dict,
     state: list[tuple[float, float, float]],
@@ -963,36 +1015,9 @@ def evaluate_state(
     keepout_violations = sum(keepout_hits)
     keepout_pen = math.fsum(keepout_pens)
 
-    group_hits: list[int] = []
-    group_pens: list[float] = []
-    for grp in proximity_groups:
-        ghit, gpen = _eval_proximity_group(grp, bboxes, comps)
-        group_hits.append(ghit)
-        group_pens.append(gpen)
-    group_violations = sum(group_hits)
-    group_pen = math.fsum(group_pens)
-
-    interposer_pen = math.fsum(
-        _eval_interposer(con, comps, state, bboxes) for con in interposer_constraints
+    group_violations, group_pen, interposer_pen, corridor_pen, overlaps, overlap_pen, breathing_pen = _evaluate_group_spacing(
+        proximity_groups, bboxes, comps, interposer_constraints, bus_corridors, side_bboxes, state,
     )
-    corridor_pen = math.fsum(
-        _eval_bus_corridor(corr, comps, state, bboxes) for corr in bus_corridors
-    )
-
-    overlaps = 0
-    overlap_pens: list[float] = []
-    breathing_pens: list[float] = []
-    n = len(comps)
-    for i in range(n):
-        for j in range(i + 1, n):
-            hit, pen, br_pen = _pair_overlap_and_breathing(i, j, side_bboxes, comps)
-            if hit:
-                overlaps += 1
-                overlap_pens.append(pen)
-            if br_pen > 0.0:
-                breathing_pens.append(br_pen)
-    overlap_pen = math.fsum(overlap_pens)
-    breathing_pen = math.fsum(breathing_pens)
 
     grid_info = _build_spread_grid(board, outline_polygons, keepout_zones)
     comp_cells = [_comp_grid_contrib(c, bb, grid_info) for c, bb in zip(comps, bboxes)]

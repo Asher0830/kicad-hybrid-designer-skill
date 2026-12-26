@@ -44,36 +44,7 @@ def _resolve_raw_hole_refs(raw_spec: dict[str, Any]) -> list[str]:
     return hole_refs
 
 
-def run_reverse_eco(
-    spec_path: Path,
-    pcb_path: Path,
-    *,
-    out_spec_path: Path | None = None,
-    include_new: bool = False,
-    prune_missing: bool = False,
-    dry_run: bool = False,
-    no_backup: bool = False,
-) -> dict[str, Any]:
-    """Sync footprint poses/locks, board outline, and keepouts from `.kicad_pcb` back into `design.json`."""
-    raw_spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw_spec, dict):
-        raise ValueError(f"Hardware contract root must be a JSON object: {spec_path}")
-    updated_spec = copy.deepcopy(raw_spec)
-
-    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(pcb_root, list) or not pcb_root or pcb_root[0] != "kicad_pcb":
-        raise ValueError(f"Invalid .kicad_pcb S-expression: {pcb_path}")
-
-    pcb_nets = extract_pcb_nets(pcb_root)
-    pcb_fps: dict[str, dict[str, Any]] = {}
-    for fp_node in find_all_sub(pcb_root, "footprint"):
-        info = extract_footprint_info(fp_node, pcb_nets)
-        ref = info["ref"]
-        if not ref or ref == "REF**":
-            continue
-        if ref not in pcb_fps:
-            pcb_fps[ref] = info
-
+def _sync_component_poses(updated_spec, pcb_fps, prune_missing):
     hole_refs = _resolve_raw_hole_refs(updated_spec)
     spec_refs_seen: set[str] = set()
     updated_entries: list[dict[str, Any]] = []
@@ -127,7 +98,13 @@ def run_reverse_eco(
             else:
                 unchanged_refs.append(ref)
         updated_spec["components"] = kept_comps
+    return hole_refs, spec_refs_seen, updated_entries, unchanged_refs, spec_only_components, removed_refs, raw_comps
 
+
+def _sync_mounting_hole_poses(
+    updated_spec, hole_refs, spec_refs_seen, pcb_fps, prune_missing, removed_refs, spec_only_components,
+    updated_entries, unchanged_refs,
+):
     raw_holes = updated_spec.get("mounting_holes")
     if isinstance(raw_holes, list):
         kept_holes: list[Any] = []
@@ -200,37 +177,8 @@ def run_reverse_eco(
                 unchanged_refs.append(href)
         updated_spec["mounting_holes"] = kept_holes
 
-    pcb_only_footprints = [ref for ref in pcb_fps if ref not in spec_refs_seen]
-    imported_refs: list[str] = []
-    if include_new and pcb_only_footprints:
-        comp_list = updated_spec.get("components")
-        if not isinstance(comp_list, list):
-            comp_list = []
-            updated_spec["components"] = comp_list
-        for ref in pcb_only_footprints:
-            pinfo = pcb_fps[ref]
-            entry: dict[str, Any] = {
-                "ref": ref,
-                "value": pinfo["value"],
-                "footprint": pinfo["footprint"],
-                "x_mm": pinfo["x_mm"],
-                "y_mm": pinfo["y_mm"],
-                "rot_deg": pinfo["rot_deg"],
-                "layer": pinfo["layer"],
-                "locked": pinfo["locked"],
-                "dnp": pinfo["dnp"],
-                "pins": {k: v for k, v in pinfo["pad_nets"].items() if v},
-            }
-            if pinfo["datasheet"]:
-                entry["datasheet"] = pinfo["datasheet"]
-            if pinfo["lcsc"]:
-                entry["lcsc"] = pinfo["lcsc"]
-            if pinfo["mpn"]:
-                entry["mpn"] = pinfo["mpn"]
-            comp_list.append(entry)
-            imported_refs.append(ref)
 
-    # Sync board outline, thickness, and layers (protecting 1-layer DIY contracts)
+def _sync_board_geometry(pcb_root, updated_spec):
     pcb_outline = extract_pcb_board_outline(pcb_root)
     board_changes: list[str] = []
     board_obj = updated_spec.get("board")
@@ -279,6 +227,80 @@ def run_reverse_eco(
         if _keepouts_canonical_signature(existing_ko) != _keepouts_canonical_signature(pcb_keepouts):
             updated_spec["keepouts"] = pcb_keepouts
             keepouts_changed = True
+    return board_changes, keepouts_changed
+
+
+def run_reverse_eco(
+    spec_path: Path,
+    pcb_path: Path,
+    *,
+    out_spec_path: Path | None = None,
+    include_new: bool = False,
+    prune_missing: bool = False,
+    dry_run: bool = False,
+    no_backup: bool = False,
+) -> dict[str, Any]:
+    """Sync footprint poses/locks, board outline, and keepouts from `.kicad_pcb` back into `design.json`."""
+    raw_spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw_spec, dict):
+        raise ValueError(f"Hardware contract root must be a JSON object: {spec_path}")
+    updated_spec = copy.deepcopy(raw_spec)
+
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(pcb_root, list) or not pcb_root or pcb_root[0] != "kicad_pcb":
+        raise ValueError(f"Invalid .kicad_pcb S-expression: {pcb_path}")
+
+    pcb_nets = extract_pcb_nets(pcb_root)
+    pcb_fps: dict[str, dict[str, Any]] = {}
+    for fp_node in find_all_sub(pcb_root, "footprint"):
+        info = extract_footprint_info(fp_node, pcb_nets)
+        ref = info["ref"]
+        if not ref or ref == "REF**":
+            continue
+        if ref not in pcb_fps:
+            pcb_fps[ref] = info
+
+    hole_refs, spec_refs_seen, updated_entries, unchanged_refs, spec_only_components, removed_refs, raw_comps = _sync_component_poses(
+        updated_spec, pcb_fps, prune_missing,
+    )
+
+    _sync_mounting_hole_poses(
+        updated_spec, hole_refs, spec_refs_seen, pcb_fps, prune_missing, removed_refs, spec_only_components,
+        updated_entries, unchanged_refs,
+    )
+
+    pcb_only_footprints = [ref for ref in pcb_fps if ref not in spec_refs_seen]
+    imported_refs: list[str] = []
+    if include_new and pcb_only_footprints:
+        comp_list = updated_spec.get("components")
+        if not isinstance(comp_list, list):
+            comp_list = []
+            updated_spec["components"] = comp_list
+        for ref in pcb_only_footprints:
+            pinfo = pcb_fps[ref]
+            entry: dict[str, Any] = {
+                "ref": ref,
+                "value": pinfo["value"],
+                "footprint": pinfo["footprint"],
+                "x_mm": pinfo["x_mm"],
+                "y_mm": pinfo["y_mm"],
+                "rot_deg": pinfo["rot_deg"],
+                "layer": pinfo["layer"],
+                "locked": pinfo["locked"],
+                "dnp": pinfo["dnp"],
+                "pins": {k: v for k, v in pinfo["pad_nets"].items() if v},
+            }
+            if pinfo["datasheet"]:
+                entry["datasheet"] = pinfo["datasheet"]
+            if pinfo["lcsc"]:
+                entry["lcsc"] = pinfo["lcsc"]
+            if pinfo["mpn"]:
+                entry["mpn"] = pinfo["mpn"]
+            comp_list.append(entry)
+            imported_refs.append(ref)
+
+    # Sync board outline, thickness, and layers (protecting 1-layer DIY contracts)
+    board_changes, keepouts_changed = _sync_board_geometry(pcb_root, updated_spec)
 
     target_spec = out_spec_path if out_spec_path is not None else spec_path
     backups: list[str] = []

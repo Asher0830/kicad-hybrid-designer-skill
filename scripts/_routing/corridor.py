@@ -388,21 +388,9 @@ def _closest_pad_to_point(pads: list[dict[str, Any]], pt: tuple[float, float]) -
     return min(pads, key=lambda p: math.hypot(p["x_mm"] - pt[0], p["y_mm"] - pt[1]))
 
 
-def _pick_bus_endpoints(
-    bus: dict[str, Any],
-    ctx: dict[str, Any],
-    layer: str,
-    warnings: list[str],
-) -> list[dict[str, Any]]:
-    bus_name = bus["name"]
-    source_ref = bus.get("source_ref")
-    target_ref = bus.get("target_ref")
-    waypoints = bus.get("waypoints_mm")
-    axis_pref = bus.get("axis", "auto")
-
-    raw_items: list[dict[str, Any]] = []
-    all_bus_pads: list[dict[str, Any]] = []
-
+def _collect_bus_pad_candidates(
+    bus, ctx, warnings, bus_name, layer, all_bus_pads, source_ref, target_ref, raw_items,
+):
     for orig_idx, net_name in enumerate(bus["nets"]):
         net_pads = [
             p
@@ -474,6 +462,26 @@ def _pick_bus_endpoints(
                 "oriented_explicit": bool(src_cands and dst_cands),
             }
         )
+
+
+def _pick_bus_endpoints(
+    bus: dict[str, Any],
+    ctx: dict[str, Any],
+    layer: str,
+    warnings: list[str],
+) -> list[dict[str, Any]]:
+    bus_name = bus["name"]
+    source_ref = bus.get("source_ref")
+    target_ref = bus.get("target_ref")
+    waypoints = bus.get("waypoints_mm")
+    axis_pref = bus.get("axis", "auto")
+
+    raw_items: list[dict[str, Any]] = []
+    all_bus_pads: list[dict[str, Any]] = []
+
+    _collect_bus_pad_candidates(
+        bus, ctx, warnings, bus_name, layer, all_bus_pads, source_ref, target_ref, raw_items,
+    )
 
     if not raw_items:
         return []
@@ -865,46 +873,7 @@ def _evaluate_free_bridges(
         )
 
 
-def _apply_single_bus(
-    bus: dict[str, Any],
-    pcb_root: list,
-    rules: RoutingRules,
-    ctx: dict[str, Any],
-    name_to_id: dict[str, int],
-    *,
-    replace_existing: bool,
-    cleared_segment_nets: set[int],
-    added_node_ids: set[int],
-    report: dict[str, Any],
-) -> None:
-    bus_name = bus["name"]
-    layer = bus.get("layer") or rules.default_signal_layer()
-    errors: list[str] = report["errors"]
-
-    if not _check_layer_allowed(layer, rules, f"Bus '{bus_name}'", errors):
-        return
-
-    items = _pick_bus_endpoints(bus, ctx, layer, report["warnings"])
-    if not items:
-        return
-
-    locked = bool(bus.get("locked", False))
-    if replace_existing:
-        for item in items:
-            nid = name_to_id.get(item["net"], 0)
-            if nid > 0 and nid not in cleared_segment_nets:
-                _clear_unlocked_for_net(
-                    pcb_root,
-                    nid,
-                    remove_vias=False,
-                    added_node_ids=added_node_ids,
-                    ctx=ctx,
-                )
-                cleared_segment_nets.add(nid)
-
-    corridor_offset = float(bus["corridor_offset_mm"]) if bus.get("corridor_offset_mm") is not None else 0.0
-    waypoints = bus.get("waypoints_mm")
-
+def _plan_bus_lane_paths(waypoints, errors, bus_name, items, bus, rules, corridor_offset, layer, ctx):
     if waypoints:
         spine = _dedup_points([(float(p[0]), float(p[1])) for p in waypoints])
         if len(spine) < 2:
@@ -989,7 +958,56 @@ def _apply_single_bus(
             if score == 0:
                 break
         chosen_paths = best_paths
+    return chosen_paths, widths, pitches
 
+
+def _apply_single_bus(
+    bus: dict[str, Any],
+    pcb_root: list,
+    rules: RoutingRules,
+    ctx: dict[str, Any],
+    name_to_id: dict[str, int],
+    *,
+    replace_existing: bool,
+    cleared_segment_nets: set[int],
+    added_node_ids: set[int],
+    report: dict[str, Any],
+) -> None:
+    bus_name = bus["name"]
+    layer = bus.get("layer") or rules.default_signal_layer()
+    errors: list[str] = report["errors"]
+
+    if not _check_layer_allowed(layer, rules, f"Bus '{bus_name}'", errors):
+        return
+
+    items = _pick_bus_endpoints(bus, ctx, layer, report["warnings"])
+    if not items:
+        return
+
+    locked = bool(bus.get("locked", False))
+    if replace_existing:
+        for item in items:
+            nid = name_to_id.get(item["net"], 0)
+            if nid > 0 and nid not in cleared_segment_nets:
+                _clear_unlocked_for_net(
+                    pcb_root,
+                    nid,
+                    remove_vias=False,
+                    added_node_ids=added_node_ids,
+                    ctx=ctx,
+                )
+                cleared_segment_nets.add(nid)
+
+    corridor_offset = float(bus["corridor_offset_mm"]) if bus.get("corridor_offset_mm") is not None else 0.0
+    waypoints = bus.get("waypoints_mm")
+
+    plan = _plan_bus_lane_paths(
+        waypoints, errors, bus_name, items, bus, rules, corridor_offset, layer, ctx,
+    )
+
+    if plan is None:
+        return
+    chosen_paths, widths, pitches = plan
     report["lane_pitches_mm"][bus_name] = pitches
 
     emitted_by_lane: list[tuple[str, list[tuple[tuple[float, float], tuple[float, float]]]]] = []

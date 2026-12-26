@@ -404,60 +404,111 @@ def _angle_deg_between(v1: tuple[float, float], v2: tuple[float, float]) -> floa
     return math.degrees(math.acos(cos_ang))
 
 
-def _resolve_acute_junctions_in_group(
-    grp_segs: list[dict[str, Any]],
-    *,
-    nid: int,
-    net_name: str,
-    layer: str,
-    anchors: list[tuple[float, float]],
-    arc_anchors: set[tuple[int, int]],
-    protect_margin: float,
-    keepout_zones: list[dict] | None,
-    pads: list[dict] | None,
-    other_segs: list[dict[str, Any]],
-    vias: list[dict] | None,
-    copper_layers: list[str] | None,
-    pad_clr: float,
-    clearance_mm: float,
-    rules: RoutingRules | None,
-    chamfer_mm: float,
-    max_bend_angle_deg: float,
-    respect_locked: bool,
-    stats: dict[str, Any],
-    counted_skips: set[tuple[int, str, tuple[int, int], str]],
-) -> tuple[list[dict[str, Any]], bool]:
-    """Attempt safe branch-entry offset on degree >= 3 junctions with angle < 85 deg."""
-    incident: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-    for idx, s in enumerate(grp_segs):
-        p1, p2 = s["start"], s["end"]
-        if _dist(p1, p2) < _AUDIT_MIN_LEN_MM - 1e-9:
-            continue
-        k1, k2 = _qpt(p1), _qpt(p2)
-        if k1 == k2:
-            continue
-        incident[k1].append((idx, 0))
-        incident[k2].append((idx, 1))
+def _find_acute_ray_pairs(inc, grp_segs):
+    vecs: list[tuple[int, int, tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for s_idx, tag in inc:
+        seg = grp_segs[s_idx]
+        v_pt = seg["start"] if tag == 0 else seg["end"]
+        f_pt = seg["end"] if tag == 0 else seg["start"]
+        vecs.append((s_idx, tag, v_pt, f_pt, (f_pt[0] - v_pt[0], f_pt[1] - v_pt[1])))
 
+    acute_pairs: list[tuple[int, int, float]] = []
+    for i in range(len(vecs)):
+        for j in range(i + 1, len(vecs)):
+            ang = _angle_deg_between(vecs[i][4], vecs[j][4])
+            if ang is not None and ang < _JUNCTION_ANGLE_DEG:
+                acute_pairs.append((i, j, ang))
+    return vecs, acute_pairs
+
+
+def _find_acute_branch_replacement(
+    vec_h, l_h, vec_b, l_b, ang_ab, seg_h, seg_b, vh, pb, keepout_zones, layer, net_name, pads, pad_clr, ph, vb,
+    nid, other_segs, vias, copper_layers, clearance_mm, rules, chamfer_mm,
+):
+    uh = (vec_h[0] / l_h, vec_h[1] / l_h)
+    ub = (vec_b[0] / l_b, vec_b[1] / l_b)
+    alpha = math.radians(max(ang_ab, 0.5))
+    w_min = min(float(seg_h["width_mm"]), float(seg_b["width_mm"]))
+
+    # Try Candidate 1: direct perpendicular slide of branch entry onto host.
+    d_proj = vec_b[0] * uh[0] + vec_b[1] * uh[1]
+    replacement: list[dict[str, Any]] | None = None
+    blocked_reason: str | None = None
+
+    if 0.055 <= d_proj <= l_h - 0.055:
+        q_pt = (_rf(vh[0] + d_proj * uh[0]), _rf(vh[1] + d_proj * uh[1]))
+        if _dist(q_pt, pb) >= _AUDIT_MIN_LEN_MM:
+            if keepout_zones and segment_hits_keepout(q_pt, pb, layer, keepout_zones, check_tracks=True, check_vias=False):
+                blocked_reason = "keepout"
+            elif _foreign_pad_collision(
+                q_pt, pb, float(seg_b["width_mm"]), layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
+            ) or _foreign_copper_collision(
+                q_pt, pb, float(seg_b["width_mm"]), layer, nid, net_name, other_segs, vias, copper_layers,
+                clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
+            ):
+                blocked_reason = "obstacle"
+            else:
+                replacement = [
+                    _clone_seg(seg_h, vh, q_pt, preserve_node=False),
+                    _clone_seg(seg_h, q_pt, ph, preserve_node=False),
+                    _clone_seg(seg_b, q_pt, pb, preserve_node=False),
+                ]
+
+    # Try Candidate 2: elbow E on branch connected to Q on host.
+    if replacement is None:
+        sin_a = max(math.sin(alpha), 0.2)
+        d_b_base = min(max(float(chamfer_mm), 0.2) / sin_a, 0.45 * l_b)
+        cos_term = math.cos(alpha)
+        if ang_ab < 5.0:
+            cos_term -= math.sin(alpha) * math.tan(math.radians(4.0))
+        d_q_base = d_b_base * cos_term
+        if d_q_base > 0.45 * l_h and d_q_base > 1e-6:
+            scale = (0.45 * l_h) / d_q_base
+            d_b_base *= scale
+            d_q_base *= scale
+
+        for factor in (1.0, 0.5, 0.25):
+            d_b = d_b_base * factor
+            d_q = d_q_base * factor
+            if d_q < 0.055 or l_h - d_q < 0.055 or d_b < 0.055 or l_b - d_b < 0.055:
+                continue
+            q_pt = (_rf(vh[0] + d_q * uh[0]), _rf(vh[1] + d_q * uh[1]))
+            e_pt = (_rf(vb[0] + d_b * ub[0]), _rf(vb[1] + d_b * ub[1]))
+            if _dist(q_pt, e_pt) < _AUDIT_MIN_LEN_MM:
+                continue
+            if keepout_zones and segment_hits_keepout(q_pt, e_pt, layer, keepout_zones, check_tracks=True, check_vias=False):
+                blocked_reason = "keepout"
+                continue
+            if _foreign_pad_collision(
+                q_pt, e_pt, w_min, layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
+            ) or _foreign_copper_collision(
+                q_pt, e_pt, w_min, layer, nid, net_name, other_segs, vias, copper_layers,
+                clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
+            ):
+                blocked_reason = "obstacle"
+                continue
+            replacement = [
+                _clone_seg(seg_h, vh, q_pt, preserve_node=False),
+                _clone_seg(seg_h, q_pt, ph, preserve_node=False),
+                _clone_seg(seg_b, q_pt, e_pt, width_mm=w_min, preserve_node=False),
+                _clone_seg(seg_b, e_pt, pb, preserve_node=False),
+            ]
+            break
+    return replacement, blocked_reason
+
+
+def _try_acute_junction_replacements(
+    incident, grp_segs, respect_locked, nid, layer, counted_skips, stats, anchors, protect_margin, arc_anchors,
+    max_bend_angle_deg, keepout_zones, net_name, pads, pad_clr, other_segs, vias, copper_layers, clearance_mm,
+    rules, chamfer_mm,
+):
     for k in sorted(incident.keys()):
         inc = incident[k]
         if len(inc) < 3:
             continue
 
         # Identify acute pairs (< 85 deg) at this junction.
-        vecs: list[tuple[int, int, tuple[float, float], tuple[float, float], tuple[float, float]]] = []
-        for s_idx, tag in inc:
-            seg = grp_segs[s_idx]
-            v_pt = seg["start"] if tag == 0 else seg["end"]
-            f_pt = seg["end"] if tag == 0 else seg["start"]
-            vecs.append((s_idx, tag, v_pt, f_pt, (f_pt[0] - v_pt[0], f_pt[1] - v_pt[1])))
-
-        acute_pairs: list[tuple[int, int, float]] = []
-        for i in range(len(vecs)):
-            for j in range(i + 1, len(vecs)):
-                ang = _angle_deg_between(vecs[i][4], vecs[j][4])
-                if ang is not None and ang < _JUNCTION_ANGLE_DEG:
-                    acute_pairs.append((i, j, ang))
+        vecs, acute_pairs = _find_acute_ray_pairs(inc, grp_segs)
         if not acute_pairs:
             continue
 
@@ -528,75 +579,10 @@ def _resolve_acute_junctions_in_group(
         if not rem_ok:
             continue
 
-        uh = (vec_h[0] / l_h, vec_h[1] / l_h)
-        ub = (vec_b[0] / l_b, vec_b[1] / l_b)
-        alpha = math.radians(max(ang_ab, 0.5))
-        w_min = min(float(seg_h["width_mm"]), float(seg_b["width_mm"]))
-
-        # Try Candidate 1: direct perpendicular slide of branch entry onto host.
-        d_proj = vec_b[0] * uh[0] + vec_b[1] * uh[1]
-        replacement: list[dict[str, Any]] | None = None
-        blocked_reason: str | None = None
-
-        if 0.055 <= d_proj <= l_h - 0.055:
-            q_pt = (_rf(vh[0] + d_proj * uh[0]), _rf(vh[1] + d_proj * uh[1]))
-            if _dist(q_pt, pb) >= _AUDIT_MIN_LEN_MM:
-                if keepout_zones and segment_hits_keepout(q_pt, pb, layer, keepout_zones, check_tracks=True, check_vias=False):
-                    blocked_reason = "keepout"
-                elif _foreign_pad_collision(
-                    q_pt, pb, float(seg_b["width_mm"]), layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
-                ) or _foreign_copper_collision(
-                    q_pt, pb, float(seg_b["width_mm"]), layer, nid, net_name, other_segs, vias, copper_layers,
-                    clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
-                ):
-                    blocked_reason = "obstacle"
-                else:
-                    replacement = [
-                        _clone_seg(seg_h, vh, q_pt, preserve_node=False),
-                        _clone_seg(seg_h, q_pt, ph, preserve_node=False),
-                        _clone_seg(seg_b, q_pt, pb, preserve_node=False),
-                    ]
-
-        # Try Candidate 2: elbow E on branch connected to Q on host.
-        if replacement is None:
-            sin_a = max(math.sin(alpha), 0.2)
-            d_b_base = min(max(float(chamfer_mm), 0.2) / sin_a, 0.45 * l_b)
-            cos_term = math.cos(alpha)
-            if ang_ab < 5.0:
-                cos_term -= math.sin(alpha) * math.tan(math.radians(4.0))
-            d_q_base = d_b_base * cos_term
-            if d_q_base > 0.45 * l_h and d_q_base > 1e-6:
-                scale = (0.45 * l_h) / d_q_base
-                d_b_base *= scale
-                d_q_base *= scale
-
-            for factor in (1.0, 0.5, 0.25):
-                d_b = d_b_base * factor
-                d_q = d_q_base * factor
-                if d_q < 0.055 or l_h - d_q < 0.055 or d_b < 0.055 or l_b - d_b < 0.055:
-                    continue
-                q_pt = (_rf(vh[0] + d_q * uh[0]), _rf(vh[1] + d_q * uh[1]))
-                e_pt = (_rf(vb[0] + d_b * ub[0]), _rf(vb[1] + d_b * ub[1]))
-                if _dist(q_pt, e_pt) < _AUDIT_MIN_LEN_MM:
-                    continue
-                if keepout_zones and segment_hits_keepout(q_pt, e_pt, layer, keepout_zones, check_tracks=True, check_vias=False):
-                    blocked_reason = "keepout"
-                    continue
-                if _foreign_pad_collision(
-                    q_pt, e_pt, w_min, layer, net_name, pads, pad_clr, orig_segs=[(vh, ph), (vb, pb)]
-                ) or _foreign_copper_collision(
-                    q_pt, e_pt, w_min, layer, nid, net_name, other_segs, vias, copper_layers,
-                    clearance_mm, rules=rules, orig_segs=[(vh, ph), (vb, pb)],
-                ):
-                    blocked_reason = "obstacle"
-                    continue
-                replacement = [
-                    _clone_seg(seg_h, vh, q_pt, preserve_node=False),
-                    _clone_seg(seg_h, q_pt, ph, preserve_node=False),
-                    _clone_seg(seg_b, q_pt, e_pt, width_mm=w_min, preserve_node=False),
-                    _clone_seg(seg_b, e_pt, pb, preserve_node=False),
-                ]
-                break
+        replacement, blocked_reason = _find_acute_branch_replacement(
+            vec_h, l_h, vec_b, l_b, ang_ab, seg_h, seg_b, vh, pb, keepout_zones, layer, net_name, pads, pad_clr, ph,
+            vb, nid, other_segs, vias, copper_layers, clearance_mm, rules, chamfer_mm,
+        )
 
         if replacement is not None:
             updated = [seg for idx, seg in enumerate(grp_segs) if idx not in (s_h_idx, s_b_idx)]
@@ -616,6 +602,48 @@ def _resolve_acute_junctions_in_group(
                 stats["skipped_obstacle"] += 1
 
     return grp_segs, False
+
+
+def _resolve_acute_junctions_in_group(
+    grp_segs: list[dict[str, Any]],
+    *,
+    nid: int,
+    net_name: str,
+    layer: str,
+    anchors: list[tuple[float, float]],
+    arc_anchors: set[tuple[int, int]],
+    protect_margin: float,
+    keepout_zones: list[dict] | None,
+    pads: list[dict] | None,
+    other_segs: list[dict[str, Any]],
+    vias: list[dict] | None,
+    copper_layers: list[str] | None,
+    pad_clr: float,
+    clearance_mm: float,
+    rules: RoutingRules | None,
+    chamfer_mm: float,
+    max_bend_angle_deg: float,
+    respect_locked: bool,
+    stats: dict[str, Any],
+    counted_skips: set[tuple[int, str, tuple[int, int], str]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Attempt safe branch-entry offset on degree >= 3 junctions with angle < 85 deg."""
+    incident: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    for idx, s in enumerate(grp_segs):
+        p1, p2 = s["start"], s["end"]
+        if _dist(p1, p2) < _AUDIT_MIN_LEN_MM - 1e-9:
+            continue
+        k1, k2 = _qpt(p1), _qpt(p2)
+        if k1 == k2:
+            continue
+        incident[k1].append((idx, 0))
+        incident[k2].append((idx, 1))
+
+    return _try_acute_junction_replacements(
+        incident, grp_segs, respect_locked, nid, layer, counted_skips, stats, anchors, protect_margin, arc_anchors,
+        max_bend_angle_deg, keepout_zones, net_name, pads, pad_clr, other_segs, vias, copper_layers, clearance_mm,
+        rules, chamfer_mm,
+    )
 
 
 def _record_remaining_junctions(
@@ -655,56 +683,162 @@ def _record_remaining_junctions(
                     )
 
 
-def chamfer_bends_45deg(
-    segments: list[dict],
-    *,
-    pads: list[dict] | None = None,
-    vias: list[dict] | None = None,
-    keepout_zones: list[dict] | None = None,
-    arcs: list[dict] | None = None,
-    copper_layers: list[str] | None = None,
-    chamfer_mm: float = 0.5,
-    max_bend_angle_deg: float = 92.0,
-    respect_locked: bool = True,
-    pad_protect_margin_mm: float = 0.05,
-    clearance_mm: float = _DEFAULT_PAD_CLEARANCE_MM,
-    rules: RoutingRules | None = None,
-    all_segments: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict], dict[str, Any]]:
-    """Chamfer <= `max_bend_angle_deg` degree-2 bends to 45 deg and offset safe acute junctions."""
-    protect_margin = max(float(pad_protect_margin_mm), 0.05)
-    pad_fanout_clr = detect_pad_fanout_clearance(rules) if rules is not None else None
-    all_segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for oseg in (all_segments if all_segments is not None else segments):
-        all_segs_by_layer[str(oseg.get("layer", ""))].append(oseg)
+def _detect_sharp_bends(
+    grp_segs, max_bend_angle_deg, respect_locked, nid, layer, counted_skips, stats, anchors, protect_margin,
+    arc_anchors,
+):
+    incident: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    for idx, s in enumerate(grp_segs):
+        p1, p2 = s["start"], s["end"]
+        if _dist(p1, p2) < _MIN_SEG_LEN_MM:
+            continue
+        k1, k2 = _qpt(p1), _qpt(p2)
+        if k1 == k2:
+            continue
+        incident[k1].append((idx, 0))
+        incident[k2].append((idx, 1))
 
-    by_group: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
-    group_net_name: dict[tuple[int, str], str] = {}
-    for seg in segments:
-        nid = int(seg.get("net_id", 0))
-        layer = str(seg.get("layer", ""))
-        key = (nid, layer)
-        by_group[key].append(seg)
-        if not group_net_name.get(key) and seg.get("net"):
-            group_net_name[key] = str(seg["net"])
+    sharp_bends: dict[tuple[int, int], tuple[int, int, int, int, float]] = {}
+    for k in sorted(incident.keys()):
+        inc = incident[k]
+        if len(inc) != 2:
+            continue
+        (s1_idx, tag1), (s2_idx, tag2) = inc
+        if s1_idx == s2_idx:
+            continue
+        s1, s2 = grp_segs[s1_idx], grp_segs[s2_idx]
+        v1 = s1["start"] if tag1 == 0 else s1["end"]
+        p1 = s1["end"] if tag1 == 0 else s1["start"]
+        v2 = s2["start"] if tag2 == 0 else s2["end"]
+        p2 = s2["end"] if tag2 == 0 else s2["start"]
+        l1, l2 = _dist(p1, v1), _dist(p2, v2)
+        if l1 < _AUDIT_MIN_LEN_MM - 1e-9 or l2 < _AUDIT_MIN_LEN_MM - 1e-9:
+            continue
+        ang = _angle_deg_between((p1[0] - v1[0], p1[1] - v1[1]), (p2[0] - v2[0], p2[1] - v2[1]))
+        if ang is None or ang > max_bend_angle_deg:
+            continue
 
-    arc_anchors_by_group: dict[tuple[int, str], set[tuple[int, int]]] = defaultdict(set)
-    for arc in arcs or ():
-        key = (int(arc.get("net_id", 0)), str(arc.get("layer", "")))
-        arc_anchors_by_group[key].add(_qpt(arc["start"]))
-        arc_anchors_by_group[key].add(_qpt(arc["end"]))
+        if respect_locked and (bool(s1.get("locked", False)) or bool(s2.get("locked", False))):
+            skip_key = (nid, layer, k, "locked")
+            if skip_key not in counted_skips:
+                counted_skips.add(skip_key)
+                stats["skipped_locked"] += 1
+            continue
 
-    stats: dict[str, Any] = {
-        "bends_chamfered": 0,
-        "skipped_pad_anchored": 0,
-        "skipped_locked": 0,
-        "skipped_keepout": 0,
-        "skipped_obstacle": 0,
-        "remaining_junctions": [],
-    }
-    counted_skips: set[tuple[int, str, tuple[int, int], str]] = set()
-    out_segments: list[dict[str, Any]] = []
+        if _is_anchored(v1, anchors, protect_margin) or _is_anchored(v2, anchors, protect_margin):
+            skip_key = (nid, layer, k, "pad")
+            if skip_key not in counted_skips:
+                counted_skips.add(skip_key)
+                stats["skipped_pad_anchored"] += 1
+            continue
 
+        if k in arc_anchors:
+            continue
+
+        sharp_bends[k] = (s1_idx, tag1, s2_idx, tag2, ang)
+    return sharp_bends
+
+
+def _plan_chamfer_replacements(
+    sharp_bends, grp_segs, anchors, protect_margin, arc_anchors, respect_locked, chamfer_mm, keepout_zones, layer,
+    net_name, pads, pad_clr, nid, layer_all_segs, vias, copper_layers, eff_clr, rules, stats, counted_skips,
+):
+    retreats: dict[tuple[int, int], float] = {}
+    new_chamfers: list[dict[str, Any]] = []
+    pass_changed = False
+
+    for k in sorted(sharp_bends.keys()):
+        s1_idx, tag1, s2_idx, tag2, ang = sharp_bends[k]
+        s1, s2 = grp_segs[s1_idx], grp_segs[s2_idx]
+        v1 = s1["start"] if tag1 == 0 else s1["end"]
+        p1 = s1["end"] if tag1 == 0 else s1["start"]
+        v2 = s2["start"] if tag2 == 0 else s2["end"]
+        p2 = s2["end"] if tag2 == 0 else s2["start"]
+        l1, l2 = _dist(p1, v1), _dist(p2, v2)
+
+        far_k1, far_k2 = _qpt(p1), _qpt(p2)
+        frac1 = 0.40 if far_k1 in sharp_bends else 0.45
+        frac2 = 0.40 if far_k2 in sharp_bends else 0.45
+        max_r1 = frac1 * l1
+        max_r2 = frac2 * l2
+
+        if _is_anchored(p1, anchors, protect_margin) or far_k1 in arc_anchors or (respect_locked and bool(s1.get("locked", False))):
+            max_r1 = min(max_r1, max(0.0, l1 - _AUDIT_MIN_LEN_MM))
+        if _is_anchored(p2, anchors, protect_margin) or far_k2 in arc_anchors or (respect_locked and bool(s2.get("locked", False))):
+            max_r2 = min(max_r2, max(0.0, l2 - _AUDIT_MIN_LEN_MM))
+
+        max_r = min(max_r1, max_r2)
+        if max_r < 0.01:
+            continue
+
+        d_base = min(float(chamfer_mm), max_r)
+        sin_half = math.sin(math.radians(max(ang, 0.1)) * 0.5)
+        min_diag = 0.16 if ang <= 4.0 else 0.055
+        if 2.0 * d_base * sin_half < min_diag:
+            d_needed = min_diag / max(2.0 * sin_half, 1e-6)
+            d_base = min(max_r, max(d_base, d_needed), max(float(chamfer_mm), 2.5))
+
+        w1 = float(s1.get("width_mm", 0.2))
+        w2 = float(s2.get("width_mm", 0.2))
+        c_width = min(w1, w2) if (w1 > 0.0 and w2 > 0.0) else max(w1, w2, 0.2)
+
+        chosen_d: float | None = None
+        chosen_pts: tuple[tuple[float, float], tuple[float, float]] | None = None
+        last_block: str | None = None
+
+        for factor in (1.0, 0.5, 0.25):
+            d = d_base * factor
+            if d < 0.01:
+                continue
+            a_pt = (
+                _rf(v1[0] + (d / l1) * (p1[0] - v1[0])),
+                _rf(v1[1] + (d / l1) * (p1[1] - v1[1])),
+            )
+            b_pt = (
+                _rf(v2[0] + (d / l2) * (p2[0] - v2[0])),
+                _rf(v2[1] + (d / l2) * (p2[1] - v2[1])),
+            )
+            if _dist(a_pt, b_pt) < 0.015:
+                continue
+            if keepout_zones and segment_hits_keepout(a_pt, b_pt, layer, keepout_zones, check_tracks=True, check_vias=False):
+                last_block = "keepout"
+                continue
+            if _foreign_pad_collision(
+                a_pt, b_pt, c_width, layer, net_name, pads, pad_clr, orig_segs=[(v1, p1), (v2, p2)]
+            ) or _foreign_copper_collision(
+                a_pt, b_pt, c_width, layer, nid, net_name, layer_all_segs, vias, copper_layers,
+                eff_clr, rules=rules, orig_segs=[(v1, p1), (v2, p2)],
+            ):
+                last_block = "obstacle"
+                continue
+            chosen_d = d
+            chosen_pts = (a_pt, b_pt)
+            break
+
+        if chosen_d is not None and chosen_pts is not None:
+            retreats[(s1_idx, tag1)] = chosen_d
+            retreats[(s2_idx, tag2)] = chosen_d
+            new_chamfers.append(_clone_seg(s1, chosen_pts[0], chosen_pts[1], width_mm=c_width, preserve_node=False))
+            stats["bends_chamfered"] += 1
+            pass_changed = True
+        elif last_block == "keepout":
+            skip_key = (nid, layer, k, "keepout")
+            if skip_key not in counted_skips:
+                counted_skips.add(skip_key)
+                stats["skipped_keepout"] += 1
+        elif last_block == "obstacle":
+            skip_key = (nid, layer, k, "obstacle")
+            if skip_key not in counted_skips:
+                counted_skips.add(skip_key)
+                stats["skipped_obstacle"] += 1
+    return retreats, new_chamfers, pass_changed
+
+
+def _chamfer_copper_groups(
+    by_group, group_net_name, all_segs_by_layer, rules, pad_fanout_clr, clearance_mm, pads, vias, copper_layers,
+    arc_anchors_by_group, max_bend_angle_deg, respect_locked, counted_skips, stats, protect_margin, chamfer_mm,
+    keepout_zones, out_segments,
+):
     for key in sorted(by_group.keys()):
         nid, layer = key
         net_name = group_net_name.get(key, "")
@@ -722,147 +856,19 @@ def chamfer_bends_45deg(
 
         # Pass 1 & 2: degree-2 bend chamfering (converges even <= 4 deg acute bends to > 92 deg).
         for _ in range(2):
-            incident: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-            for idx, s in enumerate(grp_segs):
-                p1, p2 = s["start"], s["end"]
-                if _dist(p1, p2) < _MIN_SEG_LEN_MM:
-                    continue
-                k1, k2 = _qpt(p1), _qpt(p2)
-                if k1 == k2:
-                    continue
-                incident[k1].append((idx, 0))
-                incident[k2].append((idx, 1))
-
-            sharp_bends: dict[tuple[int, int], tuple[int, int, int, int, float]] = {}
-            for k in sorted(incident.keys()):
-                inc = incident[k]
-                if len(inc) != 2:
-                    continue
-                (s1_idx, tag1), (s2_idx, tag2) = inc
-                if s1_idx == s2_idx:
-                    continue
-                s1, s2 = grp_segs[s1_idx], grp_segs[s2_idx]
-                v1 = s1["start"] if tag1 == 0 else s1["end"]
-                p1 = s1["end"] if tag1 == 0 else s1["start"]
-                v2 = s2["start"] if tag2 == 0 else s2["end"]
-                p2 = s2["end"] if tag2 == 0 else s2["start"]
-                l1, l2 = _dist(p1, v1), _dist(p2, v2)
-                if l1 < _AUDIT_MIN_LEN_MM - 1e-9 or l2 < _AUDIT_MIN_LEN_MM - 1e-9:
-                    continue
-                ang = _angle_deg_between((p1[0] - v1[0], p1[1] - v1[1]), (p2[0] - v2[0], p2[1] - v2[1]))
-                if ang is None or ang > max_bend_angle_deg:
-                    continue
-
-                if respect_locked and (bool(s1.get("locked", False)) or bool(s2.get("locked", False))):
-                    skip_key = (nid, layer, k, "locked")
-                    if skip_key not in counted_skips:
-                        counted_skips.add(skip_key)
-                        stats["skipped_locked"] += 1
-                    continue
-
-                if _is_anchored(v1, anchors, protect_margin) or _is_anchored(v2, anchors, protect_margin):
-                    skip_key = (nid, layer, k, "pad")
-                    if skip_key not in counted_skips:
-                        counted_skips.add(skip_key)
-                        stats["skipped_pad_anchored"] += 1
-                    continue
-
-                if k in arc_anchors:
-                    continue
-
-                sharp_bends[k] = (s1_idx, tag1, s2_idx, tag2, ang)
+            sharp_bends = _detect_sharp_bends(
+                grp_segs, max_bend_angle_deg, respect_locked, nid, layer, counted_skips, stats, anchors,
+                protect_margin, arc_anchors,
+            )
 
             if not sharp_bends:
                 break
 
-            retreats: dict[tuple[int, int], float] = {}
-            new_chamfers: list[dict[str, Any]] = []
-            pass_changed = False
-
-            for k in sorted(sharp_bends.keys()):
-                s1_idx, tag1, s2_idx, tag2, ang = sharp_bends[k]
-                s1, s2 = grp_segs[s1_idx], grp_segs[s2_idx]
-                v1 = s1["start"] if tag1 == 0 else s1["end"]
-                p1 = s1["end"] if tag1 == 0 else s1["start"]
-                v2 = s2["start"] if tag2 == 0 else s2["end"]
-                p2 = s2["end"] if tag2 == 0 else s2["start"]
-                l1, l2 = _dist(p1, v1), _dist(p2, v2)
-
-                far_k1, far_k2 = _qpt(p1), _qpt(p2)
-                frac1 = 0.40 if far_k1 in sharp_bends else 0.45
-                frac2 = 0.40 if far_k2 in sharp_bends else 0.45
-                max_r1 = frac1 * l1
-                max_r2 = frac2 * l2
-
-                if _is_anchored(p1, anchors, protect_margin) or far_k1 in arc_anchors or (respect_locked and bool(s1.get("locked", False))):
-                    max_r1 = min(max_r1, max(0.0, l1 - _AUDIT_MIN_LEN_MM))
-                if _is_anchored(p2, anchors, protect_margin) or far_k2 in arc_anchors or (respect_locked and bool(s2.get("locked", False))):
-                    max_r2 = min(max_r2, max(0.0, l2 - _AUDIT_MIN_LEN_MM))
-
-                max_r = min(max_r1, max_r2)
-                if max_r < 0.01:
-                    continue
-
-                d_base = min(float(chamfer_mm), max_r)
-                sin_half = math.sin(math.radians(max(ang, 0.1)) * 0.5)
-                min_diag = 0.16 if ang <= 4.0 else 0.055
-                if 2.0 * d_base * sin_half < min_diag:
-                    d_needed = min_diag / max(2.0 * sin_half, 1e-6)
-                    d_base = min(max_r, max(d_base, d_needed), max(float(chamfer_mm), 2.5))
-
-                w1 = float(s1.get("width_mm", 0.2))
-                w2 = float(s2.get("width_mm", 0.2))
-                c_width = min(w1, w2) if (w1 > 0.0 and w2 > 0.0) else max(w1, w2, 0.2)
-
-                chosen_d: float | None = None
-                chosen_pts: tuple[tuple[float, float], tuple[float, float]] | None = None
-                last_block: str | None = None
-
-                for factor in (1.0, 0.5, 0.25):
-                    d = d_base * factor
-                    if d < 0.01:
-                        continue
-                    a_pt = (
-                        _rf(v1[0] + (d / l1) * (p1[0] - v1[0])),
-                        _rf(v1[1] + (d / l1) * (p1[1] - v1[1])),
-                    )
-                    b_pt = (
-                        _rf(v2[0] + (d / l2) * (p2[0] - v2[0])),
-                        _rf(v2[1] + (d / l2) * (p2[1] - v2[1])),
-                    )
-                    if _dist(a_pt, b_pt) < 0.015:
-                        continue
-                    if keepout_zones and segment_hits_keepout(a_pt, b_pt, layer, keepout_zones, check_tracks=True, check_vias=False):
-                        last_block = "keepout"
-                        continue
-                    if _foreign_pad_collision(
-                        a_pt, b_pt, c_width, layer, net_name, pads, pad_clr, orig_segs=[(v1, p1), (v2, p2)]
-                    ) or _foreign_copper_collision(
-                        a_pt, b_pt, c_width, layer, nid, net_name, layer_all_segs, vias, copper_layers,
-                        eff_clr, rules=rules, orig_segs=[(v1, p1), (v2, p2)],
-                    ):
-                        last_block = "obstacle"
-                        continue
-                    chosen_d = d
-                    chosen_pts = (a_pt, b_pt)
-                    break
-
-                if chosen_d is not None and chosen_pts is not None:
-                    retreats[(s1_idx, tag1)] = chosen_d
-                    retreats[(s2_idx, tag2)] = chosen_d
-                    new_chamfers.append(_clone_seg(s1, chosen_pts[0], chosen_pts[1], width_mm=c_width, preserve_node=False))
-                    stats["bends_chamfered"] += 1
-                    pass_changed = True
-                elif last_block == "keepout":
-                    skip_key = (nid, layer, k, "keepout")
-                    if skip_key not in counted_skips:
-                        counted_skips.add(skip_key)
-                        stats["skipped_keepout"] += 1
-                elif last_block == "obstacle":
-                    skip_key = (nid, layer, k, "obstacle")
-                    if skip_key not in counted_skips:
-                        counted_skips.add(skip_key)
-                        stats["skipped_obstacle"] += 1
+            retreats, new_chamfers, pass_changed = _plan_chamfer_replacements(
+                sharp_bends, grp_segs, anchors, protect_margin, arc_anchors, respect_locked, chamfer_mm,
+                keepout_zones, layer, net_name, pads, pad_clr, nid, layer_all_segs, vias, copper_layers, eff_clr,
+                rules, stats, counted_skips,
+            )
 
             if not pass_changed:
                 break
@@ -916,6 +922,63 @@ def chamfer_bends_45deg(
 
         _record_remaining_junctions(grp_segs, net_name=net_name, layer=layer, stats=stats)
         out_segments.extend(grp_segs)
+
+
+def chamfer_bends_45deg(
+    segments: list[dict],
+    *,
+    pads: list[dict] | None = None,
+    vias: list[dict] | None = None,
+    keepout_zones: list[dict] | None = None,
+    arcs: list[dict] | None = None,
+    copper_layers: list[str] | None = None,
+    chamfer_mm: float = 0.5,
+    max_bend_angle_deg: float = 92.0,
+    respect_locked: bool = True,
+    pad_protect_margin_mm: float = 0.05,
+    clearance_mm: float = _DEFAULT_PAD_CLEARANCE_MM,
+    rules: RoutingRules | None = None,
+    all_segments: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict], dict[str, Any]]:
+    """Chamfer <= `max_bend_angle_deg` degree-2 bends to 45 deg and offset safe acute junctions."""
+    protect_margin = max(float(pad_protect_margin_mm), 0.05)
+    pad_fanout_clr = detect_pad_fanout_clearance(rules) if rules is not None else None
+    all_segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for oseg in (all_segments if all_segments is not None else segments):
+        all_segs_by_layer[str(oseg.get("layer", ""))].append(oseg)
+
+    by_group: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
+    group_net_name: dict[tuple[int, str], str] = {}
+    for seg in segments:
+        nid = int(seg.get("net_id", 0))
+        layer = str(seg.get("layer", ""))
+        key = (nid, layer)
+        by_group[key].append(seg)
+        if not group_net_name.get(key) and seg.get("net"):
+            group_net_name[key] = str(seg["net"])
+
+    arc_anchors_by_group: dict[tuple[int, str], set[tuple[int, int]]] = defaultdict(set)
+    for arc in arcs or ():
+        key = (int(arc.get("net_id", 0)), str(arc.get("layer", "")))
+        arc_anchors_by_group[key].add(_qpt(arc["start"]))
+        arc_anchors_by_group[key].add(_qpt(arc["end"]))
+
+    stats: dict[str, Any] = {
+        "bends_chamfered": 0,
+        "skipped_pad_anchored": 0,
+        "skipped_locked": 0,
+        "skipped_keepout": 0,
+        "skipped_obstacle": 0,
+        "remaining_junctions": [],
+    }
+    counted_skips: set[tuple[int, str, tuple[int, int], str]] = set()
+    out_segments: list[dict[str, Any]] = []
+
+    _chamfer_copper_groups(
+        by_group, group_net_name, all_segs_by_layer, rules, pad_fanout_clr, clearance_mm, pads, vias, copper_layers,
+        arc_anchors_by_group, max_bend_angle_deg, respect_locked, counted_skips, stats, protect_margin, chamfer_mm,
+        keepout_zones, out_segments,
+    )
 
     return _dedup_segments(out_segments), stats
 

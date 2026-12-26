@@ -194,6 +194,171 @@ def _detect_same_layer_shorts(segments: list[dict[str, Any]]) -> list[dict[str, 
     return shorts
 
 
+def _connect_pads(uf, net_pads, net_segs, net_arcs, net_vias, net_polys, off_s, off_a, off_v, off_z, copper_layers, tol_mm):
+    # 1. Pad <-> segment / arc / via
+    for pi, pad in enumerate(net_pads):
+        for si, seg in enumerate(net_segs):
+            if not _pad_matches_layer(seg["layer"], pad):
+                continue
+            s_tol = tol_mm + 0.5 * float(seg.get("width_mm") or 0.0)
+            if _segment_to_pad_edge_dist(seg["start"], seg["end"], pad) <= s_tol:
+                uf.union(pi, off_s + si)
+
+        for ai, arc in enumerate(net_arcs):
+            if not _pad_matches_layer(arc["layer"], pad):
+                continue
+            if (
+                _segment_to_pad_edge_dist(arc["start"], arc["start"], pad) <= tol_mm
+                or _segment_to_pad_edge_dist(arc["end"], arc["end"], pad) <= tol_mm
+                or _segment_to_pad_edge_dist(arc["mid"], arc["mid"], pad) <= tol_mm
+            ):
+                uf.union(pi, off_a + ai)
+
+        for vi, via in enumerate(net_vias):
+            v_layers = _via_layers_for_board(via, copper_layers)
+            if any(_pad_matches_layer(ly, pad) for ly in v_layers):
+                v_tol = tol_mm + 0.5 * float(via.get("size_mm") or 0.0)
+                if _segment_to_pad_edge_dist(via["at"], via["at"], pad) <= v_tol:
+                    uf.union(pi, off_v + vi)
+
+        for zi, poly in enumerate(net_polys):
+            if not _pad_matches_layer(poly["layer"], pad):
+                continue
+            x0, y0, x1, y1 = poly["bbox"]
+            px, py = float(pad["x_mm"]), float(pad["y_mm"])
+            pad_r = max(
+                0.5 * float(pad.get("size_w_mm") or 0.0),
+                0.5 * float(pad.get("size_h_mm") or 0.0),
+                0.5 * float(pad.get("drill_mm") or 0.0),
+            )
+            reach = pad_r + tol_mm
+            if x0 - reach <= px <= x1 + reach and y0 - reach <= py <= y1 + reach:
+                pts = poly["points"]
+                if point_in_outlines((px, py), [pts]) or any(
+                    _segment_to_pad_edge_dist(pts[k], pts[(k + 1) % len(pts)], pad) <= tol_mm
+                    for k in range(len(pts))
+                ):
+                    uf.union(pi, off_z + zi)
+
+
+def _connect_trace_endpoints(uf, net_segs, net_arcs, n_s, n_a, off_s, off_a, tol_mm):
+    # 2. Segment <-> segment (same layer, endpoint-to-segment T-junction inclusive)
+    for i in range(n_s):
+        s1 = net_segs[i]
+        ly = s1["layer"]
+        a1, a2 = s1["start"], s1["end"]
+        for j in range(i + 1, n_s):
+            s2 = net_segs[j]
+            if s2["layer"] != ly:
+                continue
+            b1, b2 = s2["start"], s2["end"]
+            if (
+                _segments_intersect_inclusive(a1, a2, b1, b2)
+                or point_to_segment_dist(a1, b1, b2) <= tol_mm
+                or point_to_segment_dist(a2, b1, b2) <= tol_mm
+                or point_to_segment_dist(b1, a1, a2) <= tol_mm
+                or point_to_segment_dist(b2, a1, a2) <= tol_mm
+            ):
+                uf.union(off_s + i, off_s + j)
+
+    # 3. Arc <-> segment / arc (same layer)
+    for ai, arc in enumerate(net_arcs):
+        ly = arc["layer"]
+        apts = (arc["start"], arc["end"])
+        for si, seg in enumerate(net_segs):
+            if seg["layer"] != ly:
+                continue
+            if any(point_to_segment_dist(pt, seg["start"], seg["end"]) <= tol_mm for pt in apts):
+                uf.union(off_a + ai, off_s + si)
+        for aj in range(ai + 1, n_a):
+            arc2 = net_arcs[aj]
+            if arc2["layer"] != ly:
+                continue
+            if any(
+                math.hypot(p1[0] - p2[0], p1[1] - p2[1]) <= tol_mm
+                for p1 in apts
+                for p2 in (arc2["start"], arc2["end"])
+            ):
+                uf.union(off_a + ai, off_a + aj)
+
+
+def _connect_vias_and_zones(uf, net_segs, net_arcs, net_vias, net_polys, n_v, off_s, off_a, off_v, off_z, copper_layers, tol_mm):
+    # 4. Via <-> segment / arc / via / filled_polygon
+    for vi, via in enumerate(net_vias):
+        vat = via["at"]
+        v_layers = set(_via_layers_for_board(via, copper_layers))
+        v_tol = tol_mm + 0.5 * float(via.get("size_mm") or 0.0)
+        for si, seg in enumerate(net_segs):
+            if seg["layer"] in v_layers and point_to_segment_dist(vat, seg["start"], seg["end"]) <= v_tol:
+                uf.union(off_v + vi, off_s + si)
+        for ai, arc in enumerate(net_arcs):
+            if arc["layer"] in v_layers and any(
+                math.hypot(vat[0] - pt[0], vat[1] - pt[1]) <= v_tol for pt in (arc["start"], arc["end"])
+            ):
+                uf.union(off_v + vi, off_a + ai)
+        for vj in range(vi + 1, n_v):
+            via2 = net_vias[vj]
+            v2_layers = set(_via_layers_for_board(via2, copper_layers))
+            if v_layers & v2_layers:
+                if math.hypot(vat[0] - via2["at"][0], vat[1] - via2["at"][1]) <= v_tol + 0.5 * float(
+                    via2.get("size_mm") or 0.0
+                ):
+                    uf.union(off_v + vi, off_v + vj)
+        for zi, poly in enumerate(net_polys):
+            if poly["layer"] not in v_layers:
+                continue
+            x0, y0, x1, y1 = poly["bbox"]
+            if x0 - v_tol <= vat[0] <= x1 + v_tol and y0 - v_tol <= vat[1] <= y1 + v_tol:
+                pts = poly["points"]
+                if point_in_outlines(vat, [pts]) or any(
+                    point_to_segment_dist(vat, pts[k], pts[(k + 1) % len(pts)]) <= v_tol
+                    for k in range(len(pts))
+                ):
+                    uf.union(off_v + vi, off_z + zi)
+
+    # 5. Segment / arc <-> filled_polygon
+    for zi, poly in enumerate(net_polys):
+        ply = poly["layer"]
+        pts = poly["points"]
+        for si, seg in enumerate(net_segs):
+            if seg["layer"] == ply and (
+                point_in_outlines(seg["start"], [pts]) or point_in_outlines(seg["end"], [pts])
+            ):
+                uf.union(off_s + si, off_z + zi)
+        for ai, arc in enumerate(net_arcs):
+            if arc["layer"] == ply and (
+                point_in_outlines(arc["start"], [pts]) or point_in_outlines(arc["end"], [pts])
+            ):
+                uf.union(off_a + ai, off_z + zi)
+
+
+def _summarize_net_islands(net_name, islands_map):
+    islands_list = list(islands_map.values())
+    islands_summary: list[dict[str, Any]] = []
+    for grp in islands_list:
+        pad_labels = sorted(f"{p['ref']}.{p['num']}" for p in grp)
+        ax = _rf(sum(float(p["x_mm"]) for p in grp) / len(grp))
+        ay = _rf(sum(float(p["y_mm"]) for p in grp) / len(grp))
+        islands_summary.append({"pads": pad_labels, "anchor_mm": [ax, ay]})
+    islands_summary.sort(key=lambda item: item["pads"][0])
+
+    min_gap = float("inf")
+    for i in range(len(islands_list)):
+        for j in range(i + 1, len(islands_list)):
+            for pa in islands_list[i]:
+                for pb in islands_list[j]:
+                    d = math.hypot(float(pa["x_mm"]) - float(pb["x_mm"]), float(pa["y_mm"]) - float(pb["y_mm"]))
+                    if d < min_gap:
+                        min_gap = d
+
+    return {
+        "net": net_name,
+        "islands_count": len(islands_summary),
+        "islands": islands_summary,
+        "min_gap_mm": round(min_gap, 3) if math.isfinite(min_gap) else 0.0,
+        }
+
+
 def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str, Any]:
     """Verify physical copper equivalence (pads, tracks, arcs, vias, filled zones) per net."""
     ctx = extract_routing_context(pcb_root)
@@ -261,138 +426,9 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
         off_v = off_a + n_a
         off_z = off_v + n_v
 
-        # 1. Pad <-> segment / arc / via
-        for pi, pad in enumerate(net_pads):
-            for si, seg in enumerate(net_segs):
-                if not _pad_matches_layer(seg["layer"], pad):
-                    continue
-                s_tol = tol_mm + 0.5 * float(seg.get("width_mm") or 0.0)
-                if _segment_to_pad_edge_dist(seg["start"], seg["end"], pad) <= s_tol:
-                    uf.union(pi, off_s + si)
-
-            for ai, arc in enumerate(net_arcs):
-                if not _pad_matches_layer(arc["layer"], pad):
-                    continue
-                if (
-                    _segment_to_pad_edge_dist(arc["start"], arc["start"], pad) <= tol_mm
-                    or _segment_to_pad_edge_dist(arc["end"], arc["end"], pad) <= tol_mm
-                    or _segment_to_pad_edge_dist(arc["mid"], arc["mid"], pad) <= tol_mm
-                ):
-                    uf.union(pi, off_a + ai)
-
-            for vi, via in enumerate(net_vias):
-                v_layers = _via_layers_for_board(via, copper_layers)
-                if any(_pad_matches_layer(ly, pad) for ly in v_layers):
-                    v_tol = tol_mm + 0.5 * float(via.get("size_mm") or 0.0)
-                    if _segment_to_pad_edge_dist(via["at"], via["at"], pad) <= v_tol:
-                        uf.union(pi, off_v + vi)
-
-            for zi, poly in enumerate(net_polys):
-                if not _pad_matches_layer(poly["layer"], pad):
-                    continue
-                x0, y0, x1, y1 = poly["bbox"]
-                px, py = float(pad["x_mm"]), float(pad["y_mm"])
-                pad_r = max(
-                    0.5 * float(pad.get("size_w_mm") or 0.0),
-                    0.5 * float(pad.get("size_h_mm") or 0.0),
-                    0.5 * float(pad.get("drill_mm") or 0.0),
-                )
-                reach = pad_r + tol_mm
-                if x0 - reach <= px <= x1 + reach and y0 - reach <= py <= y1 + reach:
-                    pts = poly["points"]
-                    if point_in_outlines((px, py), [pts]) or any(
-                        _segment_to_pad_edge_dist(pts[k], pts[(k + 1) % len(pts)], pad) <= tol_mm
-                        for k in range(len(pts))
-                    ):
-                        uf.union(pi, off_z + zi)
-
-        # 2. Segment <-> segment (same layer, endpoint-to-segment T-junction inclusive)
-        for i in range(n_s):
-            s1 = net_segs[i]
-            ly = s1["layer"]
-            a1, a2 = s1["start"], s1["end"]
-            for j in range(i + 1, n_s):
-                s2 = net_segs[j]
-                if s2["layer"] != ly:
-                    continue
-                b1, b2 = s2["start"], s2["end"]
-                if (
-                    _segments_intersect_inclusive(a1, a2, b1, b2)
-                    or point_to_segment_dist(a1, b1, b2) <= tol_mm
-                    or point_to_segment_dist(a2, b1, b2) <= tol_mm
-                    or point_to_segment_dist(b1, a1, a2) <= tol_mm
-                    or point_to_segment_dist(b2, a1, a2) <= tol_mm
-                ):
-                    uf.union(off_s + i, off_s + j)
-
-        # 3. Arc <-> segment / arc (same layer)
-        for ai, arc in enumerate(net_arcs):
-            ly = arc["layer"]
-            apts = (arc["start"], arc["end"])
-            for si, seg in enumerate(net_segs):
-                if seg["layer"] != ly:
-                    continue
-                if any(point_to_segment_dist(pt, seg["start"], seg["end"]) <= tol_mm for pt in apts):
-                    uf.union(off_a + ai, off_s + si)
-            for aj in range(ai + 1, n_a):
-                arc2 = net_arcs[aj]
-                if arc2["layer"] != ly:
-                    continue
-                if any(
-                    math.hypot(p1[0] - p2[0], p1[1] - p2[1]) <= tol_mm
-                    for p1 in apts
-                    for p2 in (arc2["start"], arc2["end"])
-                ):
-                    uf.union(off_a + ai, off_a + aj)
-
-        # 4. Via <-> segment / arc / via / filled_polygon
-        for vi, via in enumerate(net_vias):
-            vat = via["at"]
-            v_layers = set(_via_layers_for_board(via, copper_layers))
-            v_tol = tol_mm + 0.5 * float(via.get("size_mm") or 0.0)
-            for si, seg in enumerate(net_segs):
-                if seg["layer"] in v_layers and point_to_segment_dist(vat, seg["start"], seg["end"]) <= v_tol:
-                    uf.union(off_v + vi, off_s + si)
-            for ai, arc in enumerate(net_arcs):
-                if arc["layer"] in v_layers and any(
-                    math.hypot(vat[0] - pt[0], vat[1] - pt[1]) <= v_tol for pt in (arc["start"], arc["end"])
-                ):
-                    uf.union(off_v + vi, off_a + ai)
-            for vj in range(vi + 1, n_v):
-                via2 = net_vias[vj]
-                v2_layers = set(_via_layers_for_board(via2, copper_layers))
-                if v_layers & v2_layers:
-                    if math.hypot(vat[0] - via2["at"][0], vat[1] - via2["at"][1]) <= v_tol + 0.5 * float(
-                        via2.get("size_mm") or 0.0
-                    ):
-                        uf.union(off_v + vi, off_v + vj)
-            for zi, poly in enumerate(net_polys):
-                if poly["layer"] not in v_layers:
-                    continue
-                x0, y0, x1, y1 = poly["bbox"]
-                if x0 - v_tol <= vat[0] <= x1 + v_tol and y0 - v_tol <= vat[1] <= y1 + v_tol:
-                    pts = poly["points"]
-                    if point_in_outlines(vat, [pts]) or any(
-                        point_to_segment_dist(vat, pts[k], pts[(k + 1) % len(pts)]) <= v_tol
-                        for k in range(len(pts))
-                    ):
-                        uf.union(off_v + vi, off_z + zi)
-
-        # 5. Segment / arc <-> filled_polygon
-        for zi, poly in enumerate(net_polys):
-            ply = poly["layer"]
-            pts = poly["points"]
-            for si, seg in enumerate(net_segs):
-                if seg["layer"] == ply and (
-                    point_in_outlines(seg["start"], [pts]) or point_in_outlines(seg["end"], [pts])
-                ):
-                    uf.union(off_s + si, off_z + zi)
-            for ai, arc in enumerate(net_arcs):
-                if arc["layer"] == ply and (
-                    point_in_outlines(arc["start"], [pts]) or point_in_outlines(arc["end"], [pts])
-                ):
-                    uf.union(off_a + ai, off_z + zi)
-
+        _connect_pads(uf, net_pads, net_segs, net_arcs, net_vias, net_polys, off_s, off_a, off_v, off_z, copper_layers, tol_mm)
+        _connect_trace_endpoints(uf, net_segs, net_arcs, n_s, n_a, off_s, off_a, tol_mm)
+        _connect_vias_and_zones(uf, net_segs, net_arcs, net_vias, net_polys, n_v, off_s, off_a, off_v, off_z, copper_layers, tol_mm)
         islands_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for pi, pad in enumerate(net_pads):
             islands_map[uf.find(pi)].append(pad)
@@ -400,32 +436,7 @@ def check_pcb_connectivity(pcb_root: list, *, tol_mm: float = 0.05) -> dict[str,
         if len(islands_map) == 1:
             fully_connected_nets += 1
         else:
-            islands_list = list(islands_map.values())
-            islands_summary: list[dict[str, Any]] = []
-            for grp in islands_list:
-                pad_labels = sorted(f"{p['ref']}.{p['num']}" for p in grp)
-                ax = _rf(sum(float(p["x_mm"]) for p in grp) / len(grp))
-                ay = _rf(sum(float(p["y_mm"]) for p in grp) / len(grp))
-                islands_summary.append({"pads": pad_labels, "anchor_mm": [ax, ay]})
-            islands_summary.sort(key=lambda item: item["pads"][0])
-
-            min_gap = float("inf")
-            for i in range(len(islands_list)):
-                for j in range(i + 1, len(islands_list)):
-                    for pa in islands_list[i]:
-                        for pb in islands_list[j]:
-                            d = math.hypot(float(pa["x_mm"]) - float(pb["x_mm"]), float(pa["y_mm"]) - float(pb["y_mm"]))
-                            if d < min_gap:
-                                min_gap = d
-
-            incomplete_nets.append(
-                {
-                    "net": net_name,
-                    "islands_count": len(islands_summary),
-                    "islands": islands_summary,
-                    "min_gap_mm": round(min_gap, 3) if math.isfinite(min_gap) else 0.0,
-                }
-            )
+            incomplete_nets.append(_summarize_net_islands(net_name, islands_map))
 
     return {
         "checked_nets": checked_nets,

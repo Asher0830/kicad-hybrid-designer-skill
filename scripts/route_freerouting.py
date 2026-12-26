@@ -492,175 +492,160 @@ def _emit_output(payload: dict[str, Any], *, as_json: bool, out_json: Path | Non
         print(json.dumps(payload, indent=2))
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Export KiCad PCB to Specctra .dsn, run headless FreeRouting, and import .ses."
-    )
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument("--check", action="store_true", help="Check Java 17+ and freerouting.jar availability")
-    mode_group.add_argument("--export-dsn", type=Path, default=None, help="Export .kicad_pcb to Specctra .dsn only")
-    mode_group.add_argument("--import-ses", type=Path, default=None, help="Import Specctra .ses into .kicad_pcb only")
-
-    parser.add_argument("--pcb", type=Path, default=None, help="Input .kicad_pcb path")
-    parser.add_argument("--spec", type=Path, default=None, help="Optional Hardware Contract JSON (design.json)")
-    parser.add_argument("--out-pcb", type=Path, default=None, help="Output .kicad_pcb path (default: overwrite --pcb)")
-    parser.add_argument("--dsn", type=Path, default=None, help="Specctra .dsn path (default: alongside --pcb)")
-    parser.add_argument("--ses", type=Path, default=None, help="Specctra .ses path (default: alongside --pcb)")
-    parser.add_argument("--java", default=None, help="Explicit path to java executable")
-    parser.add_argument("--jar", default=None, help="Explicit path to freerouting.jar")
-    parser.add_argument("--max-passes", type=int, default=None, help="FreeRouting max optimization passes (-mp)")
-    parser.add_argument("--timeout-sec", type=float, default=None, help="FreeRouting subprocess timeout in seconds")
-    parser.add_argument(
-        "--cli-profile",
-        choices=_VALID_CLI_PROFILES,
-        default=None,
-        help="FreeRouting CLI flag profile (auto, v1.9, v2.0, or v2.6)",
-    )
-    parser.add_argument(
-        "--protect-existing",
-        action="store_true",
-        help="Mark all existing segments and vias as protected in .dsn",
-    )
-    parser.add_argument(
-        "--ripup-unlocked",
-        action="store_true",
-        help="Omit unlocked segments and vias from .dsn so FreeRouting re-routes them",
-    )
-    parser.add_argument(
-        "--include-locked",
-        action="store_true",
-        help="Allow replacing/polishing locked tracks on .ses import (disables locked protection)",
-    )
-    polish_grp = parser.add_mutually_exclusive_group()
-    polish_grp.add_argument("--polish", dest="polish", action="store_true", default=None, help="Run 45-degree polish after import")
-    polish_grp.add_argument("--no-polish", dest="polish", action="store_false", help="Skip 45-degree polish even if enabled in --spec")
-    parser.add_argument("--chamfer-mm", type=float, default=None, help="Chamfer size (mm) when --polish is enabled")
-    parser.add_argument(
-        "--allow-missing",
-        action="store_true",
-        help="Exit 0 (with status='skipped_missing_tool') instead of 2 when Java/JAR is missing",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Plan actions without writing files or invoking Java")
-    parser.add_argument("--no-backup", action="store_true", help="Do not create .bak before overwriting --out-pcb")
-    parser.add_argument("--out-json", type=Path, default=None, help="Write structured JSON report to file")
-    parser.add_argument("--json", action="store_true", help="Print structured JSON output to stdout")
-
-    args = parser.parse_args(argv)
-
-    if args.check:
-        env = check_freerouting_env(explicit_java=args.java, explicit_jar=args.jar)
-        payload = {"status": "ready" if env["ready"] else "missing_prerequisites", **env}
-        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
-        if not args.json:
-            print(f"FreeRouting ready       : {env['ready']}")
-            print(f"Java                    : {env['java_path'] or 'not found'} (major={env['java_major']})")
-            print(f"FreeRouting JAR         : {env['freerouting_jar'] or 'not found'}")
-            print(f"Recommended version     : v{env['recommended_version']} ({env['releases_url']})")
-            for reason in env["missing_reasons"]:
-                print(f"  [MISSING] {reason}")
-        return 0
-
-    if args.pcb is None:
-        print("[FAIL] --pcb is required unless --check is specified.", file=sys.stderr)
-        return 1
-    if not args.pcb.is_file():
-        print(f"[FAIL] PCB file not found: {args.pcb}", file=sys.stderr)
-        return 1
-
+def _export_dsn_cli(args, pcb_root, contract):
     try:
-        contract = _load_contract(args.spec)
-        pcb_root = parse_sexp(args.pcb.read_text(encoding="utf-8-sig"))
-        max_passes, timeout_sec, cli_profile, use_polish, chamfer_mm = _resolve_routing_options(args, contract)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"[FAIL] {exc}", file=sys.stderr)
+        dsn_text, dsn_meta = export_pcb_to_dsn(
+            pcb_root,
+            pcb_path=args.pcb,
+            contract=contract,
+            protect_existing=args.protect_existing,
+            ripup_unlocked=args.ripup_unlocked,
+        )
+    except ValueError as exc:
+        print(f"[FAIL] DSN export failed: {exc}", file=sys.stderr)
+        return 1
+    if not args.dry_run:
+        write_utf8_no_bom(args.export_dsn, dsn_text)
+    payload = {
+        "status": "dry_run" if args.dry_run else "ok",
+        "mode": "export_dsn",
+        "pcb": str(args.pcb),
+        "dsn_path": str(args.export_dsn),
+        "dsn_meta": dsn_meta,
+    }
+    _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
+    if not args.json:
+        tag = "DRY-RUN" if args.dry_run else "OK"
+        print(
+            f"[{tag}] Exported Specctra DSN -> {args.export_dsn} "
+            f"(nets={dsn_meta['nets_exported']}, keepouts={dsn_meta['keepouts_exported']}, "
+            f"wires={dsn_meta['wires_exported']})"
+        )
+    return 0
+
+
+def _import_ses_cli(args, pcb_root, out_pcb, use_polish, chamfer_mm):
+    if not args.import_ses.is_file():
+        print(f"[FAIL] Specctra .ses file not found: {args.import_ses}", file=sys.stderr)
+        return 1
+    try:
+        ses_text = args.import_ses.read_text(encoding="utf-8-sig")
+        imp_summary = import_ses_into_pcb(
+            pcb_root,
+            ses_text,
+            keep_locked=not args.include_locked,
+            replace_routed_nets=True,
+        )
+        polish_summary: dict[str, Any] | None = None
+        if use_polish:
+            polish_summary = _lazy_polish_pcb_ast(
+                pcb_root,
+                chamfer_mm=chamfer_mm,
+                max_bend_angle_deg=92.0,
+                respect_locked=not args.include_locked,
+                split_junctions=True,
+            )
+    except (OSError, ValueError, ImportError) as exc:
+        print(f"[FAIL] SES import failed: {exc}", file=sys.stderr)
         return 1
 
-    out_pcb = args.out_pcb or args.pcb
+    bak_path: Path | None = None
+    if not args.dry_run:
+        if not args.no_backup:
+            bak_path = backup_file(out_pcb)
+        write_utf8_no_bom(out_pcb, dump_sexp(pcb_root) + "\n")
 
-    # Pure-Python --export-dsn mode
-    if args.export_dsn is not None:
-        try:
-            dsn_text, dsn_meta = export_pcb_to_dsn(
+    payload = {
+        "status": "dry_run" if args.dry_run else "ok",
+        "mode": "import_ses",
+        "pcb": str(args.pcb),
+        "ses_path": str(args.import_ses),
+        "out_pcb": str(out_pcb),
+        "backup_path": str(bak_path) if bak_path else None,
+        "import_summary": imp_summary,
+        "polish_summary": polish_summary,
+    }
+    _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
+    if not args.json:
+        tag = "DRY-RUN" if args.dry_run else "OK"
+        print(
+            f"[{tag}] Imported Specctra SES -> {out_pcb} "
+            f"(nets={imp_summary['nets_imported']}, segs=+{imp_summary['segments_added']}, "
+            f"vias=+{imp_summary['vias_added']}, locked_kept={imp_summary['locked_preserved']})"
+        )
+    return 0
+
+
+def _apply_route_session(args, pcb_root, out_pcb, use_polish, chamfer_mm, dsn_path, ses_path, dsn_meta, run_res):
+    try:
+        ses_text = ses_path.read_text(encoding="utf-8-sig")
+        imp_summary = import_ses_into_pcb(
+            pcb_root,
+            ses_text,
+            keep_locked=not args.include_locked,
+            replace_routed_nets=True,
+        )
+        polish_summary = None
+        if use_polish:
+            polish_summary = _lazy_polish_pcb_ast(
                 pcb_root,
-                pcb_path=args.pcb,
-                contract=contract,
-                protect_existing=args.protect_existing,
-                ripup_unlocked=args.ripup_unlocked,
+                chamfer_mm=chamfer_mm,
+                max_bend_angle_deg=92.0,
+                respect_locked=not args.include_locked,
+                split_junctions=True,
             )
-        except ValueError as exc:
-            print(f"[FAIL] DSN export failed: {exc}", file=sys.stderr)
-            return 1
-        if not args.dry_run:
-            write_utf8_no_bom(args.export_dsn, dsn_text)
+    except (OSError, ValueError, ImportError) as exc:
+        print(f"[FAIL] Post-routing import failed: {exc}", file=sys.stderr)
+        return 1
+
+    if dsn_meta["nets_exported"] > 0 and imp_summary["nets_imported"] == 0:
+        err_msg = (
+            f"FreeRouting imported 0 of {dsn_meta['nets_exported']} exported net(s); "
+            "refusing to report success (check DSN pin syntax or FreeRouting logs)."
+        )
         payload = {
-            "status": "dry_run" if args.dry_run else "ok",
-            "mode": "export_dsn",
+            "status": "failed",
+            "mode": "end_to_end",
             "pcb": str(args.pcb),
-            "dsn_path": str(args.export_dsn),
+            "dsn_path": str(dsn_path),
+            "ses_path": str(ses_path),
             "dsn_meta": dsn_meta,
-        }
-        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
-        if not args.json:
-            tag = "DRY-RUN" if args.dry_run else "OK"
-            print(
-                f"[{tag}] Exported Specctra DSN -> {args.export_dsn} "
-                f"(nets={dsn_meta['nets_exported']}, keepouts={dsn_meta['keepouts_exported']}, "
-                f"wires={dsn_meta['wires_exported']})"
-            )
-        return 0
-
-    # Pure-Python --import-ses mode
-    if args.import_ses is not None:
-        if not args.import_ses.is_file():
-            print(f"[FAIL] Specctra .ses file not found: {args.import_ses}", file=sys.stderr)
-            return 1
-        try:
-            ses_text = args.import_ses.read_text(encoding="utf-8-sig")
-            imp_summary = import_ses_into_pcb(
-                pcb_root,
-                ses_text,
-                keep_locked=not args.include_locked,
-                replace_routed_nets=True,
-            )
-            polish_summary: dict[str, Any] | None = None
-            if use_polish:
-                polish_summary = _lazy_polish_pcb_ast(
-                    pcb_root,
-                    chamfer_mm=chamfer_mm,
-                    max_bend_angle_deg=92.0,
-                    respect_locked=not args.include_locked,
-                    split_junctions=True,
-                )
-        except (OSError, ValueError, ImportError) as exc:
-            print(f"[FAIL] SES import failed: {exc}", file=sys.stderr)
-            return 1
-
-        bak_path: Path | None = None
-        if not args.dry_run:
-            if not args.no_backup:
-                bak_path = backup_file(out_pcb)
-            write_utf8_no_bom(out_pcb, dump_sexp(pcb_root) + "\n")
-
-        payload = {
-            "status": "dry_run" if args.dry_run else "ok",
-            "mode": "import_ses",
-            "pcb": str(args.pcb),
-            "ses_path": str(args.import_ses),
-            "out_pcb": str(out_pcb),
-            "backup_path": str(bak_path) if bak_path else None,
+            "freerouting": run_res,
             "import_summary": imp_summary,
-            "polish_summary": polish_summary,
+            "error": err_msg,
         }
-        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
+        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=False)
         if not args.json:
-            tag = "DRY-RUN" if args.dry_run else "OK"
-            print(
-                f"[{tag}] Imported Specctra SES -> {out_pcb} "
-                f"(nets={imp_summary['nets_imported']}, segs=+{imp_summary['segments_added']}, "
-                f"vias=+{imp_summary['vias_added']}, locked_kept={imp_summary['locked_preserved']})"
-            )
-        return 0
+            print(f"[FAIL] {err_msg}", file=sys.stderr)
+        return 1
 
+    bak_path = None if args.no_backup else backup_file(out_pcb)
+    write_utf8_no_bom(out_pcb, dump_sexp(pcb_root) + "\n")
+
+    payload = {
+        "status": "ok",
+        "mode": "end_to_end",
+        "pcb": str(args.pcb),
+        "out_pcb": str(out_pcb),
+        "backup_path": str(bak_path) if bak_path else None,
+        "dsn_path": str(dsn_path),
+        "ses_path": str(ses_path),
+        "dsn_meta": dsn_meta,
+        "freerouting": run_res,
+        "import_summary": imp_summary,
+        "polish_summary": polish_summary,
+    }
+    _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=False)
+    if not args.json:
+        print(
+            f"[OK] FreeRouting completed -> {out_pcb} "
+            f"(nets={imp_summary['nets_imported']}, segs=+{imp_summary['segments_added']}, "
+            f"vias=+{imp_summary['vias_added']}, locked_kept={imp_summary['locked_preserved']})"
+        )
+    return 0
+
+
+def _route_end_to_end(args, pcb_root, contract, out_pcb, max_passes, timeout_sec, cli_profile, use_polish, chamfer_mm):
     # End-to-end mode: export .dsn -> invoke FreeRouting -> import .ses (-> optional polish)
     dsn_path = args.dsn or args.pcb.with_suffix(".dsn")
     ses_path = args.ses or args.pcb.with_suffix(".ses")
@@ -761,72 +746,105 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  stderr: {line}", file=sys.stderr)
         return 1
 
-    try:
-        ses_text = ses_path.read_text(encoding="utf-8-sig")
-        imp_summary = import_ses_into_pcb(
-            pcb_root,
-            ses_text,
-            keep_locked=not args.include_locked,
-            replace_routed_nets=True,
-        )
-        polish_summary = None
-        if use_polish:
-            polish_summary = _lazy_polish_pcb_ast(
-                pcb_root,
-                chamfer_mm=chamfer_mm,
-                max_bend_angle_deg=92.0,
-                respect_locked=not args.include_locked,
-                split_junctions=True,
-            )
-    except (OSError, ValueError, ImportError) as exc:
-        print(f"[FAIL] Post-routing import failed: {exc}", file=sys.stderr)
-        return 1
+    return _apply_route_session(args, pcb_root, out_pcb, use_polish, chamfer_mm, dsn_path, ses_path, dsn_meta, run_res)
 
-    if dsn_meta["nets_exported"] > 0 and imp_summary["nets_imported"] == 0:
-        err_msg = (
-            f"FreeRouting imported 0 of {dsn_meta['nets_exported']} exported net(s); "
-            "refusing to report success (check DSN pin syntax or FreeRouting logs)."
-        )
-        payload = {
-            "status": "failed",
-            "mode": "end_to_end",
-            "pcb": str(args.pcb),
-            "dsn_path": str(dsn_path),
-            "ses_path": str(ses_path),
-            "dsn_meta": dsn_meta,
-            "freerouting": run_res,
-            "import_summary": imp_summary,
-            "error": err_msg,
-        }
-        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=False)
+
+def _route_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Export KiCad PCB to Specctra .dsn, run headless FreeRouting, and import .ses."
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--check", action="store_true", help="Check Java 17+ and freerouting.jar availability")
+    mode_group.add_argument("--export-dsn", type=Path, default=None, help="Export .kicad_pcb to Specctra .dsn only")
+    mode_group.add_argument("--import-ses", type=Path, default=None, help="Import Specctra .ses into .kicad_pcb only")
+
+    parser.add_argument("--pcb", type=Path, default=None, help="Input .kicad_pcb path")
+    parser.add_argument("--spec", type=Path, default=None, help="Optional Hardware Contract JSON (design.json)")
+    parser.add_argument("--out-pcb", type=Path, default=None, help="Output .kicad_pcb path (default: overwrite --pcb)")
+    parser.add_argument("--dsn", type=Path, default=None, help="Specctra .dsn path (default: alongside --pcb)")
+    parser.add_argument("--ses", type=Path, default=None, help="Specctra .ses path (default: alongside --pcb)")
+    parser.add_argument("--java", default=None, help="Explicit path to java executable")
+    parser.add_argument("--jar", default=None, help="Explicit path to freerouting.jar")
+    parser.add_argument("--max-passes", type=int, default=None, help="FreeRouting max optimization passes (-mp)")
+    parser.add_argument("--timeout-sec", type=float, default=None, help="FreeRouting subprocess timeout in seconds")
+    parser.add_argument(
+        "--cli-profile",
+        choices=_VALID_CLI_PROFILES,
+        default=None,
+        help="FreeRouting CLI flag profile (auto, v1.9, v2.0, or v2.6)",
+    )
+    parser.add_argument(
+        "--protect-existing",
+        action="store_true",
+        help="Mark all existing segments and vias as protected in .dsn",
+    )
+    parser.add_argument(
+        "--ripup-unlocked",
+        action="store_true",
+        help="Omit unlocked segments and vias from .dsn so FreeRouting re-routes them",
+    )
+    parser.add_argument(
+        "--include-locked",
+        action="store_true",
+        help="Allow replacing/polishing locked tracks on .ses import (disables locked protection)",
+    )
+    polish_grp = parser.add_mutually_exclusive_group()
+    polish_grp.add_argument("--polish", dest="polish", action="store_true", default=None, help="Run 45-degree polish after import")
+    polish_grp.add_argument("--no-polish", dest="polish", action="store_false", help="Skip 45-degree polish even if enabled in --spec")
+    parser.add_argument("--chamfer-mm", type=float, default=None, help="Chamfer size (mm) when --polish is enabled")
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Exit 0 (with status='skipped_missing_tool') instead of 2 when Java/JAR is missing",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Plan actions without writing files or invoking Java")
+    parser.add_argument("--no-backup", action="store_true", help="Do not create .bak before overwriting --out-pcb")
+    parser.add_argument("--out-json", type=Path, default=None, help="Write structured JSON report to file")
+    parser.add_argument("--json", action="store_true", help="Print structured JSON output to stdout")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _route_parser().parse_args(argv)
+
+    if args.check:
+        env = check_freerouting_env(explicit_java=args.java, explicit_jar=args.jar)
+        payload = {"status": "ready" if env["ready"] else "missing_prerequisites", **env}
+        _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=args.dry_run)
         if not args.json:
-            print(f"[FAIL] {err_msg}", file=sys.stderr)
+            print(f"FreeRouting ready       : {env['ready']}")
+            print(f"Java                    : {env['java_path'] or 'not found'} (major={env['java_major']})")
+            print(f"FreeRouting JAR         : {env['freerouting_jar'] or 'not found'}")
+            print(f"Recommended version     : v{env['recommended_version']} ({env['releases_url']})")
+            for reason in env["missing_reasons"]:
+                print(f"  [MISSING] {reason}")
+        return 0
+
+    if args.pcb is None:
+        print("[FAIL] --pcb is required unless --check is specified.", file=sys.stderr)
+        return 1
+    if not args.pcb.is_file():
+        print(f"[FAIL] PCB file not found: {args.pcb}", file=sys.stderr)
         return 1
 
-    bak_path = None if args.no_backup else backup_file(out_pcb)
-    write_utf8_no_bom(out_pcb, dump_sexp(pcb_root) + "\n")
+    try:
+        contract = _load_contract(args.spec)
+        pcb_root = parse_sexp(args.pcb.read_text(encoding="utf-8-sig"))
+        max_passes, timeout_sec, cli_profile, use_polish, chamfer_mm = _resolve_routing_options(args, contract)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
 
-    payload = {
-        "status": "ok",
-        "mode": "end_to_end",
-        "pcb": str(args.pcb),
-        "out_pcb": str(out_pcb),
-        "backup_path": str(bak_path) if bak_path else None,
-        "dsn_path": str(dsn_path),
-        "ses_path": str(ses_path),
-        "dsn_meta": dsn_meta,
-        "freerouting": run_res,
-        "import_summary": imp_summary,
-        "polish_summary": polish_summary,
-    }
-    _emit_output(payload, as_json=args.json, out_json=args.out_json, dry_run=False)
-    if not args.json:
-        print(
-            f"[OK] FreeRouting completed -> {out_pcb} "
-            f"(nets={imp_summary['nets_imported']}, segs=+{imp_summary['segments_added']}, "
-            f"vias=+{imp_summary['vias_added']}, locked_kept={imp_summary['locked_preserved']})"
-        )
-    return 0
+    out_pcb = args.out_pcb or args.pcb
+
+    if args.export_dsn is not None:
+        return _export_dsn_cli(args, pcb_root, contract)
+
+    if args.import_ses is not None:
+        return _import_ses_cli(args, pcb_root, out_pcb, use_polish, chamfer_mm)
+
+    return _route_end_to_end(args, pcb_root, contract, out_pcb, max_passes, timeout_sec, cli_profile, use_polish, chamfer_mm)
 
 
 if __name__ == "__main__":

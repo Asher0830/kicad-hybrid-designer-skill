@@ -254,63 +254,10 @@ def _pose_is_conflict_free(
     return True, sb, bb
 
 
-def _legalize_with_clearance(
-    problem: dict,
-    state: list[tuple[float, float, float]],
-    *,
-    grid_mm: float | None,
-    max_passes: int,
-    min_clearance: float,
-) -> tuple[list[tuple[float, float, float]], tuple[int, int, int]]:
-    comps = problem["components"]
-    movable = [i for i, c in enumerate(comps) if not c["locked"]]
-    board = problem["board"]
-    outline_polygons = problem.get("outline_polygons", [])
-    outline_anchor = problem.get("outline_anchor")
-    keepout_zones = problem.get("keepout_zones", [])
-    proximity_groups = problem.get("proximity_groups", [])
-
-    work = list(state)
-    n = len(comps)
-    side_bboxes: list[dict[str, tuple[float, float, float, float]]] = []
-    bboxes: list[tuple[float, float, float, float]] = []
-    outline_viol = 0
-    keepout_viol = 0
-    for c, (x, y, r) in zip(comps, work):
-        sb, bb = _comp_geom(c, x, y, r)
-        side_bboxes.append(sb)
-        bboxes.append(bb)
-        outline_viol += _comp_outline(c, bb, board, outline_polygons)[0]
-        keepout_viol += _comp_keepout(c, sb, keepout_zones)[0]
-
-    clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
-    group_viol = sum(_eval_proximity_group(grp, bboxes, comps)[0] for grp in proximity_groups)
-
-    already_on_grid = True
-    if grid_mm is not None and grid_mm > 0.0:
-        for idx in movable:
-            wx, wy, _ = work[idx]
-            if abs(wx - snap_to_grid(wx, grid_mm)) > 1e-6 or abs(wy - snap_to_grid(wy, grid_mm)) > 1e-6:
-                already_on_grid = False
-                break
-
-    if not clr_pairs and outline_viol == 0 and keepout_viol == 0 and group_viol == 0 and already_on_grid:
-        return work, (0, 0, 0)
-
-    # Stage L0: Clamp movable components into board outline and out of keepouts
-    for idx in movable:
-        wx, wy, wrot = work[idx]
-        cx, cy = clamp_to_board(comps[idx], wx, wy, wrot, board, outline_polygons, outline_anchor)
-        cx, cy = _push_out_of_keepouts(
-            comps[idx], cx, cy, wrot, board, outline_polygons, outline_anchor, keepout_zones
-        )
-        work[idx] = (cx, cy, wrot)
-        side_bboxes[idx], bboxes[idx] = _comp_geom(comps[idx], cx, cy, wrot)
-
-    anchor_set = {grp["anchor_idx"] for grp in proximity_groups}
-    thresh = 1e-9 - min_clearance
-
-    # Stage L1: Spatial-hash Minimum Translation Vector (MTV) separation with target clearance
+def _separate_overlapping_components(
+    max_passes, side_bboxes, bboxes, comps, min_clearance, movable, n, thresh, anchor_set, board, outline_polygons,
+    keepout_zones, work, outline_anchor,
+):
     for _ in range(max_passes):
         clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
         has_bad_bounds = any(
@@ -405,7 +352,11 @@ def _legalize_with_clearance(
             work[idx] = (nx, ny, wrot)
             side_bboxes[idx], bboxes[idx] = _comp_geom(comps[idx], nx, ny, wrot)
 
-    # Stage L2: Spiral ring & coarse board-wide empty-slot placement for any residual violators
+
+def _search_legal_poses(
+    side_bboxes, bboxes, comps, min_clearance, movable, board, outline_polygons, keepout_zones, n, work,
+    outline_anchor,
+):
     clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
     viol_set: set[int] = set()
     for i, j in clr_pairs:
@@ -499,7 +450,11 @@ def _legalize_with_clearance(
             if not placed:
                 valid_indices.add(idx)
 
-    # Stage L3: Conflict-free proximity group repair
+
+def _satisfy_proximity_groups(
+    proximity_groups, n, min_clearance, comps, bboxes, work, grid_mm, board, outline_polygons, outline_anchor,
+    side_bboxes, keepout_zones,
+):
     if proximity_groups:
         all_indices = range(n)
         base_c = max(0.15, min_clearance + 0.05) if min_clearance > 0.0 else 0.15
@@ -573,7 +528,10 @@ def _legalize_with_clearance(
                     work[m_idx] = (cx, cy, mrot)
                     side_bboxes[m_idx], bboxes[m_idx] = sb, bb
 
-    # Stage L4: Optional conflict-free grid snapping
+
+def _snap_to_placement_grid(
+    grid_mm, n, board, movable, work, comps, side_bboxes, outline_polygons, keepout_zones, min_clearance, bboxes,
+):
     if grid_mm is not None and grid_mm > 0.0:
         all_indices = range(n)
         offsets: list[tuple[int, int, int]] = []
@@ -633,6 +591,86 @@ def _legalize_with_clearance(
                             break
                     if placed_on_grid:
                         break
+
+
+def _legalize_with_clearance(
+    problem: dict,
+    state: list[tuple[float, float, float]],
+    *,
+    grid_mm: float | None,
+    max_passes: int,
+    min_clearance: float,
+) -> tuple[list[tuple[float, float, float]], tuple[int, int, int]]:
+    comps = problem["components"]
+    movable = [i for i, c in enumerate(comps) if not c["locked"]]
+    board = problem["board"]
+    outline_polygons = problem.get("outline_polygons", [])
+    outline_anchor = problem.get("outline_anchor")
+    keepout_zones = problem.get("keepout_zones", [])
+    proximity_groups = problem.get("proximity_groups", [])
+
+    work = list(state)
+    n = len(comps)
+    side_bboxes: list[dict[str, tuple[float, float, float, float]]] = []
+    bboxes: list[tuple[float, float, float, float]] = []
+    outline_viol = 0
+    keepout_viol = 0
+    for c, (x, y, r) in zip(comps, work):
+        sb, bb = _comp_geom(c, x, y, r)
+        side_bboxes.append(sb)
+        bboxes.append(bb)
+        outline_viol += _comp_outline(c, bb, board, outline_polygons)[0]
+        keepout_viol += _comp_keepout(c, sb, keepout_zones)[0]
+
+    clr_pairs = _spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance)
+    group_viol = sum(_eval_proximity_group(grp, bboxes, comps)[0] for grp in proximity_groups)
+
+    already_on_grid = True
+    if grid_mm is not None and grid_mm > 0.0:
+        for idx in movable:
+            wx, wy, _ = work[idx]
+            if abs(wx - snap_to_grid(wx, grid_mm)) > 1e-6 or abs(wy - snap_to_grid(wy, grid_mm)) > 1e-6:
+                already_on_grid = False
+                break
+
+    if not clr_pairs and outline_viol == 0 and keepout_viol == 0 and group_viol == 0 and already_on_grid:
+        return work, (0, 0, 0)
+
+    # Stage L0: Clamp movable components into board outline and out of keepouts
+    for idx in movable:
+        wx, wy, wrot = work[idx]
+        cx, cy = clamp_to_board(comps[idx], wx, wy, wrot, board, outline_polygons, outline_anchor)
+        cx, cy = _push_out_of_keepouts(
+            comps[idx], cx, cy, wrot, board, outline_polygons, outline_anchor, keepout_zones
+        )
+        work[idx] = (cx, cy, wrot)
+        side_bboxes[idx], bboxes[idx] = _comp_geom(comps[idx], cx, cy, wrot)
+
+    anchor_set = {grp["anchor_idx"] for grp in proximity_groups}
+    thresh = 1e-9 - min_clearance
+
+    # Stage L1: Spatial-hash Minimum Translation Vector (MTV) separation with target clearance
+    _separate_overlapping_components(
+        max_passes, side_bboxes, bboxes, comps, min_clearance, movable, n, thresh, anchor_set, board,
+        outline_polygons, keepout_zones, work, outline_anchor,
+    )
+
+    # Stage L2: Spiral ring & coarse board-wide empty-slot placement for any residual violators
+    _search_legal_poses(
+        side_bboxes, bboxes, comps, min_clearance, movable, board, outline_polygons, keepout_zones, n, work,
+        outline_anchor,
+    )
+
+    # Stage L3: Conflict-free proximity group repair
+    _satisfy_proximity_groups(
+        proximity_groups, n, min_clearance, comps, bboxes, work, grid_mm, board, outline_polygons, outline_anchor,
+        side_bboxes, keepout_zones,
+    )
+
+    # Stage L4: Optional conflict-free grid snapping
+    _snap_to_placement_grid(
+        grid_mm, n, board, movable, work, comps, side_bboxes, outline_polygons, keepout_zones, min_clearance, bboxes,
+    )
 
     final_clr_pairs = len(_spatial_overlap_pairs(side_bboxes, bboxes, comps, min_clearance))
     final_real_ov = len(_spatial_overlap_pairs(side_bboxes, bboxes, comps, 0.0)) if min_clearance > 0.0 else final_clr_pairs

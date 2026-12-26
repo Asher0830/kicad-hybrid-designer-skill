@@ -249,6 +249,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _search_cli(args, fp_dirs, sym_dirs):
+    try:
+        res = search_local_libraries(
+            args.search_lib,
+            kind=args.kind,
+            limit=args.limit,
+            footprints_dirs=fp_dirs,
+            symbols_dirs=sym_dirs,
+        )
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res["footprints"]:
+            print("Footprints:")
+            for hit in res["footprints"]:
+                print(f"  - {hit['id']}")
+        if res["symbols"]:
+            print("Symbols:")
+            for hit in res["symbols"]:
+                print(f"  - {hit['id']}")
+        if not res["footprints"] and not res["symbols"]:
+            print(f"[INFO] No local KiCad library matches for {args.search_lib!r}.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -257,31 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     sym_dirs = [Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None
 
     if args.search_lib:
-        try:
-            res = search_local_libraries(
-                args.search_lib,
-                kind=args.kind,
-                limit=args.limit,
-                footprints_dirs=fp_dirs,
-                symbols_dirs=sym_dirs,
-            )
-        except ValueError as exc:
-            print(f"[FAIL] {exc}")
-            return 1
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            if res["footprints"]:
-                print("Footprints:")
-                for hit in res["footprints"]:
-                    print(f"  - {hit['id']}")
-            if res["symbols"]:
-                print("Symbols:")
-                for hit in res["symbols"]:
-                    print(f"  - {hit['id']}")
-            if not res["footprints"] and not res["symbols"]:
-                print(f"[INFO] No local KiCad library matches for {args.search_lib!r}.")
-        return 0
+        return _search_cli(args, fp_dirs, sym_dirs)
 
     if not args.contract:
         print("[FAIL] --contract <path.json> is required.")

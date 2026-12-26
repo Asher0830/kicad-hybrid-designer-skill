@@ -449,60 +449,7 @@ def _pad_shape_spec(
     return key, shapes
 
 
-def export_pcb_to_dsn(
-    pcb_root: list,
-    *,
-    pcb_path: Path | None = None,
-    pro_path: Path | None = None,
-    dru_path: Path | None = None,
-    contract: dict[str, Any] | None = None,
-    protect_existing: bool = False,
-    ripup_unlocked: bool = False,
-    locked_nets: set[str] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Export a KiCad `.kicad_pcb` AST to a Specctra `.dsn` string and metadata summary."""
-    ctx = extract_routing_context(pcb_root)
-    rules = RoutingRules.from_sources(
-        pcb_path,
-        dru_path=dru_path,
-        pro_path=pro_path,
-        contract=contract,
-    )
-
-    copper_layers: list[str] = list(ctx["copper_layers"]) or ["F.Cu", "B.Cu"]
-    single_sided = rules.is_single_sided_bcu()
-    outline_pts_mm = _outline_polygon_mm(ctx)
-    boundary_coords = _poly_mm_to_flat_dsn(outline_pts_mm, close=True)
-
-    # Padstack registry (deduplicated)
-    padstack_nodes: list[list[Any]] = []
-    padstack_by_key: dict[tuple[Any, ...], str] = {}
-    via_padstacks: dict[tuple[int, int], str] = {}
-
-    def _ensure_via_padstack(size_mm: float, drill_mm: float) -> str:
-        s_mm = size_mm if size_mm > 0.0 else 0.6
-        d_mm = drill_mm if drill_mm > 0.0 else 0.3
-        s_u = max(1, _mm_to_u(s_mm))
-        d_u = max(1, _mm_to_u(d_mm))
-        vkey = (s_u, d_u)
-        if vkey in via_padstacks:
-            return via_padstacks[vkey]
-        ps_name = _via_padstack_name(s_mm, d_mm, copper_layers)
-        if ps_name in via_padstacks.values():
-            ps_name = f"{ps_name}_{len(via_padstacks) + 1}"
-        ps_node: list[Any] = ["padstack", QuotedStr(ps_name)]
-        for ly in copper_layers:
-            ps_node.append(["shape", ["circle", QuotedStr(ly), s_u]])
-        ps_node.append(["attach", "off"])
-        padstack_nodes.append(ps_node)
-        via_padstacks[vkey] = ps_name
-        return ps_name
-
-    def_via_size, def_via_drill = rules.via_spec("")
-    def_via_ps = _ensure_via_padstack(def_via_size, def_via_drill)
-
-    # Identify single-net inner copper pours for Specctra (type power) + (plane ...) export.
-    # Split planes (>1 distinct net on the same inner layer) remain (type signal) for safety.
+def _find_specctra_power_planes(pcb_root, ctx, copper_layers):
     inner_pours_by_layer: dict[str, list[dict[str, Any]]] = {}
     for _, pour_meta in extract_pcb_pours(pcb_root, ctx["nets"]["id_to_name"]):
         p_layer = str(pour_meta.get("layer") or "").strip()
@@ -515,8 +462,48 @@ def export_pcb_to_dsn(
         distinct_nets = sorted({str(p["net"]) for p in p_list if p.get("net")})
         if len(distinct_nets) == 1:
             power_plane_layers[p_layer] = (distinct_nets[0], p_list)
+    return power_plane_layers
 
-    # 1. Structure
+
+def _emit_specctra_drill_keepouts(
+    ctx, copper_layers, single_sided, power_plane_layers, structure_node, keepout_count,
+):
+    npth_count = 0
+    # Inflate NPTH keepout radius so FreeRouting's default copper clearance clears KiCad's 0.25 mm hole_clearance.
+    npth_hole_pad_mm = 0.16
+    for idx_npth, pad in enumerate(ctx["pads"]):
+        if not pad.get("is_npth"):
+            continue
+        r_mm = 0.5 * max(
+            float(pad.get("size_w_mm") or 0.0),
+            float(pad.get("size_h_mm") or 0.0),
+            float(pad.get("drill_mm") or 0.0),
+        )
+        if r_mm <= 0.0:
+            continue
+        r_eff = r_mm + npth_hole_pad_mm
+        px, py = float(pad["x_mm"]), float(pad["y_mm"])
+        circle_pts = [
+            (
+                px + r_eff * math.cos(2.0 * math.pi * k / 16.0),
+                py + r_eff * math.sin(2.0 * math.pi * k / 16.0),
+            )
+            for k in range(16)
+        ]
+        cflat = _poly_mm_to_flat_dsn(circle_pts, close=True)
+        ko_name = f"{pad.get('ref') or 'HOLE'}_NPTH_{pad.get('num') or idx_npth + 1}"
+        for ly in copper_layers:
+            if not single_sided and ly in power_plane_layers:
+                continue
+            structure_node.append(["keepout", QuotedStr(ko_name), ["polygon", QuotedStr(ly), 0, *cflat]])
+            keepout_count += 1
+        npth_count += 1
+    return npth_count, keepout_count
+
+
+def _build_specctra_structure(
+    copper_layers, power_plane_layers, single_sided, boundary_coords, rules, ctx, def_via_ps,
+):
     structure_node: list[Any] = ["structure"]
     for idx, lname in enumerate(copper_layers):
         if lname in power_plane_layers and not single_sided:
@@ -575,36 +562,9 @@ def export_pcb_to_dsn(
                 structure_node.append(["via_keepout", QuotedStr(zname), ["polygon", QuotedStr(ly), 0, *zflat]])
                 keepout_count += 1
 
-    npth_count = 0
-    # Inflate NPTH keepout radius so FreeRouting's default copper clearance clears KiCad's 0.25 mm hole_clearance.
-    npth_hole_pad_mm = 0.16
-    for idx_npth, pad in enumerate(ctx["pads"]):
-        if not pad.get("is_npth"):
-            continue
-        r_mm = 0.5 * max(
-            float(pad.get("size_w_mm") or 0.0),
-            float(pad.get("size_h_mm") or 0.0),
-            float(pad.get("drill_mm") or 0.0),
-        )
-        if r_mm <= 0.0:
-            continue
-        r_eff = r_mm + npth_hole_pad_mm
-        px, py = float(pad["x_mm"]), float(pad["y_mm"])
-        circle_pts = [
-            (
-                px + r_eff * math.cos(2.0 * math.pi * k / 16.0),
-                py + r_eff * math.sin(2.0 * math.pi * k / 16.0),
-            )
-            for k in range(16)
-        ]
-        cflat = _poly_mm_to_flat_dsn(circle_pts, close=True)
-        ko_name = f"{pad.get('ref') or 'HOLE'}_NPTH_{pad.get('num') or idx_npth + 1}"
-        for ly in copper_layers:
-            if not single_sided and ly in power_plane_layers:
-                continue
-            structure_node.append(["keepout", QuotedStr(ko_name), ["polygon", QuotedStr(ly), 0, *cflat]])
-            keepout_count += 1
-        npth_count += 1
+    npth_count, keepout_count = _emit_specctra_drill_keepouts(
+        ctx, copper_layers, single_sided, power_plane_layers, structure_node, keepout_count,
+    )
 
     planes_exported = 0
     if not single_sided:
@@ -634,8 +594,10 @@ def export_pcb_to_dsn(
     def_c_u = max(1, _mm_to_u(def_c_mm))
     structure_node.append(["via", QuotedStr(def_via_ps)])
     structure_node.append(["rule", ["width", def_w_u], ["clearance", def_c_u]])
+    return structure_node, keepout_count, npth_count, planes_exported, pad_fanout_clr
 
-    # 2. Placement & Library (images + padstacks)
+
+def _build_specctra_placement(ctx, copper_layers, padstack_by_key, padstack_nodes):
     image_nodes: list[list[Any]] = []
     image_by_sig: dict[tuple[Any, ...], str] = {}
     component_places: dict[str, list[tuple[str, int, int]]] = {}
@@ -696,8 +658,12 @@ def export_pcb_to_dsn(
         for ref, fx_u, fy_u in places:
             comp_node.append(["place", QuotedStr(ref), fx_u, fy_u, "front", 0, ["lock_type", "position"]])
         placement_node.append(comp_node)
+    return image_nodes, placement_node, net_pins
 
-    # 3. Wiring (export existing segments & vias)
+
+def _build_specctra_wiring(
+    ctx, locked_nets, protect_existing, ripup_unlocked, rules, _ensure_via_padstack, def_via_ps,
+):
     existing_copper_nets: set[str] = set()
     for seg in ctx["segments"]:
         if seg.get("net"):
@@ -774,8 +740,10 @@ def export_pcb_to_dsn(
             vias_protected += 1
         else:
             vias_routed += 1
+    return wiring_node, wiring_nets, wires_protected, wires_routed, wires_ripped, vias_protected, vias_routed, vias_ripped, existing_copper_nets
 
-    # 4. Network & Classes
+
+def _build_specctra_network(single_sided, power_plane_layers, ctx, net_pins, wiring_nets, existing_copper_nets):
     plane_nets_set = {p_net for p_net, _ in power_plane_layers.values()} if not single_sided else set()
     exported_nets: list[str] = []
     seen_nets: set[str] = set()
@@ -804,7 +772,10 @@ def export_pcb_to_dsn(
             network_node.append(["net", QuotedStr(nname), ["pins", *[_format_dsn_pin_ref(r, p) for r, p in pins]]])
         else:
             network_node.append(["net", QuotedStr(nname)])
+    return network_node, exported_nets
 
+
+def _emit_specctra_classes(exported_nets, rules, _ensure_via_padstack, pad_fanout_clr, network_node):
     class_groups: dict[str, list[str]] = {}
     for nname in exported_nets:
         explicit = sorted(rules._explicit_classes(nname))
@@ -899,6 +870,93 @@ def export_pcb_to_dsn(
                         ]
                     )
                     class_class_count += 1
+    return class_groups, class_class_count
+
+
+def _create_specctra_padstack_library(copper_layers):
+    padstack_nodes: list[list[Any]] = []
+    padstack_by_key: dict[tuple[Any, ...], str] = {}
+    via_padstacks: dict[tuple[int, int], str] = {}
+
+    def _ensure_via_padstack(size_mm: float, drill_mm: float) -> str:
+        s_mm = size_mm if size_mm > 0.0 else 0.6
+        d_mm = drill_mm if drill_mm > 0.0 else 0.3
+        s_u = max(1, _mm_to_u(s_mm))
+        d_u = max(1, _mm_to_u(d_mm))
+        vkey = (s_u, d_u)
+        if vkey in via_padstacks:
+            return via_padstacks[vkey]
+        ps_name = _via_padstack_name(s_mm, d_mm, copper_layers)
+        if ps_name in via_padstacks.values():
+            ps_name = f"{ps_name}_{len(via_padstacks) + 1}"
+        ps_node: list[Any] = ["padstack", QuotedStr(ps_name)]
+        for ly in copper_layers:
+            ps_node.append(["shape", ["circle", QuotedStr(ly), s_u]])
+        ps_node.append(["attach", "off"])
+        padstack_nodes.append(ps_node)
+        via_padstacks[vkey] = ps_name
+        return ps_name
+    return padstack_nodes, padstack_by_key, _ensure_via_padstack
+
+
+def export_pcb_to_dsn(
+    pcb_root: list,
+    *,
+    pcb_path: Path | None = None,
+    pro_path: Path | None = None,
+    dru_path: Path | None = None,
+    contract: dict[str, Any] | None = None,
+    protect_existing: bool = False,
+    ripup_unlocked: bool = False,
+    locked_nets: set[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Export a KiCad `.kicad_pcb` AST to a Specctra `.dsn` string and metadata summary."""
+    ctx = extract_routing_context(pcb_root)
+    rules = RoutingRules.from_sources(
+        pcb_path,
+        dru_path=dru_path,
+        pro_path=pro_path,
+        contract=contract,
+    )
+
+    copper_layers: list[str] = list(ctx["copper_layers"]) or ["F.Cu", "B.Cu"]
+    single_sided = rules.is_single_sided_bcu()
+    outline_pts_mm = _outline_polygon_mm(ctx)
+    boundary_coords = _poly_mm_to_flat_dsn(outline_pts_mm, close=True)
+
+    # Padstack registry (deduplicated)
+    padstack_nodes, padstack_by_key, _ensure_via_padstack = _create_specctra_padstack_library(copper_layers)
+
+    def_via_size, def_via_drill = rules.via_spec("")
+    def_via_ps = _ensure_via_padstack(def_via_size, def_via_drill)
+
+    # Identify single-net inner copper pours for Specctra (type power) + (plane ...) export.
+    # Split planes (>1 distinct net on the same inner layer) remain (type signal) for safety.
+    power_plane_layers = _find_specctra_power_planes(pcb_root, ctx, copper_layers)
+
+    # 1. Structure
+    structure_node, keepout_count, npth_count, planes_exported, pad_fanout_clr = _build_specctra_structure(
+        copper_layers, power_plane_layers, single_sided, boundary_coords, rules, ctx, def_via_ps,
+    )
+
+    # 2. Placement & Library (images + padstacks)
+    image_nodes, placement_node, net_pins = _build_specctra_placement(
+        ctx, copper_layers, padstack_by_key, padstack_nodes,
+    )
+
+    # 3. Wiring (export existing segments & vias)
+    wiring_node, wiring_nets, wires_protected, wires_routed, wires_ripped, vias_protected, vias_routed, vias_ripped, existing_copper_nets = _build_specctra_wiring(
+        ctx, locked_nets, protect_existing, ripup_unlocked, rules, _ensure_via_padstack, def_via_ps,
+    )
+
+    # 4. Network & Classes
+    network_node, exported_nets = _build_specctra_network(
+        single_sided, power_plane_layers, ctx, net_pins, wiring_nets, existing_copper_nets,
+    )
+
+    class_groups, class_class_count = _emit_specctra_classes(
+        exported_nets, rules, _ensure_via_padstack, pad_fanout_clr, network_node,
+    )
 
     library_node: list[Any] = ["library", *image_nodes, *padstack_nodes]
     pcb_name = pcb_path.name if pcb_path is not None else "board.kicad_pcb"
@@ -1123,49 +1181,7 @@ def _calibrate_ses_multiplier(
     return mult
 
 
-def import_ses_into_pcb(
-    pcb_root: list,
-    ses_text: str,
-    *,
-    keep_locked: bool = True,
-    replace_routed_nets: bool = True,
-) -> dict[str, Any]:
-    """Import routed wires and vias from a Specctra `.ses` file into a KiCad `.kicad_pcb` AST."""
-    ses_ast = parse_specctra_sexp(ses_text)
-    if not ses_ast:
-        raise ValueError("Empty Specctra .ses input")
-
-    routes_node = ses_ast if ses_ast[0] == "routes" else find_sub(ses_ast, "routes")
-    if routes_node is None:
-        raise ValueError("Specctra .ses is missing (routes ...) section")
-
-    res_sub = find_sub(routes_node, "resolution") or find_sub(ses_ast, "resolution")
-    if res_sub and len(res_sub) >= 3:
-        unit = str(res_sub[1])
-        ok_m, m_val = _is_finite_float(res_sub[2])
-        if not ok_m or m_val <= 0.0:
-            raise ValueError(f"Invalid resolution multiplier in .ses: {res_sub[2]!r}")
-        mult = m_val
-    else:
-        unit, mult = "um", 10.0
-
-    ctx = extract_routing_context(pcb_root)
-    mult = _calibrate_ses_multiplier(ses_ast, ctx, unit, mult)
-    name_to_id: dict[str, int] = ctx["nets"]["name_to_id"]
-    copper_layers: list[str] = ctx["copper_layers"] or ["F.Cu", "B.Cu"]
-    default_via_layers = (
-        [copper_layers[0], copper_layers[-1]]
-        if len(copper_layers) >= 2
-        else ["F.Cu", "B.Cu"]
-    )
-
-    library_out = find_sub(routes_node, "library_out")
-    via_specs = _parse_ses_via_padstacks(library_out, unit, mult, default_via_layers)
-
-    network_out = find_sub(routes_node, "network_out")
-    if network_out is None:
-        raise ValueError("Specctra .ses is missing (network_out ...) section")
-
+def _read_specctra_net_routes(ctx, network_out, name_to_id, unit, mult, keep_locked, via_specs, default_via_layers):
     locked_segments = [s for s in ctx["segments"] if s["locked"]]
     locked_vias = [v for v in ctx["vias"] if v["locked"]]
 
@@ -1269,6 +1285,55 @@ def import_ses_into_pcb(
                 )
             )
             vias_added += 1
+    return locked_segments, locked_vias, imported_nets, unknown_nets, new_nodes, segments_added, vias_added
+
+
+def import_ses_into_pcb(
+    pcb_root: list,
+    ses_text: str,
+    *,
+    keep_locked: bool = True,
+    replace_routed_nets: bool = True,
+) -> dict[str, Any]:
+    """Import routed wires and vias from a Specctra `.ses` file into a KiCad `.kicad_pcb` AST."""
+    ses_ast = parse_specctra_sexp(ses_text)
+    if not ses_ast:
+        raise ValueError("Empty Specctra .ses input")
+
+    routes_node = ses_ast if ses_ast[0] == "routes" else find_sub(ses_ast, "routes")
+    if routes_node is None:
+        raise ValueError("Specctra .ses is missing (routes ...) section")
+
+    res_sub = find_sub(routes_node, "resolution") or find_sub(ses_ast, "resolution")
+    if res_sub and len(res_sub) >= 3:
+        unit = str(res_sub[1])
+        ok_m, m_val = _is_finite_float(res_sub[2])
+        if not ok_m or m_val <= 0.0:
+            raise ValueError(f"Invalid resolution multiplier in .ses: {res_sub[2]!r}")
+        mult = m_val
+    else:
+        unit, mult = "um", 10.0
+
+    ctx = extract_routing_context(pcb_root)
+    mult = _calibrate_ses_multiplier(ses_ast, ctx, unit, mult)
+    name_to_id: dict[str, int] = ctx["nets"]["name_to_id"]
+    copper_layers: list[str] = ctx["copper_layers"] or ["F.Cu", "B.Cu"]
+    default_via_layers = (
+        [copper_layers[0], copper_layers[-1]]
+        if len(copper_layers) >= 2
+        else ["F.Cu", "B.Cu"]
+    )
+
+    library_out = find_sub(routes_node, "library_out")
+    via_specs = _parse_ses_via_padstacks(library_out, unit, mult, default_via_layers)
+
+    network_out = find_sub(routes_node, "network_out")
+    if network_out is None:
+        raise ValueError("Specctra .ses is missing (network_out ...) section")
+
+    locked_segments, locked_vias, imported_nets, unknown_nets, new_nodes, segments_added, vias_added = _read_specctra_net_routes(
+        ctx, network_out, name_to_id, unit, mult, keep_locked, via_specs, default_via_layers,
+    )
 
     # Remove replaced segments/vias while preserving all zones, footprints, other nets, and locked copper.
     remove_indices: set[int] = set()

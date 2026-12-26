@@ -524,6 +524,70 @@ def generate_jlcpcb_cpl(
     return cpl_meta
 
 
+def _write_diy_checklist(out_md, out_csv, pcb_path, entries):
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(
+            ["Ref", "Kind", "Net", "From_X_mm", "From_Y_mm", "To_X_mm", "To_Y_mm", "Span_mm", "Value", "Notes"]
+        )
+        for ent in entries:
+            writer.writerow(
+                [
+                    ent["ref"],
+                    ent["kind"],
+                    ent["net"],
+                    ent["from_x_mm"],
+                    ent["from_y_mm"],
+                    ent["to_x_mm"],
+                    ent["to_y_mm"],
+                    ent["span_mm"],
+                    ent["value"],
+                    ent["notes"],
+                ]
+            )
+
+    md_lines = [
+        f"# DIY Single-Sided Top Jumper & Bridge Checklist ({pcb_path.stem})",
+        "",
+        "1. Verify `etch_mirror_B_Cu.pdf` is 1:1 mirrored before UV/toner transfer.",
+        "2. Drill THT pads and inspect `B.Cu` copper continuity before soldering.",
+        "3. Install top-side wire jumpers and axial Free-Bridge components per the table below.",
+        "4. If `JP_5V_CHECK` is present, verify `5.0 V` regulated output before bridging power.",
+        "",
+    ]
+    if entries:
+        md_lines.extend(
+            [
+                "| Ref | Kind | Net | From (mm) | To (mm) | Span (mm) | Value | Notes |",
+                "| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |",
+            ]
+        )
+        for ent in entries:
+            md_lines.append(
+                f"| `{ent['ref']}` | {ent['kind']} | `{ent['net']}` | "
+                f"({ent['from_x_mm']}, {ent['from_y_mm']}) | ({ent['to_x_mm']}, {ent['to_y_mm']}) | "
+                f"{ent['span_mm']} | {ent['value']} | {ent['notes']} |"
+            )
+    else:
+        md_lines.append("_No top-side wire jumpers, check headers, or Free-Bridge components detected._")
+    md_lines.append("")
+    write_utf8_no_bom(out_md, "\n".join(md_lines))
+
+
+def _index_free_bridge_buses(contract):
+    free_bridge_buses: dict[str, list[str]] = defaultdict(list)
+    for bus in (contract or {}).get("buses") or []:
+        if not isinstance(bus, dict):
+            continue
+        bname = str(bus.get("name") or "BUS")
+        for bref in bus.get("free_bridge_refs") or []:
+            bref_s = str(bref).strip()
+            if bref_s:
+                free_bridge_buses[bref_s].append(bname)
+    return free_bridge_buses
+
+
 def generate_diy_jumper_checklist(
     out_md: Path,
     out_csv: Path,
@@ -536,15 +600,7 @@ def generate_diy_jumper_checklist(
     ctx = extract_routing_context(ast)
     fp_by_ref = {str(fp.get("ref") or "").strip(): fp for fp in ctx["footprints"] if fp.get("ref")}
 
-    free_bridge_buses: dict[str, list[str]] = defaultdict(list)
-    for bus in (contract or {}).get("buses") or []:
-        if not isinstance(bus, dict):
-            continue
-        bname = str(bus.get("name") or "BUS")
-        for bref in bus.get("free_bridge_refs") or []:
-            bref_s = str(bref).strip()
-            if bref_s:
-                free_bridge_buses[bref_s].append(bname)
+    free_bridge_buses = _index_free_bridge_buses(contract)
 
     entries: list[dict[str, Any]] = []
     recorded_coords: list[tuple[tuple[float, float], tuple[float, float]]] = []
@@ -640,55 +696,7 @@ def generate_diy_jumper_checklist(
             )
             silk_idx += 1
 
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with out_csv.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh, lineterminator="\n")
-        writer.writerow(
-            ["Ref", "Kind", "Net", "From_X_mm", "From_Y_mm", "To_X_mm", "To_Y_mm", "Span_mm", "Value", "Notes"]
-        )
-        for ent in entries:
-            writer.writerow(
-                [
-                    ent["ref"],
-                    ent["kind"],
-                    ent["net"],
-                    ent["from_x_mm"],
-                    ent["from_y_mm"],
-                    ent["to_x_mm"],
-                    ent["to_y_mm"],
-                    ent["span_mm"],
-                    ent["value"],
-                    ent["notes"],
-                ]
-            )
-
-    md_lines = [
-        f"# DIY Single-Sided Top Jumper & Bridge Checklist ({pcb_path.stem})",
-        "",
-        "1. Verify `etch_mirror_B_Cu.pdf` is 1:1 mirrored before UV/toner transfer.",
-        "2. Drill THT pads and inspect `B.Cu` copper continuity before soldering.",
-        "3. Install top-side wire jumpers and axial Free-Bridge components per the table below.",
-        "4. If `JP_5V_CHECK` is present, verify `5.0 V` regulated output before bridging power.",
-        "",
-    ]
-    if entries:
-        md_lines.extend(
-            [
-                "| Ref | Kind | Net | From (mm) | To (mm) | Span (mm) | Value | Notes |",
-                "| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |",
-            ]
-        )
-        for ent in entries:
-            md_lines.append(
-                f"| `{ent['ref']}` | {ent['kind']} | `{ent['net']}` | "
-                f"({ent['from_x_mm']}, {ent['from_y_mm']}) | ({ent['to_x_mm']}, {ent['to_y_mm']}) | "
-                f"{ent['span_mm']} | {ent['value']} | {ent['notes']} |"
-            )
-    else:
-        md_lines.append("_No top-side wire jumpers, check headers, or Free-Bridge components detected._")
-    md_lines.append("")
-    write_utf8_no_bom(out_md, "\n".join(md_lines))
-
+    _write_diy_checklist(out_md, out_csv, pcb_path, entries)
     return {
         "md_path": str(out_md),
         "csv_path": str(out_csv),

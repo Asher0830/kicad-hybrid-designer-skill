@@ -99,53 +99,7 @@ def _build_layers_node(layer_count: int) -> list:
     return entries
 
 
-def build_kicad_pcb(
-    contract: dict[str, Any],
-    *,
-    footprint_dirs: list[Path] | None = None,
-    no_kicad_lib: bool = False,
-    sch_uuids: dict[str, str] | None = None,
-    resolved_pins_by_ref: dict[str, dict[str, str]] | None = None,
-) -> list:
-    """Construct the complete KiCad 8/9/10 compatible .kicad_pcb S-expression AST."""
-    board = contract["board"]
-    net_to_id: dict[str, int] = contract["net_to_id"]
-    search_dirs = [] if no_kicad_lib else (footprint_dirs if footprint_dirs is not None else find_footprint_dirs())
-    lib_cache: dict[str, list | None] = {}
-
-    def _load_lib_ast(fp_spec: str) -> list | None:
-        if no_kicad_lib or not fp_spec:
-            return None
-        if fp_spec in lib_cache:
-            return lib_cache[fp_spec]
-        mod_path = resolve_footprint_file(fp_spec, search_dirs)
-        if mod_path is None:
-            lib_cache[fp_spec] = None
-            return None
-        try:
-            parsed = parse_sexp(mod_path.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, ValueError):
-            lib_cache[fp_spec] = None
-            return None
-        if not isinstance(parsed, list) or not parsed or parsed[0] != "footprint":
-            lib_cache[fp_spec] = None
-            return None
-        lib_cache[fp_spec] = parsed
-        return parsed
-
-    fmt = kicad_format_profile()
-    pcb_paper = str(board.get("paper") or "A4")
-    pcb: list[Any] = [
-        "kicad_pcb",
-        ["version", fmt["pcb_version"]],
-        ["generator", QuotedStr("scaffold_kicad")],
-        ["generator_version", QuotedStr(fmt["generator_version"])],
-        ["general", ["thickness", board["thickness_mm"]], ["legacy_teardrops", "no"]],
-        ["paper", QuotedStr(pcb_paper)],
-        _build_layers_node(board["layers"]),
-        _build_pcb_setup_node(fmt["tenting_style"]),
-    ]
-
+def _emit_board_outline_and_nets(net_to_id, pcb, board):
     for net_name, net_id in sorted(net_to_id.items(), key=lambda kv: kv[1]):
         pcb.append(["net", net_id, QuotedStr(net_name)])
 
@@ -179,41 +133,8 @@ def build_kicad_pcb(
             ]
         )
 
-    min_board_smd_pitch: float | None = None
-    for comp in contract["components"]:
-        fp_spec = comp["footprint"]
-        comp_pins = (
-            resolved_pins_by_ref.get(comp["ref"], comp["pins"])
-            if resolved_pins_by_ref is not None
-            else comp["pins"]
-        )
-        base_ast = _load_lib_ast(fp_spec)
-        if base_ast is None:
-            base_ast = build_parametric_footprint_ast(fp_spec, comp_pins)
-        fp_pitch = _min_smd_pitch_from_fp_ast(base_ast)
-        if fp_pitch is not None and (min_board_smd_pitch is None or fp_pitch < min_board_smd_pitch):
-            min_board_smd_pitch = fp_pitch
-        pcb.append(
-            adapt_footprint_ast(
-                base_ast,
-                fp_spec=fp_spec,
-                ref=comp["ref"],
-                value=comp["value"],
-                x_mm=comp["x_mm"],
-                y_mm=comp["y_mm"],
-                rot_deg=comp["rot_deg"],
-                layer=comp["layer"],
-                pins=comp_pins,
-                net_to_id=net_to_id,
-                sch_uuid=comp.get("sch_path") or (sch_uuids.get(comp["ref"]) if sch_uuids else None),
-                dnp=comp["dnp"],
-                locked=comp["locked"],
-                lcsc=comp.get("lcsc", ""),
-                mpn=comp.get("mpn", ""),
-                datasheet=comp.get("datasheet", ""),
-            )
-        )
 
+def _emit_mounting_holes_and_keepouts(contract, _load_lib_ast, pcb, net_to_id):
     for hole in contract["mounting_holes"]:
         hole_pins = {"1": hole["net"]} if hole["net"] else {}
         base_ast = _load_lib_ast(hole["footprint"])
@@ -266,6 +187,8 @@ def build_kicad_pcb(
         ]
         pcb.append(zone_node)
 
+
+def _emit_copper_pours(contract, board, min_board_smd_pitch, net_to_id, pcb):
     fab_mode = str((contract.get("fab") or {}).get("mode") or "").lower()
     is_fine_4l_hs = (
         int(board.get("layers", 2)) >= 4
@@ -303,6 +226,95 @@ def build_kicad_pcb(
                 ["polygon", ppts],
             ]
         )
+
+
+def build_kicad_pcb(
+    contract: dict[str, Any],
+    *,
+    footprint_dirs: list[Path] | None = None,
+    no_kicad_lib: bool = False,
+    sch_uuids: dict[str, str] | None = None,
+    resolved_pins_by_ref: dict[str, dict[str, str]] | None = None,
+) -> list:
+    """Construct the complete KiCad 8/9/10 compatible .kicad_pcb S-expression AST."""
+    board = contract["board"]
+    net_to_id: dict[str, int] = contract["net_to_id"]
+    search_dirs = [] if no_kicad_lib else (footprint_dirs if footprint_dirs is not None else find_footprint_dirs())
+    lib_cache: dict[str, list | None] = {}
+
+    def _load_lib_ast(fp_spec: str) -> list | None:
+        if no_kicad_lib or not fp_spec:
+            return None
+        if fp_spec in lib_cache:
+            return lib_cache[fp_spec]
+        mod_path = resolve_footprint_file(fp_spec, search_dirs)
+        if mod_path is None:
+            lib_cache[fp_spec] = None
+            return None
+        try:
+            parsed = parse_sexp(mod_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            lib_cache[fp_spec] = None
+            return None
+        if not isinstance(parsed, list) or not parsed or parsed[0] != "footprint":
+            lib_cache[fp_spec] = None
+            return None
+        lib_cache[fp_spec] = parsed
+        return parsed
+
+    fmt = kicad_format_profile()
+    pcb_paper = str(board.get("paper") or "A4")
+    pcb: list[Any] = [
+        "kicad_pcb",
+        ["version", fmt["pcb_version"]],
+        ["generator", QuotedStr("scaffold_kicad")],
+        ["generator_version", QuotedStr(fmt["generator_version"])],
+        ["general", ["thickness", board["thickness_mm"]], ["legacy_teardrops", "no"]],
+        ["paper", QuotedStr(pcb_paper)],
+        _build_layers_node(board["layers"]),
+        _build_pcb_setup_node(fmt["tenting_style"]),
+    ]
+
+    _emit_board_outline_and_nets(net_to_id, pcb, board)
+
+    min_board_smd_pitch: float | None = None
+    for comp in contract["components"]:
+        fp_spec = comp["footprint"]
+        comp_pins = (
+            resolved_pins_by_ref.get(comp["ref"], comp["pins"])
+            if resolved_pins_by_ref is not None
+            else comp["pins"]
+        )
+        base_ast = _load_lib_ast(fp_spec)
+        if base_ast is None:
+            base_ast = build_parametric_footprint_ast(fp_spec, comp_pins)
+        fp_pitch = _min_smd_pitch_from_fp_ast(base_ast)
+        if fp_pitch is not None and (min_board_smd_pitch is None or fp_pitch < min_board_smd_pitch):
+            min_board_smd_pitch = fp_pitch
+        pcb.append(
+            adapt_footprint_ast(
+                base_ast,
+                fp_spec=fp_spec,
+                ref=comp["ref"],
+                value=comp["value"],
+                x_mm=comp["x_mm"],
+                y_mm=comp["y_mm"],
+                rot_deg=comp["rot_deg"],
+                layer=comp["layer"],
+                pins=comp_pins,
+                net_to_id=net_to_id,
+                sch_uuid=comp.get("sch_path") or (sch_uuids.get(comp["ref"]) if sch_uuids else None),
+                dnp=comp["dnp"],
+                locked=comp["locked"],
+                lcsc=comp.get("lcsc", ""),
+                mpn=comp.get("mpn", ""),
+                datasheet=comp.get("datasheet", ""),
+            )
+        )
+
+    _emit_mounting_holes_and_keepouts(contract, _load_lib_ast, pcb, net_to_id)
+
+    _emit_copper_pours(contract, board, min_board_smd_pitch, net_to_id, pcb)
 
     return pcb
 
@@ -694,6 +706,25 @@ def _prepare_sch_symbols(
     return official_syms, lib_layouts, lib_ast_by_id, symbol_fallbacks, sym_file_cache, search_sym_dirs
 
 
+def _emit_schematic_power_flags(
+    pwr_nets_override, power_in_nets, power_out_nets, emit_pwr_flags, no_kicad_lib, official_syms, lib_symbols_node,
+    search_sym_dirs, sym_file_cache, x_origin_mm, cur_y_mm, sch, project, root_uuid, instance_path,
+    wires_and_labels, global_nets, max_content_x, max_content_y,
+):
+    undriven_pwr_nets = sorted(pwr_nets_override) if pwr_nets_override is not None else sorted(power_in_nets - power_out_nets)
+    if emit_pwr_flags and undriven_pwr_nets and not no_kicad_lib:
+        if "power:PWR_FLAG" not in official_syms:
+            lib_symbols_node.append(build_pwr_flag_symbol_ast(search_sym_dirs, file_cache=sym_file_cache))
+        for flg_idx, pnet in enumerate(undriven_pwr_nets, start=1):
+            fx = _rf(x_origin_mm + (flg_idx - 1) * 25.4)
+            fy = _rf(cur_y_mm + 5.08)
+            sch.append(make_pwr_flag_instance(f"#FLG{flg_idx:02d}", fx, fy, project, root_uuid, instance_path=instance_path))
+            wires_and_labels.extend(_wire_and_label_for_pin(fx, fy, 90, pnet, global_nets=global_nets))
+            max_content_x = max(max_content_x, fx + 20.0)
+            max_content_y = max(max_content_y, fy + 12.0)
+    return max_content_x, max_content_y
+
+
 def _build_kicad_sch_with_meta(
     contract: dict[str, Any],
     *,
@@ -799,17 +830,11 @@ def _build_kicad_sch_with_meta(
             row_step = math.ceil((max_top + max_down + row_pad) / 2.54) * 2.54
             cur_y_mm = _rf(cur_y_mm + max(row_step, min_row))
 
-    undriven_pwr_nets = sorted(pwr_nets_override) if pwr_nets_override is not None else sorted(power_in_nets - power_out_nets)
-    if emit_pwr_flags and undriven_pwr_nets and not no_kicad_lib:
-        if "power:PWR_FLAG" not in official_syms:
-            lib_symbols_node.append(build_pwr_flag_symbol_ast(search_sym_dirs, file_cache=sym_file_cache))
-        for flg_idx, pnet in enumerate(undriven_pwr_nets, start=1):
-            fx = _rf(x_origin_mm + (flg_idx - 1) * 25.4)
-            fy = _rf(cur_y_mm + 5.08)
-            sch.append(make_pwr_flag_instance(f"#FLG{flg_idx:02d}", fx, fy, project, root_uuid, instance_path=instance_path))
-            wires_and_labels.extend(_wire_and_label_for_pin(fx, fy, 90, pnet, global_nets=global_nets))
-            max_content_x = max(max_content_x, fx + 20.0)
-            max_content_y = max(max_content_y, fy + 12.0)
+    max_content_x, max_content_y = _emit_schematic_power_flags(
+        pwr_nets_override, power_in_nets, power_out_nets, emit_pwr_flags, no_kicad_lib, official_syms,
+        lib_symbols_node, search_sym_dirs, sym_file_cache, x_origin_mm, cur_y_mm, sch, project, root_uuid,
+        instance_path, wires_and_labels, global_nets, max_content_x, max_content_y,
+    )
 
     paper_node[1] = QuotedStr(_select_schematic_paper(max_content_x, max_content_y))
     sch.extend(wires_and_labels)

@@ -153,25 +153,9 @@ def check_diy_water_wash(pcb_path: Path, min_trace_mm: float) -> list[str]:
     return errors
 
 
-def export_artifacts(
-    kicad_cli: str,
-    sch_path: Path | None,
-    pcb_path: Path,
-    mode: str,
-    export_dir: Path,
-    *,
-    spec_path: Path | None = None,
-    out_pack_info: dict | None = None,
-    check_lcsc_online: bool = False,
-    lcsc_cache: Path | None = None,
-    strict_cpl: bool = False,
-    report_dir: Path | None = None,
-    strict_warnings: bool = False,
-) -> list[str]:
-    errors: list[str] = []
-    export_dir.mkdir(parents=True, exist_ok=True)
+def _export_native_files(kicad_cli, sch_path, pcb_path, mode, export_dir):
+    errors = []
     stem = pcb_path.stem
-
     step_out = export_dir / f"{stem}.step"
     step_res = run_cmd([kicad_cli, "pcb", "export", "step", "--subst-models", "-o", str(step_out), str(pcb_path)])
     if step_res.returncode != 0:
@@ -244,6 +228,29 @@ def export_artifacts(
         if sch_res.returncode != 0:
             errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
 
+    return errors
+
+
+def export_artifacts(
+    kicad_cli: str,
+    sch_path: Path | None,
+    pcb_path: Path,
+    mode: str,
+    export_dir: Path,
+    *,
+    spec_path: Path | None = None,
+    out_pack_info: dict | None = None,
+    check_lcsc_online: bool = False,
+    lcsc_cache: Path | None = None,
+    strict_cpl: bool = False,
+    report_dir: Path | None = None,
+    strict_warnings: bool = False,
+) -> list[str]:
+    errors: list[str] = []
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    errors.extend(_export_native_files(kicad_cli, sch_path, pcb_path, mode, export_dir))
+
     contract_data: dict | None = None
     if spec_path is not None and spec_path.is_file():
         try:
@@ -291,7 +298,7 @@ def export_artifacts(
     return errors
 
 
-def main() -> int:
+def _gate_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deterministic KiCad CLI ERC/DRC, SI/EMC audit, and export gate.")
     parser.add_argument("--sch", required=False, default=None, help="Optional path to .kicad_sch file (omit for PCB-only verification/export)")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb file")
@@ -331,7 +338,46 @@ def main() -> int:
         default=[],
         help="Inline waiver 'RULE_ID@TARGET:REASON' forwarded to audit_si_emc.py",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def _append_signal_audit_errors(args, pcb_path, report_dir, errors):
+    enable_si_audit = (
+        args.si_audit
+        or args.si_strict
+        or args.strict_warnings
+        or args.forbid_diff_vias
+        or args.mode in ("jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc")
+    )
+    if enable_si_audit:
+        audit_cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "audit_si_emc.py"),
+            "--pcb", str(pcb_path),
+            "--out-json", str(report_dir / "si_emc_audit.json"),
+        ]
+        if args.strict_warnings:
+            audit_cmd.append("--strict-warnings")
+        elif args.si_strict:
+            audit_cmd.append("--strict")
+        if args.forbid_diff_vias or args.mode == "jlcpcb-6l-highspeed":
+            audit_cmd.append("--forbid-diff-vias")
+        if args.spec:
+            audit_cmd.extend(["--spec", str(Path(args.spec).resolve())])
+        for ko in args.keepout:
+            audit_cmd.extend(["--keepout", ko])
+        if args.waive:
+            audit_cmd.extend(["--waive", str(Path(args.waive).resolve())])
+        for wr in args.waive_rule:
+            audit_cmd.extend(["--waive-rule", wr])
+        audit_res = run_cmd(audit_cmd)
+        if audit_res.stdout.strip():
+            print(audit_res.stdout.strip())
+        if audit_res.returncode != 0:
+            errors.append(f"SI/EMC audit failed:\n{audit_res.stderr.strip()}")
+
+def main() -> int:
+    args = _gate_parser().parse_args()
 
     if args.waive or args.waive_rule:
         try:
@@ -394,39 +440,7 @@ def main() -> int:
     if args.mode == "diy-water-wash":
         errors.extend(check_diy_water_wash(pcb_path, args.min_trace_mm))
 
-    enable_si_audit = (
-        args.si_audit
-        or args.si_strict
-        or args.strict_warnings
-        or args.forbid_diff_vias
-        or args.mode in ("jlcpcb-4l-highspeed", "jlcpcb-6l-highspeed", "power-motor-emc")
-    )
-    if enable_si_audit:
-        audit_cmd = [
-            sys.executable,
-            str(SCRIPT_DIR / "audit_si_emc.py"),
-            "--pcb", str(pcb_path),
-            "--out-json", str(report_dir / "si_emc_audit.json"),
-        ]
-        if args.strict_warnings:
-            audit_cmd.append("--strict-warnings")
-        elif args.si_strict:
-            audit_cmd.append("--strict")
-        if args.forbid_diff_vias or args.mode == "jlcpcb-6l-highspeed":
-            audit_cmd.append("--forbid-diff-vias")
-        if args.spec:
-            audit_cmd.extend(["--spec", str(Path(args.spec).resolve())])
-        for ko in args.keepout:
-            audit_cmd.extend(["--keepout", ko])
-        if args.waive:
-            audit_cmd.extend(["--waive", str(Path(args.waive).resolve())])
-        for wr in args.waive_rule:
-            audit_cmd.extend(["--waive-rule", wr])
-        audit_res = run_cmd(audit_cmd)
-        if audit_res.stdout.strip():
-            print(audit_res.stdout.strip())
-        if audit_res.returncode != 0:
-            errors.append(f"SI/EMC audit failed:\n{audit_res.stderr.strip()}")
+    _append_signal_audit_errors(args, pcb_path, report_dir, errors)
 
     if args.export_dir:
         spec_arg = Path(args.spec).resolve() if args.spec else None

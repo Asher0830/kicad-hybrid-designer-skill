@@ -291,16 +291,7 @@ def _make_property_node(
     return node
 
 
-def build_parametric_footprint_ast(
-    fp_spec: str,
-    pins: dict[str, str],
-    *,
-    is_mounting_hole: bool = False,
-    drill_mm: float = 3.2,
-    pad_mm: float | None = None,
-) -> list:
-    """Generate a KiCad .kicad_mod-equivalent S-expression AST on F.Cu."""
-    display_name = fp_spec or "Custom:Parametric"
+def _build_mounting_hole_if_needed(is_mounting_hole, display_name, pins, pad_mm, drill_mm):
     if is_mounting_hole or ("mountinghole" in display_name.lower() and len(pins) <= 1):
         eff_pad = pad_mm if pad_mm is not None else drill_mm
         is_pth = bool(pins) or eff_pad > drill_mm + 1e-6
@@ -344,7 +335,8 @@ def build_parametric_footprint_ast(
             pad_node,
         ]
 
-    fp_upper = display_name.upper()
+
+def _build_fiducial_if_needed(fp_upper, pins, display_name):
     if "FIDUCIAL" in fp_upper and len(pins) <= 1:
         fid_pin = next(iter(pins.keys()), "")
         return [
@@ -373,13 +365,8 @@ def build_parametric_footprint_ast(
             ],
         ]
 
-    pin_list = sorted(pins.keys(), key=_sort_pin_key)
-    if not pin_list:
-        pin_list = ["1"]
 
-    is_tht_conn = any(tok in fp_upper for tok in ("PINHEADER", "CONN", "HEADER", "SOCKET", "JST", "TERMINAL", "DIP", "THT"))
-    is_ic_pkg = any(tok in fp_upper for tok in ("SOIC", "SOP", "TSSOP", "MSOP", "SSOP", "QFN", "DFN", "QFP", "LQFP", "TQFP", "BGA", "SOT"))
-
+def _build_two_pin_if_needed(pin_list, is_tht_conn, is_ic_pkg, fp_upper, display_name):
     if len(pin_list) == 2 and not is_tht_conn and not is_ic_pkg:
         preset = _SMD_2PIN_PRESETS["0805"]
         for pkg_key, pkg_vals in _SMD_2PIN_PRESETS.items():
@@ -448,6 +435,8 @@ def build_parametric_footprint_ast(
             ],
         ]
 
+
+def _build_package_pad_specs(pin_list, fp_upper, is_tht_conn):
     pad_specs: list[tuple[str, str, str, float, float, float, float, float]] = []
     n_pins = len(pin_list)
 
@@ -533,6 +522,37 @@ def build_parametric_footprint_ast(
         attr_tokens = ["smd"]
         body_hw = 1.6
         body_hh = _rf(max(left_n - 1, 1) * pitch * 0.5 + 0.6)
+    return pad_specs, body_hw, body_hh, attr_tokens
+
+
+def build_parametric_footprint_ast(
+    fp_spec: str,
+    pins: dict[str, str],
+    *,
+    is_mounting_hole: bool = False,
+    drill_mm: float = 3.2,
+    pad_mm: float | None = None,
+) -> list:
+    """Generate a KiCad .kicad_mod-equivalent S-expression AST on F.Cu."""
+    display_name = fp_spec or "Custom:Parametric"
+    if (special := _build_mounting_hole_if_needed(is_mounting_hole, display_name, pins, pad_mm, drill_mm)) is not None:
+        return special
+
+    fp_upper = display_name.upper()
+    if (special := _build_fiducial_if_needed(fp_upper, pins, display_name)) is not None:
+        return special
+
+    pin_list = sorted(pins.keys(), key=_sort_pin_key)
+    if not pin_list:
+        pin_list = ["1"]
+
+    is_tht_conn = any(tok in fp_upper for tok in ("PINHEADER", "CONN", "HEADER", "SOCKET", "JST", "TERMINAL", "DIP", "THT"))
+    is_ic_pkg = any(tok in fp_upper for tok in ("SOIC", "SOP", "TSSOP", "MSOP", "SSOP", "QFN", "DFN", "QFP", "LQFP", "TQFP", "BGA", "SOT"))
+
+    if (special := _build_two_pin_if_needed(pin_list, is_tht_conn, is_ic_pkg, fp_upper, display_name)) is not None:
+        return special
+
+    pad_specs, body_hw, body_hh, attr_tokens = _build_package_pad_specs(pin_list, fp_upper, is_tht_conn)
 
     min_x = min(p[3] - p[5] * 0.5 for p in pad_specs)
     max_x = max(p[3] + p[5] * 0.5 for p in pad_specs)
@@ -589,42 +609,9 @@ def build_parametric_footprint_ast(
     return fp_ast
 
 
-def adapt_footprint_ast(
-    fp_ast: list,
-    *,
-    fp_spec: str,
-    ref: str,
-    value: str,
-    x_mm: float,
-    y_mm: float,
-    rot_deg: float,
-    layer: str,
-    pins: dict[str, str],
-    net_to_id: dict[str, int],
-    sch_uuid: str | None = None,
-    dnp: bool = False,
-    locked: bool = False,
-    lcsc: str = "",
-    mpn: str = "",
-    datasheet: str = "",
-) -> list:
-    """Adapt a parsed or parametric .kicad_mod AST for embedding in .kicad_pcb."""
-    out = copy.deepcopy(fp_ast)
-    is_back = layer == "B.Cu"
-    fp_display = fp_spec or str(out[1]) if len(out) >= 2 else (fp_spec or "Custom:Footprint")
-    out[0] = "footprint"
-    if len(out) >= 2:
-        out[1] = QuotedStr(fp_display)
-    else:
-        out.append(QuotedStr(fp_display))
-
-    new_children: list[Any] = []
-    if locked:
-        new_children.append(["locked", "yes"])
-    new_children.append(["layer", QuotedStr(layer)])
-    new_children.append(["uuid", new_uuid()])
-    new_children.append(["at", _rf(x_mm), _rf(y_mm), _rf(rot_deg % 360.0)])
-
+def _adapt_footprint_children(
+    out, ref, value, fp_display, datasheet, lcsc, mpn, rot_deg, is_back, new_children, dnp, pins, net_to_id,
+):
     seen_props: set[str] = set()
     seen_attr = False
 
@@ -719,6 +706,48 @@ def adapt_footprint_ast(
             new_children.append(child)
         else:
             new_children.append(child)
+    return seen_props, seen_attr
+
+
+def adapt_footprint_ast(
+    fp_ast: list,
+    *,
+    fp_spec: str,
+    ref: str,
+    value: str,
+    x_mm: float,
+    y_mm: float,
+    rot_deg: float,
+    layer: str,
+    pins: dict[str, str],
+    net_to_id: dict[str, int],
+    sch_uuid: str | None = None,
+    dnp: bool = False,
+    locked: bool = False,
+    lcsc: str = "",
+    mpn: str = "",
+    datasheet: str = "",
+) -> list:
+    """Adapt a parsed or parametric .kicad_mod AST for embedding in .kicad_pcb."""
+    out = copy.deepcopy(fp_ast)
+    is_back = layer == "B.Cu"
+    fp_display = fp_spec or str(out[1]) if len(out) >= 2 else (fp_spec or "Custom:Footprint")
+    out[0] = "footprint"
+    if len(out) >= 2:
+        out[1] = QuotedStr(fp_display)
+    else:
+        out.append(QuotedStr(fp_display))
+
+    new_children: list[Any] = []
+    if locked:
+        new_children.append(["locked", "yes"])
+    new_children.append(["layer", QuotedStr(layer)])
+    new_children.append(["uuid", new_uuid()])
+    new_children.append(["at", _rf(x_mm), _rf(y_mm), _rf(rot_deg % 360.0)])
+
+    seen_props, seen_attr = _adapt_footprint_children(
+        out, ref, value, fp_display, datasheet, lcsc, mpn, rot_deg, is_back, new_children, dnp, pins, net_to_id,
+    )
 
     insert_idx = 4 if locked else 3
     extra_props: list[list] = []

@@ -196,6 +196,326 @@ def _extract_drill_mm(pad_node: list) -> float:
     return _rf(max(dims)) if dims else 0.0
 
 
+def _extract_footprint_routing_pads(item, id_to_name, name_to_id, all_pads):
+    fp_spec = str(item[1]) if len(item) >= 2 else ""
+    pose = _parse_at_pose(find_sub(item, "at")) or (0.0, 0.0, 0.0)
+    fx, fy, fp_rot = pose[0], pose[1], pose[2] % 360.0
+    layer_sub = find_sub(item, "layer")
+    raw_layer = str(layer_sub[1]) if layer_sub and len(layer_sub) >= 2 else "F.Cu"
+    fp_layer = raw_layer if raw_layer in ("F.Cu", "B.Cu") else "F.Cu"
+
+    ref = ""
+    value = ""
+    for prop in find_all_sub(item, "property"):
+        if len(prop) >= 3:
+            pname = str(prop[1])
+            pval = str(prop[2])
+            if pname == "Reference" and not ref:
+                ref = pval
+            elif pname == "Value" and not value:
+                value = pval
+    if not ref or not value:
+        for fpt in find_all_sub(item, "fp_text"):
+            if len(fpt) >= 3:
+                ftype = str(fpt[1])
+                fval = str(fpt[2])
+                if ftype == "reference" and not ref:
+                    ref = fval
+                elif ftype == "value" and not value:
+                    value = fval
+
+    fp_pads: list[dict[str, Any]] = []
+    for pad in find_all_sub(item, "pad"):
+        at_sub = find_sub(pad, "at")
+        pat = parse_xy(at_sub)
+        if pat is None:
+            continue
+        lx, ly = pat[0], pat[1]
+        wx, wy = local_to_board_xy(lx, ly, fx, fy, fp_rot)
+
+        # In KiCad .kicad_pcb, pad (at lx ly [abs_rot]) already stores board-absolute rotation
+        # when present (equal to (fp_rot + pad_local_rot) % 360).
+        pad_eff_rot = 0.0
+        if at_sub and len(at_sub) >= 4:
+            ok_pr, pr_val = _is_finite_float(at_sub[3])
+            if ok_pr:
+                pad_eff_rot = pr_val % 360.0
+
+        pnum = str(pad[1]) if len(pad) >= 2 else ""
+        ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
+        pshape = str(pad[3]).lower() if len(pad) >= 4 else ""
+
+        size_sub = find_sub(pad, "size")
+        sw, sh = 0.0, 0.0
+        if size_sub and len(size_sub) >= 2:
+            ok_w, w_val = _is_finite_float(size_sub[1])
+            if ok_w:
+                sw = abs(w_val)
+            if len(size_sub) >= 3:
+                ok_h, h_val = _is_finite_float(size_sub[2])
+                sh = abs(h_val) if ok_h else sw
+            else:
+                sh = sw
+
+        drill_mm = _extract_drill_mm(pad)
+        layers_sub = find_sub(pad, "layers")
+        pad_layers = [str(tok) for tok in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
+        net_id, net_name = _extract_net_id_and_name(pad, id_to_name, name_to_id)
+        is_npth = ptype == "np_thru_hole"
+        radius_mm = _rf(0.5 * max(sw, sh, drill_mm))
+
+        pad_dict: dict[str, Any] = {
+            "ref": ref,
+            "num": pnum,
+            "type": ptype,
+            "shape": pshape,
+            "x_mm": _rf(wx),
+            "y_mm": _rf(wy),
+            "local_x_mm": _rf(lx),
+            "local_y_mm": _rf(ly),
+            "rot_deg": _rf(pad_eff_rot),
+            "size_w_mm": _rf(sw),
+            "size_h_mm": _rf(sh),
+            "drill_mm": drill_mm,
+            "layers": pad_layers,
+            "net": net_name,
+            "net_id": net_id,
+            "is_npth": is_npth,
+            "radius_mm": radius_mm,
+        }
+        fp_pads.append(pad_dict)
+        all_pads.append(pad_dict)
+    return fp_spec, fx, fy, fp_rot, fp_layer, ref, value, fp_pads
+
+
+def _collect_routing_footprint(item, fp_pads, footprints, ref, value, fp_spec, fx, fy, fp_rot, fp_layer):
+    crtyd_xs: list[float] = []
+    crtyd_ys: list[float] = []
+    crtyd_polys: list[list[tuple[float, float]]] = []
+    crtyd_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for g_tag in ("fp_rect", "fp_line", "fp_poly", "fp_circle"):
+        for g_node in find_all_sub(item, g_tag):
+            g_layer_sub = find_sub(g_node, "layer")
+            g_layer = str(g_layer_sub[1]) if g_layer_sub and len(g_layer_sub) >= 2 else ""
+            if g_layer not in ("F.CrtYd", "B.CrtYd"):
+                continue
+            g_pts: list[tuple[float, float]] = []
+            if g_tag in ("fp_rect", "fp_line"):
+                s_xy = parse_xy(find_sub(g_node, "start"))
+                e_xy = parse_xy(find_sub(g_node, "end"))
+                if s_xy and e_xy:
+                    if g_tag == "fp_rect":
+                        g_pts = [(s_xy[0], s_xy[1]), (e_xy[0], s_xy[1]), (e_xy[0], e_xy[1]), (s_xy[0], e_xy[1])]
+                    else:
+                        g_pts = [s_xy, e_xy]
+            elif g_tag == "fp_circle":
+                c_xy = parse_xy(find_sub(g_node, "center"))
+                e_xy = parse_xy(find_sub(g_node, "end"))
+                if c_xy and e_xy:
+                    rad = math.hypot(e_xy[0] - c_xy[0], e_xy[1] - c_xy[1])
+                    if rad > 1e-6:
+                        g_pts = [
+                            (c_xy[0] + rad * math.cos(2.0 * math.pi * k / 16.0),
+                             c_xy[1] + rad * math.sin(2.0 * math.pi * k / 16.0))
+                            for k in range(16)
+                        ]
+            else:
+                g_pts = _extract_poly_pts(find_sub(g_node, "pts"), max_sagitta_mm=0.05)
+            if not g_pts:
+                continue
+            w_pts = [local_to_board_xy(lx_g, ly_g, fx, fy, fp_rot) for lx_g, ly_g in g_pts]
+            for wx_g, wy_g in w_pts:
+                crtyd_xs.append(wx_g)
+                crtyd_ys.append(wy_g)
+            if g_tag == "fp_line" and len(w_pts) == 2:
+                crtyd_lines.append((w_pts[0], w_pts[1]))
+            elif len(w_pts) >= 3:
+                crtyd_polys.append([(_rf(px), _rf(py)) for px, py in w_pts])
+    if crtyd_lines:
+        rem = list(crtyd_lines)
+        while rem:
+            a, b = rem.pop(0)
+            chain = [a, b]
+            changed = True
+            while changed:
+                changed = False
+                for i, (p, q) in enumerate(rem):
+                    if math.hypot(chain[-1][0] - p[0], chain[-1][1] - p[1]) <= 0.02:
+                        chain.append(q)
+                    elif math.hypot(chain[-1][0] - q[0], chain[-1][1] - q[1]) <= 0.02:
+                        chain.append(p)
+                    elif math.hypot(chain[0][0] - q[0], chain[0][1] - q[1]) <= 0.02:
+                        chain.insert(0, p)
+                    elif math.hypot(chain[0][0] - p[0], chain[0][1] - p[1]) <= 0.02:
+                        chain.insert(0, q)
+                    else:
+                        continue
+                    rem.pop(i)
+                    changed = True
+                    break
+            if len(chain) >= 4 and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= 0.05:
+                loop = [(_rf(px), _rf(py)) for px, py in chain[:-1]]
+                dedup: list[tuple[float, float]] = []
+                for pt in loop:
+                    if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-4:
+                        dedup.append(pt)
+                if len(dedup) >= 3:
+                    crtyd_polys.append(dedup)
+    has_real_courtyard = bool(crtyd_xs and crtyd_ys)
+    if has_real_courtyard:
+        courtyard_bbox = [_rf(min(crtyd_xs)), _rf(min(crtyd_ys)), _rf(max(crtyd_xs)), _rf(max(crtyd_ys))]
+    elif fp_pads:
+        courtyard_bbox = [
+            _rf(min(p["x_mm"] - 0.5 * p["size_w_mm"] for p in fp_pads) - 0.25),
+            _rf(min(p["y_mm"] - 0.5 * p["size_h_mm"] for p in fp_pads) - 0.25),
+            _rf(max(p["x_mm"] + 0.5 * p["size_w_mm"] for p in fp_pads) + 0.25),
+            _rf(max(p["y_mm"] + 0.5 * p["size_h_mm"] for p in fp_pads) + 0.25),
+        ]
+    else:
+        courtyard_bbox = None
+
+    footprints.append(
+        {
+            "ref": ref,
+            "value": value,
+            "footprint": fp_spec,
+            "x_mm": _rf(fx),
+            "y_mm": _rf(fy),
+            "rot_deg": _rf(fp_rot),
+            "layer": fp_layer,
+            "locked": is_item_locked(item),
+            "courtyard_bbox": courtyard_bbox,
+            "courtyard_polys": crtyd_polys,
+            "has_real_courtyard": has_real_courtyard,
+            "pads": fp_pads,
+        }
+    )
+
+
+def _collect_routing_keepout(item, keepout_zones):
+    ko_sub = find_sub(item, "keepout")
+    if ko_sub is None:
+        return
+    poly_sub = find_sub(item, "polygon")
+    pts = _extract_poly_pts(find_sub(poly_sub, "pts") if poly_sub is not None else None, max_sagitta_mm=0.02)
+    if len(pts) < 3:
+        return
+
+    zlayers: list[str] = []
+    layer_sub = find_sub(item, "layer")
+    if layer_sub and len(layer_sub) >= 2:
+        zlayers.append(str(layer_sub[1]))
+    layers_sub = find_sub(item, "layers")
+    if layers_sub:
+        for tok in layers_sub[1:]:
+            ltok = str(tok)
+            if ltok not in zlayers:
+                zlayers.append(ltok)
+
+    def _is_not_allowed(key: str) -> bool:
+        sub = find_sub(ko_sub, key)
+        return bool(sub and len(sub) >= 2 and str(sub[1]).strip().lower() == "not_allowed")
+
+    name_sub = find_sub(item, "name")
+    zname = (
+        str(name_sub[1]).strip()
+        if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip()
+        else f"KEEPOUT_{len(keepout_zones) + 1}"
+    )
+    keepout_zones.append(
+        {
+            "name": zname,
+            "layers": zlayers,
+            "points": pts,
+            "disallow_tracks": _is_not_allowed("tracks"),
+            "disallow_vias": _is_not_allowed("vias"),
+            "disallow_pads": _is_not_allowed("pads"),
+            "disallow_copperpour": _is_not_allowed("copperpour"),
+            "disallow_footprints": _is_not_allowed("footprints"),
+        }
+    )
+
+
+def _collect_routing_segment(item, id_to_name, name_to_id, segments, idx):
+    start = parse_xy(find_sub(item, "start"))
+    end = parse_xy(find_sub(item, "end"))
+    layer_sub = find_sub(item, "layer")
+    if start and end and layer_sub and len(layer_sub) >= 2:
+        net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
+        segments.append(
+            {
+                "index": idx,
+                "node": item,
+                "start": (_rf(start[0]), _rf(start[1])),
+                "end": (_rf(end[0]), _rf(end[1])),
+                "width_mm": _extract_trace_width_mm(item),
+                "layer": str(layer_sub[1]),
+                "net_id": net_id,
+                "net": net_name,
+                "locked": is_item_locked(item),
+                "uuid": _extract_uuid_str(item),
+            }
+        )
+
+
+def _collect_routing_arc(item, id_to_name, name_to_id, arcs, idx):
+    start = parse_xy(find_sub(item, "start"))
+    mid = parse_xy(find_sub(item, "mid"))
+    end = parse_xy(find_sub(item, "end"))
+    layer_sub = find_sub(item, "layer")
+    if start and mid and end and layer_sub and len(layer_sub) >= 2:
+        net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
+        arcs.append(
+            {
+                "index": idx,
+                "node": item,
+                "start": (_rf(start[0]), _rf(start[1])),
+                "mid": (_rf(mid[0]), _rf(mid[1])),
+                "end": (_rf(end[0]), _rf(end[1])),
+                "width_mm": _extract_trace_width_mm(item),
+                "layer": str(layer_sub[1]),
+                "net_id": net_id,
+                "net": net_name,
+                "locked": is_item_locked(item),
+                "uuid": _extract_uuid_str(item),
+            }
+        )
+
+
+def _collect_routing_via(item, id_to_name, name_to_id, vias, idx):
+    at = parse_xy(find_sub(item, "at"))
+    if at is not None:
+        size_sub = find_sub(item, "size")
+        drill_sub = find_sub(item, "drill")
+        size_mm = 0.0
+        if size_sub and len(size_sub) >= 2:
+            ok_s, s_val = _is_finite_float(size_sub[1])
+            if ok_s:
+                size_mm = _rf(abs(s_val))
+        drill_mm = 0.0
+        if drill_sub and len(drill_sub) >= 2:
+            ok_d, d_val = _is_finite_float(drill_sub[1])
+            if ok_d:
+                drill_mm = _rf(abs(d_val))
+        layers_sub = find_sub(item, "layers")
+        via_layers = [str(tok) for tok in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
+        net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
+        vias.append(
+            {
+                "index": idx,
+                "node": item,
+                "at": (_rf(at[0]), _rf(at[1])),
+                "size_mm": size_mm,
+                "drill_mm": drill_mm,
+                "layers": via_layers,
+                "net_id": net_id,
+                "net": net_name,
+                "locked": is_item_locked(item),
+                "uuid": _extract_uuid_str(item),
+            }
+        )
+
+
 def extract_routing_context(pcb_root: list) -> dict[str, Any]:
     """Extract nets, layers, outline, footprints, pads, keepouts, segments, arcs, and vias in one pass."""
     id_to_name: dict[int, str] = {}
@@ -240,312 +560,19 @@ def extract_routing_context(pcb_root: list) -> dict[str, Any]:
             id_to_name[nid] = nname
             name_to_id[nname] = nid
         elif tag == "footprint":
-            fp_spec = str(item[1]) if len(item) >= 2 else ""
-            pose = _parse_at_pose(find_sub(item, "at")) or (0.0, 0.0, 0.0)
-            fx, fy, fp_rot = pose[0], pose[1], pose[2] % 360.0
-            layer_sub = find_sub(item, "layer")
-            raw_layer = str(layer_sub[1]) if layer_sub and len(layer_sub) >= 2 else "F.Cu"
-            fp_layer = raw_layer if raw_layer in ("F.Cu", "B.Cu") else "F.Cu"
-
-            ref = ""
-            value = ""
-            for prop in find_all_sub(item, "property"):
-                if len(prop) >= 3:
-                    pname = str(prop[1])
-                    pval = str(prop[2])
-                    if pname == "Reference" and not ref:
-                        ref = pval
-                    elif pname == "Value" and not value:
-                        value = pval
-            if not ref or not value:
-                for fpt in find_all_sub(item, "fp_text"):
-                    if len(fpt) >= 3:
-                        ftype = str(fpt[1])
-                        fval = str(fpt[2])
-                        if ftype == "reference" and not ref:
-                            ref = fval
-                        elif ftype == "value" and not value:
-                            value = fval
-
-            fp_pads: list[dict[str, Any]] = []
-            for pad in find_all_sub(item, "pad"):
-                at_sub = find_sub(pad, "at")
-                pat = parse_xy(at_sub)
-                if pat is None:
-                    continue
-                lx, ly = pat[0], pat[1]
-                wx, wy = local_to_board_xy(lx, ly, fx, fy, fp_rot)
-
-                # In KiCad .kicad_pcb, pad (at lx ly [abs_rot]) already stores board-absolute rotation
-                # when present (equal to (fp_rot + pad_local_rot) % 360).
-                pad_eff_rot = 0.0
-                if at_sub and len(at_sub) >= 4:
-                    ok_pr, pr_val = _is_finite_float(at_sub[3])
-                    if ok_pr:
-                        pad_eff_rot = pr_val % 360.0
-
-                pnum = str(pad[1]) if len(pad) >= 2 else ""
-                ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
-                pshape = str(pad[3]).lower() if len(pad) >= 4 else ""
-
-                size_sub = find_sub(pad, "size")
-                sw, sh = 0.0, 0.0
-                if size_sub and len(size_sub) >= 2:
-                    ok_w, w_val = _is_finite_float(size_sub[1])
-                    if ok_w:
-                        sw = abs(w_val)
-                    if len(size_sub) >= 3:
-                        ok_h, h_val = _is_finite_float(size_sub[2])
-                        sh = abs(h_val) if ok_h else sw
-                    else:
-                        sh = sw
-
-                drill_mm = _extract_drill_mm(pad)
-                layers_sub = find_sub(pad, "layers")
-                pad_layers = [str(tok) for tok in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
-                net_id, net_name = _extract_net_id_and_name(pad, id_to_name, name_to_id)
-                is_npth = ptype == "np_thru_hole"
-                radius_mm = _rf(0.5 * max(sw, sh, drill_mm))
-
-                pad_dict: dict[str, Any] = {
-                    "ref": ref,
-                    "num": pnum,
-                    "type": ptype,
-                    "shape": pshape,
-                    "x_mm": _rf(wx),
-                    "y_mm": _rf(wy),
-                    "local_x_mm": _rf(lx),
-                    "local_y_mm": _rf(ly),
-                    "rot_deg": _rf(pad_eff_rot),
-                    "size_w_mm": _rf(sw),
-                    "size_h_mm": _rf(sh),
-                    "drill_mm": drill_mm,
-                    "layers": pad_layers,
-                    "net": net_name,
-                    "net_id": net_id,
-                    "is_npth": is_npth,
-                    "radius_mm": radius_mm,
-                }
-                fp_pads.append(pad_dict)
-                all_pads.append(pad_dict)
-
-            crtyd_xs: list[float] = []
-            crtyd_ys: list[float] = []
-            crtyd_polys: list[list[tuple[float, float]]] = []
-            crtyd_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
-            for g_tag in ("fp_rect", "fp_line", "fp_poly", "fp_circle"):
-                for g_node in find_all_sub(item, g_tag):
-                    g_layer_sub = find_sub(g_node, "layer")
-                    g_layer = str(g_layer_sub[1]) if g_layer_sub and len(g_layer_sub) >= 2 else ""
-                    if g_layer not in ("F.CrtYd", "B.CrtYd"):
-                        continue
-                    g_pts: list[tuple[float, float]] = []
-                    if g_tag in ("fp_rect", "fp_line"):
-                        s_xy = parse_xy(find_sub(g_node, "start"))
-                        e_xy = parse_xy(find_sub(g_node, "end"))
-                        if s_xy and e_xy:
-                            if g_tag == "fp_rect":
-                                g_pts = [(s_xy[0], s_xy[1]), (e_xy[0], s_xy[1]), (e_xy[0], e_xy[1]), (s_xy[0], e_xy[1])]
-                            else:
-                                g_pts = [s_xy, e_xy]
-                    elif g_tag == "fp_circle":
-                        c_xy = parse_xy(find_sub(g_node, "center"))
-                        e_xy = parse_xy(find_sub(g_node, "end"))
-                        if c_xy and e_xy:
-                            rad = math.hypot(e_xy[0] - c_xy[0], e_xy[1] - c_xy[1])
-                            if rad > 1e-6:
-                                g_pts = [
-                                    (c_xy[0] + rad * math.cos(2.0 * math.pi * k / 16.0),
-                                     c_xy[1] + rad * math.sin(2.0 * math.pi * k / 16.0))
-                                    for k in range(16)
-                                ]
-                    else:
-                        g_pts = _extract_poly_pts(find_sub(g_node, "pts"), max_sagitta_mm=0.05)
-                    if not g_pts:
-                        continue
-                    w_pts = [local_to_board_xy(lx_g, ly_g, fx, fy, fp_rot) for lx_g, ly_g in g_pts]
-                    for wx_g, wy_g in w_pts:
-                        crtyd_xs.append(wx_g)
-                        crtyd_ys.append(wy_g)
-                    if g_tag == "fp_line" and len(w_pts) == 2:
-                        crtyd_lines.append((w_pts[0], w_pts[1]))
-                    elif len(w_pts) >= 3:
-                        crtyd_polys.append([(_rf(px), _rf(py)) for px, py in w_pts])
-            if crtyd_lines:
-                rem = list(crtyd_lines)
-                while rem:
-                    a, b = rem.pop(0)
-                    chain = [a, b]
-                    changed = True
-                    while changed:
-                        changed = False
-                        for i, (p, q) in enumerate(rem):
-                            if math.hypot(chain[-1][0] - p[0], chain[-1][1] - p[1]) <= 0.02:
-                                chain.append(q)
-                            elif math.hypot(chain[-1][0] - q[0], chain[-1][1] - q[1]) <= 0.02:
-                                chain.append(p)
-                            elif math.hypot(chain[0][0] - q[0], chain[0][1] - q[1]) <= 0.02:
-                                chain.insert(0, p)
-                            elif math.hypot(chain[0][0] - p[0], chain[0][1] - p[1]) <= 0.02:
-                                chain.insert(0, q)
-                            else:
-                                continue
-                            rem.pop(i)
-                            changed = True
-                            break
-                    if len(chain) >= 4 and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= 0.05:
-                        loop = [(_rf(px), _rf(py)) for px, py in chain[:-1]]
-                        dedup: list[tuple[float, float]] = []
-                        for pt in loop:
-                            if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-4:
-                                dedup.append(pt)
-                        if len(dedup) >= 3:
-                            crtyd_polys.append(dedup)
-            has_real_courtyard = bool(crtyd_xs and crtyd_ys)
-            if has_real_courtyard:
-                courtyard_bbox = [_rf(min(crtyd_xs)), _rf(min(crtyd_ys)), _rf(max(crtyd_xs)), _rf(max(crtyd_ys))]
-            elif fp_pads:
-                courtyard_bbox = [
-                    _rf(min(p["x_mm"] - 0.5 * p["size_w_mm"] for p in fp_pads) - 0.25),
-                    _rf(min(p["y_mm"] - 0.5 * p["size_h_mm"] for p in fp_pads) - 0.25),
-                    _rf(max(p["x_mm"] + 0.5 * p["size_w_mm"] for p in fp_pads) + 0.25),
-                    _rf(max(p["y_mm"] + 0.5 * p["size_h_mm"] for p in fp_pads) + 0.25),
-                ]
-            else:
-                courtyard_bbox = None
-
-            footprints.append(
-                {
-                    "ref": ref,
-                    "value": value,
-                    "footprint": fp_spec,
-                    "x_mm": _rf(fx),
-                    "y_mm": _rf(fy),
-                    "rot_deg": _rf(fp_rot),
-                    "layer": fp_layer,
-                    "locked": is_item_locked(item),
-                    "courtyard_bbox": courtyard_bbox,
-                    "courtyard_polys": crtyd_polys,
-                    "has_real_courtyard": has_real_courtyard,
-                    "pads": fp_pads,
-                }
+            fp_spec, fx, fy, fp_rot, fp_layer, ref, value, fp_pads = _extract_footprint_routing_pads(
+                item, id_to_name, name_to_id, all_pads,
             )
+
+            _collect_routing_footprint(item, fp_pads, footprints, ref, value, fp_spec, fx, fy, fp_rot, fp_layer)
         elif tag == "zone":
-            ko_sub = find_sub(item, "keepout")
-            if ko_sub is None:
-                continue
-            poly_sub = find_sub(item, "polygon")
-            pts = _extract_poly_pts(find_sub(poly_sub, "pts") if poly_sub is not None else None, max_sagitta_mm=0.02)
-            if len(pts) < 3:
-                continue
-
-            zlayers: list[str] = []
-            layer_sub = find_sub(item, "layer")
-            if layer_sub and len(layer_sub) >= 2:
-                zlayers.append(str(layer_sub[1]))
-            layers_sub = find_sub(item, "layers")
-            if layers_sub:
-                for tok in layers_sub[1:]:
-                    ltok = str(tok)
-                    if ltok not in zlayers:
-                        zlayers.append(ltok)
-
-            def _is_not_allowed(key: str) -> bool:
-                sub = find_sub(ko_sub, key)
-                return bool(sub and len(sub) >= 2 and str(sub[1]).strip().lower() == "not_allowed")
-
-            name_sub = find_sub(item, "name")
-            zname = (
-                str(name_sub[1]).strip()
-                if name_sub and len(name_sub) >= 2 and str(name_sub[1]).strip()
-                else f"KEEPOUT_{len(keepout_zones) + 1}"
-            )
-            keepout_zones.append(
-                {
-                    "name": zname,
-                    "layers": zlayers,
-                    "points": pts,
-                    "disallow_tracks": _is_not_allowed("tracks"),
-                    "disallow_vias": _is_not_allowed("vias"),
-                    "disallow_pads": _is_not_allowed("pads"),
-                    "disallow_copperpour": _is_not_allowed("copperpour"),
-                    "disallow_footprints": _is_not_allowed("footprints"),
-                }
-            )
+            _collect_routing_keepout(item, keepout_zones)
         elif tag == "segment":
-            start = parse_xy(find_sub(item, "start"))
-            end = parse_xy(find_sub(item, "end"))
-            layer_sub = find_sub(item, "layer")
-            if start and end and layer_sub and len(layer_sub) >= 2:
-                net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
-                segments.append(
-                    {
-                        "index": idx,
-                        "node": item,
-                        "start": (_rf(start[0]), _rf(start[1])),
-                        "end": (_rf(end[0]), _rf(end[1])),
-                        "width_mm": _extract_trace_width_mm(item),
-                        "layer": str(layer_sub[1]),
-                        "net_id": net_id,
-                        "net": net_name,
-                        "locked": is_item_locked(item),
-                        "uuid": _extract_uuid_str(item),
-                    }
-                )
+            _collect_routing_segment(item, id_to_name, name_to_id, segments, idx)
         elif tag == "arc":
-            start = parse_xy(find_sub(item, "start"))
-            mid = parse_xy(find_sub(item, "mid"))
-            end = parse_xy(find_sub(item, "end"))
-            layer_sub = find_sub(item, "layer")
-            if start and mid and end and layer_sub and len(layer_sub) >= 2:
-                net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
-                arcs.append(
-                    {
-                        "index": idx,
-                        "node": item,
-                        "start": (_rf(start[0]), _rf(start[1])),
-                        "mid": (_rf(mid[0]), _rf(mid[1])),
-                        "end": (_rf(end[0]), _rf(end[1])),
-                        "width_mm": _extract_trace_width_mm(item),
-                        "layer": str(layer_sub[1]),
-                        "net_id": net_id,
-                        "net": net_name,
-                        "locked": is_item_locked(item),
-                        "uuid": _extract_uuid_str(item),
-                    }
-                )
+            _collect_routing_arc(item, id_to_name, name_to_id, arcs, idx)
         elif tag == "via":
-            at = parse_xy(find_sub(item, "at"))
-            if at is not None:
-                size_sub = find_sub(item, "size")
-                drill_sub = find_sub(item, "drill")
-                size_mm = 0.0
-                if size_sub and len(size_sub) >= 2:
-                    ok_s, s_val = _is_finite_float(size_sub[1])
-                    if ok_s:
-                        size_mm = _rf(abs(s_val))
-                drill_mm = 0.0
-                if drill_sub and len(drill_sub) >= 2:
-                    ok_d, d_val = _is_finite_float(drill_sub[1])
-                    if ok_d:
-                        drill_mm = _rf(abs(d_val))
-                layers_sub = find_sub(item, "layers")
-                via_layers = [str(tok) for tok in layers_sub[1:]] if layers_sub and len(layers_sub) >= 2 else []
-                net_id, net_name = _extract_net_id_and_name(item, id_to_name, name_to_id)
-                vias.append(
-                    {
-                        "index": idx,
-                        "node": item,
-                        "at": (_rf(at[0]), _rf(at[1])),
-                        "size_mm": size_mm,
-                        "drill_mm": drill_mm,
-                        "layers": via_layers,
-                        "net_id": net_id,
-                        "net": net_name,
-                        "locked": is_item_locked(item),
-                        "uuid": _extract_uuid_str(item),
-                    }
-                )
+            _collect_routing_via(item, id_to_name, name_to_id, vias, idx)
 
     id_to_name.setdefault(0, "")
     name_to_id.setdefault("", 0)

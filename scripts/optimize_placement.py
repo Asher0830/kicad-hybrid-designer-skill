@@ -237,7 +237,7 @@ def _is_state_on_grid(comps: list[dict], state: list[tuple[float, float, float]]
     return True
 
 
-def main(argv: list[str] | None = None) -> int:
+def _placement_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Benchmark multiple PCB placement algorithms for shortest path & min crossings."
     )
@@ -266,7 +266,118 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable automatic .bak creation when --out-pcb overwrites --pcb in place",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _run_placement_benchmark(problem, eff_mode, eff_seed, eff_grid_mm, no_legalize):
+    weights = MODE_WEIGHTS[eff_mode]
+    rng = random.Random(eff_seed)
+
+    comps = problem["components"]
+    base_state = [(c["x"], c["y"], c["rot"]) for c in comps]
+
+    leg_base_state = base_state
+    if not no_legalize:
+        leg_base_state = legalize_placement(problem, base_state, weights, grid_mm=eff_grid_mm)
+        leg_base_state = sweep_ic_rotations(problem, leg_base_state, weights, grid_mm=eff_grid_mm)
+
+    fd_state = run_force_directed(problem, base_state, weights)
+    fd_state = sweep_ic_rotations(problem, fd_state, weights, ignore_overlap_first=True)
+    if not no_legalize:
+        fd_state = legalize_placement(problem, fd_state, weights, grid_mm=eff_grid_mm)
+        fd_state = sweep_ic_rotations(problem, fd_state, weights, grid_mm=eff_grid_mm)
+
+    fd_score = evaluate_state(problem, fd_state, weights)["score"]
+    leg_base_score = evaluate_state(problem, leg_base_state, weights)["score"]
+    sa_seed_state = fd_state if fd_score < leg_base_score else leg_base_state
+    sa_state = run_simulated_annealing(problem, sa_seed_state, weights, rng, grid_mm=eff_grid_mm)
+    sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
+    if not no_legalize:
+        sa_state = legalize_placement(problem, sa_state, weights, grid_mm=eff_grid_mm)
+        sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
+        if evaluate_state(problem, sa_state, weights)["score"] > leg_base_score:
+            sa_state = leg_base_state
+
+    ga_seeds = [leg_base_state, fd_state, sa_state] if not no_legalize else [base_state, fd_state, sa_state]
+    ga_state = run_genetic_algorithm(problem, ga_seeds, weights, rng)
+    ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
+    if not no_legalize:
+        ga_state = legalize_placement(problem, ga_state, weights, grid_mm=eff_grid_mm)
+        ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
+
+    candidates = [
+        ("Baseline (Original)", base_state),
+        ("Force-Directed", fd_state),
+        ("Simulated Annealing", sa_state),
+        ("Genetic Algorithm", ga_state),
+    ]
+
+    results = []
+    for name, st in candidates:
+        metrics = evaluate_state(problem, st, weights)
+        results.append({"algorithm": name, **metrics, "state": st})
+
+    if eff_grid_mm is not None and not no_legalize and not _is_state_on_grid(comps, base_state, eff_grid_mm):
+        on_grid_cands = [r for r in results[1:] if _is_state_on_grid(comps, r["state"], eff_grid_mm)]
+        winner = min(on_grid_cands or results[1:], key=lambda r: r["score"])
+    else:
+        winner = min(results, key=lambda r: r["score"])
+    base_metrics = results[0]
+
+    deltas = []
+    for c, b_st, w_st in zip(comps, base_state, winner["state"]):
+        dx = round(w_st[0] - b_st[0], 2)
+        dy = round(w_st[1] - b_st[1], 2)
+        drot = _fmt_angle(w_st[2] - b_st[2])
+        dist = math.hypot(dx, dy)
+        if dist >= 0.5 or drot != 0 or (eff_grid_mm is not None and (abs(w_st[0] - b_st[0]) > 1e-4 or abs(w_st[1] - b_st[1]) > 1e-4)):
+            deltas.append(
+                {
+                    "ref": c["ref"],
+                    "from": [round(b_st[0], 2), round(b_st[1], 2), _fmt_angle(b_st[2])],
+                    "to": [round(w_st[0], 2), round(w_st[1], 2), _fmt_angle(w_st[2])],
+                    "move_mm": round(dist, 2),
+                    "rot_delta_deg": drot,
+                }
+            )
+    deltas.sort(key=lambda d: -d["move_mm"])
+
+    return comps, results, winner, base_metrics, deltas
+
+
+def _print_placement_benchmark(pcb_path, eff_mode, eff_seed, eff_grid_mm, problem, elapsed, comps, results, winner, base_metrics, deltas):
+    locked_cnt = sum(1 for c in comps if c["locked"])
+    grid_tag = f" | grid={eff_grid_mm}mm" if eff_grid_mm is not None else ""
+    print(
+        f"Placement Benchmark ({pcb_path.name} | mode={eff_mode} | seed={eff_seed}{grid_tag} | "
+        f"comps={len(comps)}, locked={locked_cnt}, keepouts={len(problem.get('keepout_zones', []))}, "
+        f"groups={len(problem.get('proximity_groups', []))} | {elapsed}s)"
+    )
+    print(
+        f"{'Algorithm':<22} {'HPWL(mm)':>9} {'Cross':>7} {'Area(mm2)':>10} {'Overlaps':>8} "
+        f"{'OutViol':>7} {'KeepViol':>8} {'GrpViol':>7} {'Score':>10}"
+    )
+    print("-" * 97)
+    for r in results:
+        mark = " *WIN*" if r["algorithm"] == winner["algorithm"] else ""
+        print(
+            f"{r['algorithm']:<22} {r['hpwl_mm']:>9.1f} {r['crossings']:>7d} "
+            f"{r['bbox_area_mm2']:>10.1f} {r['overlaps']:>8d} {r['outline_violations']:>7d} "
+            f"{r['keepout_violations']:>8d} {r['group_violations']:>7d} {r['score']:>10.1f}{mark}"
+        )
+
+    hpwl_diff = base_metrics["hpwl_mm"] - winner["hpwl_mm"]
+    cross_diff = base_metrics["crossings"] - winner["crossings"]
+    print(f"\nWinner: {winner['algorithm']} (HPWL delta: {hpwl_diff:+.1f} mm, Crossings delta: {cross_diff:+d})")
+    if problem.get("unresolved_group_refs"):
+        print(f"[INFO] Unresolved proximity group ref(s): {', '.join(problem['unresolved_group_refs'])}")
+    if deltas:
+        print("Top suggested component moves/rotations (apply via Python generator or KiCad GUI + reverse ECO):")
+        for d in deltas[:10]:
+            print(f"  - {d['ref']}: {d['from']} -> {d['to']} (shift {d['move_mm']} mm, dRot {d['rot_delta_deg']} deg)")
+
+def main(argv: list[str] | None = None) -> int:
+    args = _placement_parser().parse_args(argv)
 
     pcb_path = Path(args.pcb).resolve()
     if not pcb_path.exists():
@@ -314,108 +425,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Failed to parse PCB S-expression: {exc}")
         return 1
 
-    weights = MODE_WEIGHTS[eff_mode]
-    rng = random.Random(eff_seed)
-
-    comps = problem["components"]
-    base_state = [(c["x"], c["y"], c["rot"]) for c in comps]
-
-    leg_base_state = base_state
-    if not args.no_legalize:
-        leg_base_state = legalize_placement(problem, base_state, weights, grid_mm=eff_grid_mm)
-        leg_base_state = sweep_ic_rotations(problem, leg_base_state, weights, grid_mm=eff_grid_mm)
-
-    fd_state = run_force_directed(problem, base_state, weights)
-    fd_state = sweep_ic_rotations(problem, fd_state, weights, ignore_overlap_first=True)
-    if not args.no_legalize:
-        fd_state = legalize_placement(problem, fd_state, weights, grid_mm=eff_grid_mm)
-        fd_state = sweep_ic_rotations(problem, fd_state, weights, grid_mm=eff_grid_mm)
-
-    fd_score = evaluate_state(problem, fd_state, weights)["score"]
-    leg_base_score = evaluate_state(problem, leg_base_state, weights)["score"]
-    sa_seed_state = fd_state if fd_score < leg_base_score else leg_base_state
-    sa_state = run_simulated_annealing(problem, sa_seed_state, weights, rng, grid_mm=eff_grid_mm)
-    sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
-    if not args.no_legalize:
-        sa_state = legalize_placement(problem, sa_state, weights, grid_mm=eff_grid_mm)
-        sa_state = sweep_ic_rotations(problem, sa_state, weights, grid_mm=eff_grid_mm)
-        if evaluate_state(problem, sa_state, weights)["score"] > leg_base_score:
-            sa_state = leg_base_state
-
-    ga_seeds = [leg_base_state, fd_state, sa_state] if not args.no_legalize else [base_state, fd_state, sa_state]
-    ga_state = run_genetic_algorithm(problem, ga_seeds, weights, rng)
-    ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
-    if not args.no_legalize:
-        ga_state = legalize_placement(problem, ga_state, weights, grid_mm=eff_grid_mm)
-        ga_state = sweep_ic_rotations(problem, ga_state, weights, grid_mm=eff_grid_mm)
-
-    candidates = [
-        ("Baseline (Original)", base_state),
-        ("Force-Directed", fd_state),
-        ("Simulated Annealing", sa_state),
-        ("Genetic Algorithm", ga_state),
-    ]
-
-    results = []
-    for name, st in candidates:
-        metrics = evaluate_state(problem, st, weights)
-        results.append({"algorithm": name, **metrics, "state": st})
-
-    if eff_grid_mm is not None and not args.no_legalize and not _is_state_on_grid(comps, base_state, eff_grid_mm):
-        on_grid_cands = [r for r in results[1:] if _is_state_on_grid(comps, r["state"], eff_grid_mm)]
-        winner = min(on_grid_cands or results[1:], key=lambda r: r["score"])
-    else:
-        winner = min(results, key=lambda r: r["score"])
-    base_metrics = results[0]
-
-    deltas = []
-    for c, b_st, w_st in zip(comps, base_state, winner["state"]):
-        dx = round(w_st[0] - b_st[0], 2)
-        dy = round(w_st[1] - b_st[1], 2)
-        drot = _fmt_angle(w_st[2] - b_st[2])
-        dist = math.hypot(dx, dy)
-        if dist >= 0.5 or drot != 0 or (eff_grid_mm is not None and (abs(w_st[0] - b_st[0]) > 1e-4 or abs(w_st[1] - b_st[1]) > 1e-4)):
-            deltas.append(
-                {
-                    "ref": c["ref"],
-                    "from": [round(b_st[0], 2), round(b_st[1], 2), _fmt_angle(b_st[2])],
-                    "to": [round(w_st[0], 2), round(w_st[1], 2), _fmt_angle(w_st[2])],
-                    "move_mm": round(dist, 2),
-                    "rot_delta_deg": drot,
-                }
-            )
-    deltas.sort(key=lambda d: -d["move_mm"])
-
+    comps, results, winner, base_metrics, deltas = _run_placement_benchmark(
+        problem, eff_mode, eff_seed, eff_grid_mm, args.no_legalize,
+    )
     elapsed = round(time.monotonic() - t0, 2)
-    locked_cnt = sum(1 for c in comps if c["locked"])
-    grid_tag = f" | grid={eff_grid_mm}mm" if eff_grid_mm is not None else ""
-    print(
-        f"Placement Benchmark ({pcb_path.name} | mode={eff_mode} | seed={eff_seed}{grid_tag} | "
-        f"comps={len(comps)}, locked={locked_cnt}, keepouts={len(problem.get('keepout_zones', []))}, "
-        f"groups={len(problem.get('proximity_groups', []))} | {elapsed}s)"
-    )
-    print(
-        f"{'Algorithm':<22} {'HPWL(mm)':>9} {'Cross':>7} {'Area(mm2)':>10} {'Overlaps':>8} "
-        f"{'OutViol':>7} {'KeepViol':>8} {'GrpViol':>7} {'Score':>10}"
-    )
-    print("-" * 97)
-    for r in results:
-        mark = " *WIN*" if r["algorithm"] == winner["algorithm"] else ""
-        print(
-            f"{r['algorithm']:<22} {r['hpwl_mm']:>9.1f} {r['crossings']:>7d} "
-            f"{r['bbox_area_mm2']:>10.1f} {r['overlaps']:>8d} {r['outline_violations']:>7d} "
-            f"{r['keepout_violations']:>8d} {r['group_violations']:>7d} {r['score']:>10.1f}{mark}"
-        )
-
-    hpwl_diff = base_metrics["hpwl_mm"] - winner["hpwl_mm"]
-    cross_diff = base_metrics["crossings"] - winner["crossings"]
-    print(f"\nWinner: {winner['algorithm']} (HPWL delta: {hpwl_diff:+.1f} mm, Crossings delta: {cross_diff:+d})")
-    if problem.get("unresolved_group_refs"):
-        print(f"[INFO] Unresolved proximity group ref(s): {', '.join(problem['unresolved_group_refs'])}")
-    if deltas:
-        print("Top suggested component moves/rotations (apply via Python generator or KiCad GUI + reverse ECO):")
-        for d in deltas[:10]:
-            print(f"  - {d['ref']}: {d['from']} -> {d['to']} (shift {d['move_mm']} mm, dRot {d['rot_delta_deg']} deg)")
+    _print_placement_benchmark(pcb_path, eff_mode, eff_seed, eff_grid_mm, problem, elapsed, comps, results, winner, base_metrics, deltas)
 
     wrote_pcb: str | None = None
     backup_pcb: str | None = None

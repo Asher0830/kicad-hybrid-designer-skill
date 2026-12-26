@@ -469,6 +469,54 @@ def ipc2221_width_mm(current_a: float, temp_rise_c: float, copper_oz: float, int
     return width_mil * 0.0254
 
 
+def _compute_power_metrics(current_a, temp_rise_c, copper_oz, preset):
+    w_pwr_ext = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=False)
+    w_pwr_int = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=True)
+    inner_oz = float(preset.get("inner_copper_oz") or copper_oz)
+    w_pwr_int_inner = ipc2221_width_mm(current_a, temp_rise_c, inner_oz, internal=True)
+    return w_pwr_ext, w_pwr_int, inner_oz, w_pwr_int_inner
+
+def _solve_trace_widths(mode, g_cpw, g_diff, eff_h, eff_t, eff_er, solder_mask_thickness_mm, solder_mask_er, z0_tgt, zdiff_tgt):
+    if mode == "cpwg":
+        se_eval = lambda w: cpwg_z0(w, g_cpw, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
+    elif mode == "microstrip":
+        se_eval = lambda w: microstrip_z0(w, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
+    else:
+        raise ValueError(f"mode must be 'microstrip' or 'cpwg', got {mode!r}")
+
+    diff_eval = lambda w: edge_coupled_zdiff(
+        w,
+        g_diff,
+        eff_h,
+        eff_t,
+        eff_er,
+        mode=mode,
+        coplanar_gap_mm=g_cpw,
+        t_sm_mm=solder_mask_thickness_mm,
+        er_sm=solder_mask_er,
+    )
+
+    w_se = solve_width_for_impedance(z0_tgt, se_eval, w_min=0.01, w_max=25.0)
+    w_diff = solve_width_for_impedance(zdiff_tgt, diff_eval, w_min=0.01, w_max=25.0)
+
+    if mode == "cpwg":
+        z0_actual, eeff_se = _cpwg_state(w_se, g_cpw, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
+    else:
+        z0_actual, eeff_se, _, _ = _microstrip_state(w_se, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
+
+    zdiff_actual, eeff_diff = _edge_coupled_state(
+        w_diff,
+        g_diff,
+        eff_h,
+        eff_t,
+        eff_er,
+        mode=mode,
+        coplanar_gap_mm=g_cpw,
+        t_sm_mm=solder_mask_thickness_mm,
+        er_sm=solder_mask_er,
+    )
+    return w_se, w_diff, z0_actual, zdiff_actual, eeff_se, eeff_diff
+
 def compute_impedance_summary(
     *,
     stackup: str = "jlc-4l-3313",
@@ -516,48 +564,10 @@ def compute_impedance_summary(
     if zdiff_tgt <= 0.0:
         raise ValueError(f"zdiff must be > 0, got {zdiff_ohm}")
 
-    w_pwr_ext = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=False)
-    w_pwr_int = ipc2221_width_mm(current_a, temp_rise_c, copper_oz, internal=True)
-    inner_oz = float(preset.get("inner_copper_oz") or copper_oz)
-    w_pwr_int_inner = ipc2221_width_mm(current_a, temp_rise_c, inner_oz, internal=True)
+    w_pwr_ext, w_pwr_int, inner_oz, w_pwr_int_inner = _compute_power_metrics(current_a, temp_rise_c, copper_oz, preset)
 
-    if mode == "cpwg":
-        se_eval = lambda w: cpwg_z0(w, g_cpw, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
-    elif mode == "microstrip":
-        se_eval = lambda w: microstrip_z0(w, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
-    else:
-        raise ValueError(f"mode must be 'microstrip' or 'cpwg', got {mode!r}")
-
-    diff_eval = lambda w: edge_coupled_zdiff(
-        w,
-        g_diff,
-        eff_h,
-        eff_t,
-        eff_er,
-        mode=mode,
-        coplanar_gap_mm=g_cpw,
-        t_sm_mm=solder_mask_thickness_mm,
-        er_sm=solder_mask_er,
-    )
-
-    w_se = solve_width_for_impedance(z0_tgt, se_eval, w_min=0.01, w_max=25.0)
-    w_diff = solve_width_for_impedance(zdiff_tgt, diff_eval, w_min=0.01, w_max=25.0)
-
-    if mode == "cpwg":
-        z0_actual, eeff_se = _cpwg_state(w_se, g_cpw, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
-    else:
-        z0_actual, eeff_se, _, _ = _microstrip_state(w_se, eff_h, eff_t, eff_er, t_sm_mm=solder_mask_thickness_mm, er_sm=solder_mask_er)
-
-    zdiff_actual, eeff_diff = _edge_coupled_state(
-        w_diff,
-        g_diff,
-        eff_h,
-        eff_t,
-        eff_er,
-        mode=mode,
-        coplanar_gap_mm=g_cpw,
-        t_sm_mm=solder_mask_thickness_mm,
-        er_sm=solder_mask_er,
+    w_se, w_diff, z0_actual, zdiff_actual, eeff_se, eeff_diff = _solve_trace_widths(
+        mode, g_cpw, g_diff, eff_h, eff_t, eff_er, solder_mask_thickness_mm, solder_mask_er, z0_tgt, zdiff_tgt,
     )
 
     return {
@@ -656,6 +666,45 @@ def _append_extra_diff_dru_rules(
         lines.extend([")", ""])
 
 
+def _append_usb_ethernet_rules(lines, dp, w_diff, g_diff, include_class_skew, eth_diff, eth_pairs):
+    lines.extend(
+        [
+            f'(rule "Computed USB {dp["target_ohm"]:g}-Ohm Differential Pair"',
+            "  (condition \"A.NetClass == 'USB_DIFF'\")",
+            f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
+            f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
+        ]
+    )
+    if include_class_skew:
+        lines.append("  (constraint skew (max 1.0mm))")
+    lines.extend([")", ""])
+    if eth_diff is not None:
+        w_eth = eth_diff["width_mm"]
+        g_eth = eth_diff["gap_mm"]
+        lines.extend(
+            [
+                '(rule "Computed Ethernet 100-Ohm Differential Pair"',
+                "  (condition \"A.NetClass == 'ETH_DIFF'\")",
+                f"  (constraint track_width (min {w_eth:.3f}mm) (opt {w_eth:.3f}mm))",
+                f"  (constraint diff_pair_gap (min {g_eth:.3f}mm) (opt {g_eth:.3f}mm))",
+                ")",
+                "",
+            ]
+        )
+        for base, sides in sorted((eth_pairs or {}).items()):
+            p_net = sides["P"].replace("'", "\\'")
+            n_net = sides["N"].replace("'", "\\'")
+            lines.extend(
+                [
+                    f'(rule "Computed Ethernet Pair {base} Skew"',
+                    f'  (condition "A.NetName == \'{p_net}\' || A.NetName == \'{n_net}\'")',
+                    "  (constraint skew (max 1.5mm))",
+                    ")",
+                    "",
+                ]
+            )
+
+
 def _build_dru_snippet(
     result: dict[str, Any],
     *,
@@ -702,42 +751,7 @@ def _build_dru_snippet(
     lines.extend([")", ""])
 
     if include_usb_eth:
-        lines.extend(
-            [
-                f'(rule "Computed USB {dp["target_ohm"]:g}-Ohm Differential Pair"',
-                "  (condition \"A.NetClass == 'USB_DIFF'\")",
-                f"  (constraint track_width (min {w_diff:.3f}mm) (opt {w_diff:.3f}mm))",
-                f"  (constraint diff_pair_gap (min {g_diff:.3f}mm) (opt {g_diff:.3f}mm))",
-            ]
-        )
-        if include_class_skew:
-            lines.append("  (constraint skew (max 1.0mm))")
-        lines.extend([")", ""])
-        if eth_diff is not None:
-            w_eth = eth_diff["width_mm"]
-            g_eth = eth_diff["gap_mm"]
-            lines.extend(
-                [
-                    '(rule "Computed Ethernet 100-Ohm Differential Pair"',
-                    "  (condition \"A.NetClass == 'ETH_DIFF'\")",
-                    f"  (constraint track_width (min {w_eth:.3f}mm) (opt {w_eth:.3f}mm))",
-                    f"  (constraint diff_pair_gap (min {g_eth:.3f}mm) (opt {g_eth:.3f}mm))",
-                    ")",
-                    "",
-                ]
-            )
-            for base, sides in sorted((eth_pairs or {}).items()):
-                p_net = sides["P"].replace("'", "\\'")
-                n_net = sides["N"].replace("'", "\\'")
-                lines.extend(
-                    [
-                        f'(rule "Computed Ethernet Pair {base} Skew"',
-                        f'  (condition "A.NetName == \'{p_net}\' || A.NetName == \'{n_net}\'")',
-                        "  (constraint skew (max 1.5mm))",
-                        ")",
-                        "",
-                    ]
-                )
+        _append_usb_ethernet_rules(lines, dp, w_diff, g_diff, include_class_skew, eth_diff, eth_pairs)
 
     _append_extra_diff_dru_rules(
         lines,
@@ -999,6 +1013,58 @@ def _resolve_fab_defaults(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fab_netclass_settings(is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr):
+    # Lock .kicad_pro NetClass baseline clearance to the fab floor so KiCad 10
+    # max(DRU, PRO) never overrides fine-pitch (priority 10) fanout exceptions in .kicad_dru.
+    netclass_settings: dict[str, dict[str, float]] = {
+        "DEFAULT": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
+        "LOGIC": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
+        "POWER": {
+            "track_width": round(max(pwr["external_width_mm"], 1.8 if is_diy else 0.35), 4),
+            "clearance": base_clearance,
+        },
+        "RF_50": {"track_width": se["width_mm"], "clearance": base_clearance},
+        "DIFF_PAIR": {
+            "track_width": dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": dp["width_mm"],
+            "diff_pair_gap": dp["gap_mm"],
+        },
+        "USB_DIFF": {
+            "track_width": dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": dp["width_mm"],
+            "diff_pair_gap": dp["gap_mm"],
+        },
+        "ETH_DIFF": {
+            "track_width": eth_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": eth_dp["width_mm"],
+            "diff_pair_gap": eth_dp["gap_mm"],
+        },
+        "TMDS_DIFF": {
+            "track_width": eth_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": eth_dp["width_mm"],
+            "diff_pair_gap": eth_dp["gap_mm"],
+        },
+        "LVDS": {
+            "track_width": eth_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": eth_dp["width_mm"],
+            "diff_pair_gap": eth_dp["gap_mm"],
+        },
+        "CAN_DIFF": {
+            "track_width": can_dp["width_mm"],
+            "clearance": base_clearance,
+            "diff_pair_width": can_dp["width_mm"],
+            "diff_pair_gap": can_dp["gap_mm"],
+        },
+        "HS_CLK": {"track_width": se["width_mm"], "clearance": base_clearance},
+        "SPI": {"track_width": se["width_mm"], "clearance": base_clearance},
+    }
+    return netclass_settings
+
 def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     """Compute stackup impedance, NetClass settings, and merged .kicad_dru rules from a design.json contract."""
     cfg = _resolve_fab_defaults(contract)
@@ -1056,55 +1122,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     can_dp = {**can_dp_raw, "width_mm": can_w}
     pwr = summary["ipc2221_power"]
 
-    # Lock .kicad_pro NetClass baseline clearance to the fab floor so KiCad 10
-    # max(DRU, PRO) never overrides fine-pitch (priority 10) fanout exceptions in .kicad_dru.
-    netclass_settings: dict[str, dict[str, float]] = {
-        "DEFAULT": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
-        "LOGIC": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
-        "POWER": {
-            "track_width": round(max(pwr["external_width_mm"], 1.8 if is_diy else 0.35), 4),
-            "clearance": base_clearance,
-        },
-        "RF_50": {"track_width": se["width_mm"], "clearance": base_clearance},
-        "DIFF_PAIR": {
-            "track_width": dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": dp["width_mm"],
-            "diff_pair_gap": dp["gap_mm"],
-        },
-        "USB_DIFF": {
-            "track_width": dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": dp["width_mm"],
-            "diff_pair_gap": dp["gap_mm"],
-        },
-        "ETH_DIFF": {
-            "track_width": eth_dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": eth_dp["width_mm"],
-            "diff_pair_gap": eth_dp["gap_mm"],
-        },
-        "TMDS_DIFF": {
-            "track_width": eth_dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": eth_dp["width_mm"],
-            "diff_pair_gap": eth_dp["gap_mm"],
-        },
-        "LVDS": {
-            "track_width": eth_dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": eth_dp["width_mm"],
-            "diff_pair_gap": eth_dp["gap_mm"],
-        },
-        "CAN_DIFF": {
-            "track_width": can_dp["width_mm"],
-            "clearance": base_clearance,
-            "diff_pair_width": can_dp["width_mm"],
-            "diff_pair_gap": can_dp["gap_mm"],
-        },
-        "HS_CLK": {"track_width": se["width_mm"], "clearance": base_clearance},
-        "SPI": {"track_width": se["width_mm"], "clearance": base_clearance},
-    }
+    netclass_settings = _fab_netclass_settings(is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr)
 
     netclasses_map = contract.get("netclasses") or {}
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)
@@ -1165,96 +1183,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Calculate microstrip/CBCPWG/differential widths (with solder mask) and IPC-2221 power trace widths."
-    )
-    parser.add_argument("--contract", help="Optional design.json hardware contract (reads 'fab' and 'board' sections)")
-    parser.add_argument("--stackup", choices=sorted(get_available_stackups().keys()), default=None, help="Predefined or custom JSON stackup")
-    parser.add_argument("--er", type=float, help="Override substrate Er")
-    parser.add_argument("--h-mm", type=float, help="Override dielectric height to reference plane (mm)")
-    parser.add_argument("--t-mm", type=float, help="Override copper thickness (mm)")
-    parser.add_argument(
-        "--mode",
-        choices=["microstrip", "cpwg"],
-        default=None,
-        help="Transmission line geometry (microstrip or conductor-backed coplanar waveguide)",
-    )
-    parser.add_argument("--coplanar-gap-mm", type=float, default=None, help="Coplanar ground-to-trace gap G (mm) in cpwg mode")
-    parser.add_argument(
-        "--solder-mask-thickness-mm",
-        type=float,
-        default=None,
-        help="Conformal solder mask thickness over trace/gap (mm); 0.0 = uncoated",
-    )
-    parser.add_argument("--solder-mask-er", type=float, default=None, help="Solder mask relative permittivity Er")
-    parser.add_argument("--z0", type=float, default=None, help="Target single-ended impedance (ohms)")
-    parser.add_argument("--zdiff", type=float, default=None, help="Target differential impedance (ohms)")
-    parser.add_argument("--gap-mm", type=float, default=None, help="Differential pair edge-to-edge gap (mm)")
-    parser.add_argument("--current-a", type=float, default=None, help="Power rail current for IPC-2221 width (A)")
-    parser.add_argument("--temp-rise-c", type=float, default=None, help="Allowed temperature rise (deg C)")
-    parser.add_argument("--copper-oz", type=float, default=None, help="Copper weight (oz)")
-    parser.add_argument("--emit-dru", help="Optional path to emit a KiCad custom DRC (.kicad_dru) file")
-    parser.add_argument("--merge-dru", help="Optional base .kicad_dru template to merge with computed rules")
-    parser.add_argument("--emit-pro", help="Optional .kicad_pro file to update/create with computed NetClass widths")
-    parser.add_argument("--json", action="store_true", help="Output JSON")
-    args = parser.parse_args()
-
-    contract_data: dict[str, Any] = {}
-    fab_defaults: dict[str, Any] | None = None
-    if args.contract:
-        cpath = Path(args.contract)
-        if not cpath.is_file():
-            print(f"[FAIL] Contract file not found: {cpath}")
-            return 1
-        try:
-            contract_data = json.loads(cpath.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"[FAIL] Invalid contract JSON '{cpath}': {exc}")
-            return 1
-        if not isinstance(contract_data, dict):
-            print(f"[FAIL] Contract JSON root must be an object: {cpath}")
-            return 1
-        fab_defaults = _resolve_fab_defaults(contract_data)
-
-    stackup = args.stackup or (fab_defaults["stackup"] if fab_defaults else "jlc-4l-3313")
-    mode = args.mode or (fab_defaults["mode"] if fab_defaults else "microstrip")
-    coplanar_gap = args.coplanar_gap_mm if args.coplanar_gap_mm is not None else (fab_defaults["coplanar_gap_mm"] if fab_defaults else 0.2)
-    t_sm = (
-        args.solder_mask_thickness_mm
-        if args.solder_mask_thickness_mm is not None
-        else (fab_defaults["solder_mask_thickness_mm"] if fab_defaults else 0.025)
-    )
-    er_sm = args.solder_mask_er if args.solder_mask_er is not None else (fab_defaults["solder_mask_er"] if fab_defaults else 3.5)
-    z0_tgt = args.z0 if args.z0 is not None else (fab_defaults["z0_ohm"] if fab_defaults else 50.0)
-    zdiff_tgt = args.zdiff if args.zdiff is not None else (fab_defaults["zdiff_ohm"] if fab_defaults else 90.0)
-    gap_mm = args.gap_mm if args.gap_mm is not None else (fab_defaults["gap_mm"] if fab_defaults else 0.15)
-    current_a = args.current_a if args.current_a is not None else (fab_defaults["current_a"] if fab_defaults else 3.0)
-    temp_rise_c = args.temp_rise_c if args.temp_rise_c is not None else (fab_defaults["temp_rise_c"] if fab_defaults else 20.0)
-    copper_oz = args.copper_oz if args.copper_oz is not None else (fab_defaults["copper_oz"] if fab_defaults else 1.0)
-
-    try:
-        result = compute_impedance_summary(
-            stackup=stackup,
-            er=args.er,
-            h_mm=args.h_mm,
-            t_mm=args.t_mm,
-            mode=mode,
-            coplanar_gap_mm=coplanar_gap,
-            solder_mask_thickness_mm=t_sm,
-            solder_mask_er=er_sm,
-            z0_ohm=z0_tgt,
-            zdiff_ohm=zdiff_tgt,
-            gap_mm=gap_mm,
-            current_a=current_a,
-            temp_rise_c=temp_rise_c,
-            copper_oz=copper_oz,
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    fab_rules = compute_fab_rules(contract_data) if contract_data else None
-
+def _emit_rule_files(args, result, fab_rules):
     if args.emit_dru:
         dru_text = _build_dru_snippet(result)
         base_dru_text: str | None = None
@@ -1320,6 +1249,104 @@ def main() -> int:
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             print(f"[FAIL] Failed to write .kicad_pro '{pro_path}': {exc}")
             return 1
+    return 0
+
+def _impedance_parser():
+    parser = argparse.ArgumentParser(
+        description="Calculate microstrip/CBCPWG/differential widths (with solder mask) and IPC-2221 power trace widths."
+    )
+    parser.add_argument("--contract", help="Optional design.json hardware contract (reads 'fab' and 'board' sections)")
+    parser.add_argument("--stackup", choices=sorted(get_available_stackups().keys()), default=None, help="Predefined or custom JSON stackup")
+    parser.add_argument("--er", type=float, help="Override substrate Er")
+    parser.add_argument("--h-mm", type=float, help="Override dielectric height to reference plane (mm)")
+    parser.add_argument("--t-mm", type=float, help="Override copper thickness (mm)")
+    parser.add_argument(
+        "--mode",
+        choices=["microstrip", "cpwg"],
+        default=None,
+        help="Transmission line geometry (microstrip or conductor-backed coplanar waveguide)",
+    )
+    parser.add_argument("--coplanar-gap-mm", type=float, default=None, help="Coplanar ground-to-trace gap G (mm) in cpwg mode")
+    parser.add_argument(
+        "--solder-mask-thickness-mm",
+        type=float,
+        default=None,
+        help="Conformal solder mask thickness over trace/gap (mm); 0.0 = uncoated",
+    )
+    parser.add_argument("--solder-mask-er", type=float, default=None, help="Solder mask relative permittivity Er")
+    parser.add_argument("--z0", type=float, default=None, help="Target single-ended impedance (ohms)")
+    parser.add_argument("--zdiff", type=float, default=None, help="Target differential impedance (ohms)")
+    parser.add_argument("--gap-mm", type=float, default=None, help="Differential pair edge-to-edge gap (mm)")
+    parser.add_argument("--current-a", type=float, default=None, help="Power rail current for IPC-2221 width (A)")
+    parser.add_argument("--temp-rise-c", type=float, default=None, help="Allowed temperature rise (deg C)")
+    parser.add_argument("--copper-oz", type=float, default=None, help="Copper weight (oz)")
+    parser.add_argument("--emit-dru", help="Optional path to emit a KiCad custom DRC (.kicad_dru) file")
+    parser.add_argument("--merge-dru", help="Optional base .kicad_dru template to merge with computed rules")
+    parser.add_argument("--emit-pro", help="Optional .kicad_pro file to update/create with computed NetClass widths")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    return parser
+
+def main() -> int:
+    parser = _impedance_parser()
+    args = parser.parse_args()
+
+    contract_data: dict[str, Any] = {}
+    fab_defaults: dict[str, Any] | None = None
+    if args.contract:
+        cpath = Path(args.contract)
+        if not cpath.is_file():
+            print(f"[FAIL] Contract file not found: {cpath}")
+            return 1
+        try:
+            contract_data = json.loads(cpath.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[FAIL] Invalid contract JSON '{cpath}': {exc}")
+            return 1
+        if not isinstance(contract_data, dict):
+            print(f"[FAIL] Contract JSON root must be an object: {cpath}")
+            return 1
+        fab_defaults = _resolve_fab_defaults(contract_data)
+
+    stackup = args.stackup or (fab_defaults["stackup"] if fab_defaults else "jlc-4l-3313")
+    mode = args.mode or (fab_defaults["mode"] if fab_defaults else "microstrip")
+    coplanar_gap = args.coplanar_gap_mm if args.coplanar_gap_mm is not None else (fab_defaults["coplanar_gap_mm"] if fab_defaults else 0.2)
+    t_sm = (
+        args.solder_mask_thickness_mm
+        if args.solder_mask_thickness_mm is not None
+        else (fab_defaults["solder_mask_thickness_mm"] if fab_defaults else 0.025)
+    )
+    er_sm = args.solder_mask_er if args.solder_mask_er is not None else (fab_defaults["solder_mask_er"] if fab_defaults else 3.5)
+    z0_tgt = args.z0 if args.z0 is not None else (fab_defaults["z0_ohm"] if fab_defaults else 50.0)
+    zdiff_tgt = args.zdiff if args.zdiff is not None else (fab_defaults["zdiff_ohm"] if fab_defaults else 90.0)
+    gap_mm = args.gap_mm if args.gap_mm is not None else (fab_defaults["gap_mm"] if fab_defaults else 0.15)
+    current_a = args.current_a if args.current_a is not None else (fab_defaults["current_a"] if fab_defaults else 3.0)
+    temp_rise_c = args.temp_rise_c if args.temp_rise_c is not None else (fab_defaults["temp_rise_c"] if fab_defaults else 20.0)
+    copper_oz = args.copper_oz if args.copper_oz is not None else (fab_defaults["copper_oz"] if fab_defaults else 1.0)
+
+    try:
+        result = compute_impedance_summary(
+            stackup=stackup,
+            er=args.er,
+            h_mm=args.h_mm,
+            t_mm=args.t_mm,
+            mode=mode,
+            coplanar_gap_mm=coplanar_gap,
+            solder_mask_thickness_mm=t_sm,
+            solder_mask_er=er_sm,
+            z0_ohm=z0_tgt,
+            zdiff_ohm=zdiff_tgt,
+            gap_mm=gap_mm,
+            current_a=current_a,
+            temp_rise_c=temp_rise_c,
+            copper_oz=copper_oz,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    fab_rules = compute_fab_rules(contract_data) if contract_data else None
+
+    if _emit_rule_files(args, result, fab_rules):
+        return 1
 
     if args.json:
         print(json.dumps(result, indent=2))
