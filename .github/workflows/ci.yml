@@ -99,7 +99,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      security-events: write
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -111,3 +110,12 @@ jobs:
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
+        with:
+          upload: never
+          output: codeql-results
+      - name: Preserve CodeQL results
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-results
+          path: codeql-results/*.sarif
+          if-no-files-found: error
