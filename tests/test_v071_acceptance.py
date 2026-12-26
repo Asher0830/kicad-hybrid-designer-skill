@@ -22,12 +22,26 @@ class TestAcceptance(unittest.TestCase):
                 self.assertEqual(rep["summary"]["error_count"], int(code == 404))
 
     def test_equal_length_with_asymmetric_vias(self):
-        segs = [dict(net="TX_P", start=(0, 0), end=(10, 0), layer="F.Cu", width=0.2),
-                dict(net="TX_N", start=(0, 1), end=(11.6, 1), layer="F.Cu", width=0.2)]
-        vias = [dict(net="TX_P", at=(10, 0), layers=["F.Cu", "B.Cu"])]
-        metrics, issues = audit_si_emc.analyze_diff_pair_skews(segs, vias=vias)
+        try:
+            from tests.test_si002_ac_coupling import _make_fp, _seg
+        except ModuleNotFoundError:
+            from test_si002_ac_coupling import _make_fp, _seg
+
+        footprints = [
+            _make_fp("U1", "TX", [("1", 0, 0, "TX_P"), ("2", 0, 2, "TX_N")]),
+            _make_fp("C1", "100nF", [("1", 10, 0, "TX_P"), ("2", 11, 0, "TX_AC_P")]),
+            _make_fp("C2", "100nF", [("1", 10, 2, "TX_N"), ("2", 11, 2, "TX_AC_N")]),
+            _make_fp("J1", "RX", [("1", 21, 0, "TX_AC_P"), ("2", 24.2, 2, "TX_AC_N")]),
+        ]
+        segs = [
+            _seg("TX_P", 0, 0, 3, 0), _seg("TX_P", 3, 0, 7, 0, "B.Cu"),
+            _seg("TX_P", 7, 0, 10, 0), _seg("TX_N", 0, 2, 10, 2),
+            _seg("TX_AC_P", 11, 0, 21, 0), _seg("TX_AC_N", 11, 2, 24.2, 2),
+        ]
+        vias = [dict(net="TX_P", at=(x, 0), layers=["F.Cu", "B.Cu"]) for x in (3, 7)]
+        metrics, issues = audit_si_emc.analyze_diff_pair_skews(segs, vias=vias, footprints=footprints)
         self.assertEqual(issues[0]["skew_mm"], 0)
-        self.assertEqual(issues[0]["via_diff"], 1)
+        self.assertEqual(issues[0]["via_diff"], 2)
         self.assertFalse(metrics[0]["within_limit"])
 
     def test_skip_cli_does_not_probe_kicad(self):

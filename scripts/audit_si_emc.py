@@ -87,7 +87,7 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "category": "diff_pair_skew_warnings",
         "severity": "error",
         "basis": "USB 2.0 (1.0 mm) / IEEE 802.3 (1.5 mm) / generic diff pair (0.5 mm) intra-pair skew budget",
-        "description": "Differential pair length exceeds NetClass skew budget or via counts differ",
+        "description": "Differential pair length exceeds NetClass skew budget or series-coupled via counts differ",
     },
     "SI-003": {
         "category": "missing_return_vias",
@@ -1357,7 +1357,7 @@ def analyze_diff_pair_skews(
             "via_diff": abs(vias_p - vias_n),
             "segments_by_net": {**segs_p, **segs_n},
             "series_elements": series_elems,
-            "within_limit": skew <= limit and vias_p == vias_n,
+            "within_limit": skew <= limit and (not series_elems or vias_p == vias_n),
         }
         all_metrics.append(metric)
         if not metric["within_limit"]:
