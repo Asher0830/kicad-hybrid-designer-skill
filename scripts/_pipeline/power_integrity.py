@@ -26,7 +26,17 @@ DEFAULT_MAX_NECKDOWN_LEN_MM = 3.0
 COPPER_RHO_20C_OHM_MM = 1.68e-5
 COPPER_TEMP_COEFF = 0.00393
 
-_PWR_KEYWORDS = ("12V", "24V", "5V", "3V3", "3.3V", "VCC", "VDD", "VM", "VIN", "VBUS", "VBAT", "VSYS")
+_POWER_NETCLASSES = frozenset({"POWER"})
+_PWR_NON_RAIL_RE = re.compile(
+    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK)(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+_PWR_DIFF_SENSE_RE = re.compile(r"^V(?:IN|OUT|REF|SENSE)[+-]$", re.IGNORECASE)
+_PWR_VOLT_RE = re.compile(r"(?<![A-Z0-9])[+-]?\d+(?:\.\d+)?V\d*[A-Z]?(?![A-Z0-9])", re.IGNORECASE)
+_PWR_KW_RE = re.compile(
+    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBAT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
+    re.IGNORECASE,
+)
 _PWR_RAIL_RE = re.compile(r"^\+?\d+V\d+$", re.IGNORECASE)
 _IN_LAYER_RE = re.compile(r"^In(\d+)\.Cu$", re.IGNORECASE)
 _ACTIVE_OR_PWR_REF_RE = re.compile(r"^(?:U|IC|MOD|J|Q|L|D|F)(?:\d+|_|$)", re.IGNORECASE)
@@ -191,6 +201,22 @@ def _resolve_net_classes(
     return classes
 
 
+def _has_relevant_pro_classes(
+    pro_netclasses: dict[str, set[str]] | None,
+    pro_patterns: list[tuple[str, str]] | None,
+    target_classes: frozenset[str],
+) -> bool:
+    if pro_netclasses:
+        for classes in pro_netclasses.values():
+            if any(c.upper() in target_classes for c in classes):
+                return True
+    if pro_patterns:
+        for _, nc in pro_patterns:
+            if nc.upper() in target_classes:
+                return True
+    return False
+
+
 def is_power_audit_net(
     net_name: str,
     *,
@@ -200,13 +226,15 @@ def is_power_audit_net(
     """Return True if net is a power rail or ground trunk for PI-001 auditing."""
     if not net_name:
         return False
-    if pro_netclasses or pro_patterns:
+    if _has_relevant_pro_classes(pro_netclasses, pro_patterns, _POWER_NETCLASSES):
         classes = _resolve_net_classes(net_name, pro_netclasses, pro_patterns)
-        return any(c.upper() == "POWER" for c in classes)
+        return any(c.upper() in _POWER_NETCLASSES for c in classes)
     if is_gnd_name(net_name):
         return True
-    upper = net_name.upper()
-    return any(k in upper for k in _PWR_KEYWORDS) or bool(_PWR_RAIL_RE.match(net_name))
+    leaf = net_name.rsplit("/", 1)[-1].strip()
+    if not leaf or _PWR_DIFF_SENSE_RE.match(leaf) or _PWR_NON_RAIL_RE.search(leaf):
+        return False
+    return bool(_PWR_VOLT_RE.search(leaf) or _PWR_KW_RE.search(leaf) or _PWR_RAIL_RE.match(leaf))
 
 
 def _lookup_stackup_inner_oz(stackup_name: str | None) -> float | None:
@@ -1578,9 +1606,10 @@ def check_power_copper_necking(
                 pads_by_net[p["net"]].append((ref, p))
 
     copper_nets = sorted(set(segs_net_ly) | set(arcs_net_ly) | set(zones_by_net) | set(vias_by_net))
+    explicit_rails = set((eff_params.get("rail_currents_a") or {}).keys())
     pwr_nets = [
         n for n in copper_nets
-        if is_power_audit_net(n, pro_netclasses=pro_netclasses, pro_patterns=pro_patterns)
+        if n in explicit_rails or is_power_audit_net(n, pro_netclasses=pro_netclasses, pro_patterns=pro_patterns)
     ]
 
     all_findings: list[dict[str, Any]] = []

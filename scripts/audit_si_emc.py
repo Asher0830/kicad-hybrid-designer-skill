@@ -175,14 +175,45 @@ _CAP_UNIT_SCALE_UF = {
 }
 
 
+_PWR_NON_RAIL_RE = re.compile(
+    r"(?<![A-Z0-9])(?:PG|PGOOD|EN|ENABLE|CTRL|CONTROL|DET|SENSE|MON|FAULT|FLAG|STAT|GOOD|OK)(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+_PWR_DIFF_SENSE_RE = re.compile(r"^V(?:IN|OUT|REF|SENSE)[+-]$", re.IGNORECASE)
+_PWR_VOLT_RE = re.compile(r"(?<![A-Z0-9])[+-]?\d+(?:\.\d+)?V\d*[A-Z]?(?![A-Z0-9])", re.IGNORECASE)
+_PWR_KW_RE = re.compile(
+    r"(?<![A-Z0-9])(?:(?:A|D|P|IO)?V(?:CC|DD|SS|EE)[A-Z0-9]*|VAA[A-Z0-9]*|VCORE|VBUS|VBAT|VSYS|VIN|VM|VREG|VPP)(?![A-Z0-9+-])",
+    re.IGNORECASE,
+)
+_HS_NON_SIGNAL_RE = re.compile(
+    r"(?<![A-Z0-9])(?:PWR|POWER|BIAS|CTRL|CONTROL|PG|SHDN|LED|STAT)(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+_HS_LEAF_RE = re.compile(
+    r"(?<![A-Z0-9])(?:"
+    r"S?CLK|MCLK|PCLK|BCLK|XCLK|REFCLK|SYSCLK|CLK(?:IN|OUT|[0-9]*)"
+    r"|Q?SPI\d*|MOSI\d*|MISO\d*|SCK\d*"
+    r"|USB\d*|D[+-]|DP\d*|DM\d*"
+    r"|ETH\d*|RGMII\d*|RMII\d*|MDI\d*"
+    r"|TMDS\d*|HDMI\d*|LVDS\d*|MIPI\d*|CAN\d*"
+    r"|TXD?\d*|RXD?\d*|RF\d*|ANT\d*"
+    r")(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+
+
 def is_pwr_name(name: str) -> bool:
-    u = name.upper()
-    return any(k in u for k in PWR_KEYWORDS)
+    leaf = name.rsplit("/", 1)[-1].strip()
+    if not leaf or _PWR_DIFF_SENSE_RE.match(leaf) or _PWR_NON_RAIL_RE.search(leaf):
+        return False
+    return bool(_PWR_VOLT_RE.search(leaf) or _PWR_KW_RE.search(leaf))
 
 
 def is_high_speed_name(name: str) -> bool:
-    u = name.upper()
-    return any(k in u for k in HS_KEYWORDS)
+    leaf = name.rsplit("/", 1)[-1].strip()
+    if not leaf or _HS_NON_SIGNAL_RE.search(leaf):
+        return False
+    return bool(_HS_LEAF_RE.search(leaf))
 
 
 def _extract_net_from_sub(node: list, nets: dict[int, str]) -> str:
@@ -684,7 +715,7 @@ def _is_hs_90deg_net(
 ) -> bool:
     if is_gnd_name(net_name) or is_pwr_name(net_name):
         return False
-    if pro_netclasses or pro_patterns:
+    if _has_relevant_pro_classes(pro_netclasses, pro_patterns, HS_90DEG_NETCLASSES):
         classes = _resolve_net_classes(net_name, pro_netclasses, pro_patterns)
         return any(c.upper() in HS_90DEG_NETCLASSES for c in classes)
     return is_high_speed_name(net_name)
@@ -753,7 +784,7 @@ def check_acute_bends(
         hs_90_enabled = _is_hs_90deg_net(net_name, pro_netclasses, pro_patterns)
         for pt, vecs in adj.items():
             n_vecs = len(vecs)
-            if n_vecs < 2:
+            if n_vecs != 2:
                 continue
             for idx_a in range(n_vecs):
                 for idx_b in range(idx_a + 1, n_vecs):
@@ -764,9 +795,9 @@ def check_acute_bends(
                         continue
                     cos_ang = max(-1.0, min(1.0, (ax * bx + ay * by) / (na * nb)))
                     angle_deg = math.degrees(math.acos(cos_ang))
-                    if angle_deg < 85.0:
+                    if 1.0 <= angle_deg < 85.0:
                         sev = "error"
-                    elif n_vecs == 2 and angle_deg <= 92.0 and hs_90_enabled:
+                    elif angle_deg <= 92.0 and hs_90_enabled:
                         sev = "warning"
                     else:
                         continue
@@ -839,6 +870,22 @@ def load_netclass_map(
     return dict(assignments), patterns
 
 
+def _has_relevant_pro_classes(
+    pro_netclasses: dict[str, set[str]] | None,
+    pro_patterns: list[tuple[str, str]] | None,
+    target_classes: frozenset[str] | set[str],
+) -> bool:
+    if pro_netclasses:
+        for classes in pro_netclasses.values():
+            if any(c.upper() in target_classes for c in classes):
+                return True
+    if pro_patterns:
+        for _, nc in pro_patterns:
+            if nc.upper() in target_classes:
+                return True
+    return False
+
+
 def _resolve_net_classes(
     net_name: str,
     pro_netclasses: dict[str, set[str]] | None = None,
@@ -871,36 +918,49 @@ def _is_non_diff_base(base: str, explicit_sep: bool) -> bool:
     return False
 
 
+def _extract_diff_pairs_collect(
+    net_names: Iterable[str],
+) -> tuple[dict[str, dict[str, str]], dict[str, bool], dict[str, dict[str, str]]]:
+    candidates: dict[str, dict[str, str]] = defaultdict(dict)
+    has_sep: dict[str, bool] = {}
+    can_candidates: dict[str, dict[str, str]] = defaultdict(dict)
+    for name in sorted(net_names):
+        if not name:
+            continue
+        m_dp = re.match(r"^(.*?)(?:(_)(DP|DN|DM)|(/|^)(DP|DM))$", name, re.IGNORECASE)
+        if m_dp:
+            if m_dp.group(2):
+                tok = m_dp.group(3).upper()
+                prefix = m_dp.group(1)
+                base = f"{prefix}_D" if prefix else "D"
+            else:
+                tok = m_dp.group(5).upper()
+                base = f"{m_dp.group(1)}{m_dp.group(4)}D"
+            candidates[base]["P" if tok == "DP" else "N"] = name
+            has_sep[base] = True
+            continue
+        m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
+        if m and m.group(1):
+            base = m.group(1)
+            pol = (m.group(3) or m.group(4) or m.group(5)).upper()
+            candidates[base]["P" if pol in ("P", "+") else "N"] = name
+            has_sep[base] = has_sep.get(base, False) or bool(m.group(2) or m.group(4))
+            continue
+        mc = re.match(r"^(.*?)(?:(_)(H|L)|(H|L))$", name, re.IGNORECASE)
+        if mc and mc.group(1) and (mc.group(2) or "CAN" in mc.group(1).upper()):
+            pol = (mc.group(3) or mc.group(4)).upper()
+            can_candidates[mc.group(1)]["P" if pol == "H" else "N"] = name
+    return candidates, has_sep, can_candidates
+
+
 def extract_diff_pairs(
     net_names: Iterable[str],
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Identify differential pairs by P/N, +/-, or CAN_DIFF H/L suffix, optionally filtered by .kicad_pro NetClasses."""
-    candidates: dict[str, dict[str, str]] = defaultdict(dict)
-    has_sep: dict[str, bool] = {}
-    can_candidates: dict[str, dict[str, str]] = defaultdict(dict)
-    for name in net_names:
-        if not name:
-            continue
-        m = re.match(r"^(.*?)(?:(_)(P|N)|([+-])|(P|N))$", name, re.IGNORECASE)
-        if m:
-            base = m.group(1)
-            if base:
-                explicit_sep = bool(m.group(2) or m.group(4))
-                pol = (m.group(3) or m.group(4) or m.group(5)).upper()
-                pol_norm = "P" if pol in ("P", "+") else "N"
-                candidates[base][pol_norm] = name
-                has_sep[base] = has_sep.get(base, False) or explicit_sep
-                continue
-        mc = re.match(r"^(.*?)(?:(_)(H|L)|(H|L))$", name, re.IGNORECASE)
-        if mc and mc.group(1):
-            c_base = mc.group(1)
-            if mc.group(2) or "CAN" in c_base.upper():
-                pol = (mc.group(3) or mc.group(4)).upper()
-                can_candidates[c_base]["P" if pol == "H" else "N"] = name
-
-    has_pro = bool(pro_netclasses or pro_patterns)
+    """Identify differential pairs by P/N, DP/DM, +/-, or CAN_DIFF H/L suffix, optionally filtered by .kicad_pro NetClasses."""
+    candidates, has_sep, can_candidates = _extract_diff_pairs_collect(net_names)
+    has_pro = _has_relevant_pro_classes(pro_netclasses, pro_patterns, DIFF_PAIR_NETCLASSES)
     pairs: dict[str, dict[str, str]] = {}
     for base, sides in candidates.items():
         if "P" not in sides or "N" not in sides:
@@ -943,16 +1003,18 @@ def _resolve_diff_skew_limit_mm(
         if nc_name in upper_classes:
             return DIFF_SKEW_DEFAULT_BY_NETCLASS[nc_name]
     up_base = base.upper()
-    if up_base.startswith("TMDS"):
-        return DIFF_SKEW_DEFAULT_BY_NETCLASS["TMDS_DIFF"]
-    if up_base.startswith("LVDS"):
-        return DIFF_SKEW_DEFAULT_BY_NETCLASS["LVDS"]
-    if up_base.startswith("ETH") or "RGMII" in up_base or "MDI" in up_base:
-        return DIFF_SKEW_DEFAULT_BY_NETCLASS["ETH_DIFF"]
-    if up_base.startswith("USB"):
-        return DIFF_SKEW_DEFAULT_BY_NETCLASS["USB_DIFF"]
-    if up_base.startswith("CAN"):
-        return DIFF_SKEW_DEFAULT_BY_NETCLASS["CAN_DIFF"]
+    leaf_base = base.rsplit("/", 1)[-1].upper()
+    for b in (leaf_base, up_base):
+        if b.startswith("TMDS"):
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS["TMDS_DIFF"]
+        if b.startswith("LVDS"):
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS["LVDS"]
+        if b.startswith("ETH") or "RGMII" in b or "MDI" in b:
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS["ETH_DIFF"]
+        if b.startswith("USB"):
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS["USB_DIFF"]
+        if b.startswith("CAN"):
+            return DIFF_SKEW_DEFAULT_BY_NETCLASS["CAN_DIFF"]
     return DIFF_SKEW_DEFAULT_BY_NETCLASS["DIFF_PAIR"]
 
 
@@ -1161,10 +1223,66 @@ def _is_power_or_gnd_net(
     return any(tok in upper for tok in ("+3V3", "+1V8", "+1V2", "+1V0", "+5V", "+12V", "+24V"))
 
 
+_DIFF_SUFFIX_RE = re.compile(
+    r"^(.*?)(?:(_)(DP|DN|DM|P|N|H|L)|(/|^)(DP|DN|DM)|([+-])|(P|N))$",
+    re.IGNORECASE,
+)
+_DIFF_MID_PN_RE = re.compile(r"_(?:P|N)_", re.IGNORECASE)
+
+
+def _build_pair_mate_map(pairs: dict[str, dict[str, str]]) -> dict[str, str]:
+    mates: dict[str, str] = {}
+    for sides in pairs.values():
+        p_net, n_net = sides["P"], sides["N"]
+        mates[p_net] = n_net
+        mates[n_net] = p_net
+    return mates
+
+
+def _diff_base_and_pol(name: str) -> tuple[str, str] | None:
+    m = _DIFF_SUFFIX_RE.match(name)
+    if not m:
+        return None
+    if m.group(2):
+        tok = m.group(3).upper()
+        base = m.group(1) or ("D" if tok in ("DP", "DN", "DM") else "")
+        pol = "P" if tok in ("DP", "P", "H") else "N"
+    elif m.group(5):
+        base = f"{m.group(1)}{m.group(4)}D"
+        pol = "P" if m.group(5).upper() == "DP" else "N"
+    else:
+        tok = (m.group(6) or m.group(7)).upper()
+        base = m.group(1)
+        pol = "P" if tok in ("+", "P") else "N"
+    if not base:
+        return None
+    return base.upper(), pol
+
+
+def _are_diff_pair_mates(n1: str, n2: str, pair_mates: dict[str, str] | None = None) -> bool:
+    if not n1 or not n2 or n1 == n2:
+        return False
+    if pair_mates and pair_mates.get(n1) == n2:
+        return True
+    p1 = _diff_base_and_pol(n1)
+    p2 = _diff_base_and_pol(n2)
+    if p1 and p2 and p1[0] == p2[0] and p1[1] != p2[1]:
+        return True
+    if n1[-1:].upper() in ("P", "N") and n2[-1:].upper() in ("P", "N") and n1[-1:].upper() != n2[-1:].upper():
+        if n1[:-1].upper() == n2[:-1].upper() and len(n1) >= 2:
+            return True
+    u1, u2 = n1.upper(), n2.upper()
+    if u1 != u2 and _DIFF_MID_PN_RE.search(u1) and _DIFF_MID_PN_RE.search(u2):
+        return _DIFF_MID_PN_RE.sub("_#_", u1) == _DIFF_MID_PN_RE.sub("_#_", u2)
+    return False
+
+
 def _build_series_passive_graph(
     footprints: list[dict] | None,
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
+    *,
+    pair_mates: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[tuple[str, str, str, str]]], dict[str, int]]:
     """Build adjacency map of 2-pin C* and 0-ohm R* series couplers and count active pads per net."""
     passive_adj: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
@@ -1191,6 +1309,8 @@ def _build_series_passive_graph(
             n1 = str(elec_pads[0].get("net") or "").strip()
             n2 = str(elec_pads[1].get("net") or "").strip()
             if n1 and n2 and n1 != n2:
+                if _are_diff_pair_mates(n1, n2, pair_mates):
+                    continue
                 if not _is_power_or_gnd_net(n1, pro_netclasses, pro_patterns) and not _is_power_or_gnd_net(
                     n2, pro_netclasses, pro_patterns
                 ):
@@ -1215,6 +1335,7 @@ def _trace_series_chain(
     forbidden_nets: set[str],
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
+    pair_mates: dict[str, str] | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
     """Trace valid series-coupled continuation nets from `start_net`, excluding shunts and fanouts."""
     chain: list[str] = [start_net]
@@ -1225,6 +1346,10 @@ def _trace_series_chain(
         cands: list[tuple[str, str, str, str]] = []
         for nxt, ref, val, kind in passive_adj.get(cur, ()):
             if nxt in visited or nxt == partner_net or nxt in forbidden_nets:
+                continue
+            if _are_diff_pair_mates(cur, nxt, pair_mates) or any(
+                _are_diff_pair_mates(v, nxt, pair_mates) for v in visited
+            ):
                 continue
             if _is_power_or_gnd_net(nxt, pro_netclasses, pro_patterns):
                 continue
@@ -1303,7 +1428,10 @@ def analyze_diff_pair_skews(
 
     all_nets = set(segs_by_net.keys()) | set(arcs_by_net.keys()) | set(vias_by_net.keys())
     pairs = extract_diff_pairs(all_nets, pro_netclasses=pro_netclasses, pro_patterns=pro_patterns)
-    passive_adj, active_counts = _build_series_passive_graph(footprints, pro_netclasses, pro_patterns)
+    pair_mates = _build_pair_mate_map(pairs)
+    passive_adj, active_counts = _build_series_passive_graph(
+        footprints, pro_netclasses, pro_patterns, pair_mates=pair_mates
+    )
     layer_index = {name: idx for idx, name in enumerate(copper_layers or ())}
 
     # Trace candidate chains first so absorbed continuation pairs are reported once.
@@ -1312,11 +1440,11 @@ def analyze_diff_pair_skews(
         p_net, n_net = sides["P"], sides["N"]
         p_chain, p_elems = _trace_series_chain(
             p_net, n_net, passive_adj, active_counts, forbidden_nets=set(),
-            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns,
+            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns, pair_mates=pair_mates,
         )
         n_chain, n_elems = _trace_series_chain(
             n_net, p_net, passive_adj, active_counts, forbidden_nets=set(p_chain),
-            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns,
+            pro_netclasses=pro_netclasses, pro_patterns=pro_patterns, pair_mates=pair_mates,
         )
         traced[base] = (p_chain, n_chain, p_elems + n_elems)
 
@@ -1473,7 +1601,7 @@ def check_return_vias(
             if p.get("type") == "thru_hole" and is_gnd_name(str(p.get("net") or "")):
                 gnd_refs.append(p["at"])
 
-    has_pro = bool(pro_netclasses or pro_patterns)
+    has_pro = _has_relevant_pro_classes(pro_netclasses, pro_patterns, HS_RETURN_VIA_NETCLASSES)
     warnings: list[dict] = []
     for v in vias:
         name = v["net"]
@@ -1512,7 +1640,7 @@ def check_decoupling_caps(
     conn_inductors = [
         fp
         for fp in footprints
-        if re.match(r"^(?:J|L)(?:\d+|_[A-Za-z0-9_]+|$)", fp["ref"], re.IGNORECASE)
+        if re.match(r"^(?:J|L|Q|FB)(?:\d+|_[A-Za-z0-9_]+|$)", fp["ref"], re.IGNORECASE)
         and not fp.get("dnp", False)
     ]
     if not ics and not conn_inductors:

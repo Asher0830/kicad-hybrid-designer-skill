@@ -121,6 +121,66 @@ class TestSi002AcCoupling(unittest.TestCase):
         self.assertEqual(metrics[0]["n_nets"], ["USB_D_N", "USB_D_N_OUT"])
         self.assertEqual({e["ref"] for e in metrics[0]["series_elements"]}, {"R1", "R2"})
 
+    def test_shunt_cap_across_downstream_diff_pair_excluded(self) -> None:
+        # Mirrors HackRF One: RXBBI+ -> R20 (0R) -> IA+ --[C101 22pF]--> IA-
+        fps = [
+            _make_fp("U1", "BB", [("1", 0.0, 0.0, "/baseband/RXBBI+"), ("2", 0.0, 2.0, "/baseband/RXBBI-")]),
+            _make_fp("R20", "0R", [("1", 5.0, 0.0, "/baseband/RXBBI+"), ("2", 6.0, 0.0, "/baseband/IA+")]),
+            _make_fp("R21", "0R", [("1", 5.0, 2.0, "/baseband/RXBBI-"), ("2", 6.0, 2.0, "/baseband/IA-")]),
+            _make_fp("C101", "22pF", [("1", 8.0, 0.0, "/baseband/IA+"), ("2", 8.0, 2.0, "/baseband/IA-")]),
+            _make_fp("U2", "ADC", [("1", 12.0, 0.0, "/baseband/IA+"), ("2", 12.0, 2.0, "/baseband/IA-")]),
+        ]
+        segs = [
+            _seg("/baseband/RXBBI+", 0.0, 0.0, 5.0, 0.0),
+            _seg("/baseband/IA+", 6.0, 0.0, 12.0, 0.0),
+            _seg("/baseband/RXBBI-", 0.0, 2.0, 5.0, 2.0),
+            _seg("/baseband/IA-", 6.0, 2.0, 12.0, 2.0),
+        ]
+        metrics, warns = audit_si_emc.analyze_diff_pair_skews(segs, max_skew_mm=0.5, footprints=fps)
+        self.assertEqual(warns, [])
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(set(metrics[0]["p_nets"]), {"/baseband/RXBBI+", "/baseband/IA+"})
+        self.assertEqual(set(metrics[0]["n_nets"]), {"/baseband/RXBBI-", "/baseband/IA-"})
+        self.assertAlmostEqual(metrics[0]["len_p_mm"], 11.0, places=2)
+        self.assertAlmostEqual(metrics[0]["len_n_mm"], 11.0, places=2)
+
+    def test_shunt_cap_across_dp_dn_continuation_excluded(self) -> None:
+        # Mirrors Bitaxe Gamma: /Fan/TEMP_P -> R23 -> /Fan/TEMP_DP --[C50]--> /Fan/TEMP_DN
+        fps = [
+            _make_fp("U8", "ASIC", [("1", 0.0, 0.0, "/Fan/TEMP_P"), ("2", 0.0, 2.0, "/Fan/TEMP_N")]),
+            _make_fp("R23", "100", [("1", 4.0, 0.0, "/Fan/TEMP_P"), ("2", 5.0, 0.0, "/Fan/TEMP_DP")]),
+            _make_fp("R22", "100", [("1", 4.0, 2.0, "/Fan/TEMP_N"), ("2", 5.0, 2.0, "/Fan/TEMP_DN")]),
+            _make_fp("C50", "470pF", [("1", 6.0, 0.0, "/Fan/TEMP_DP"), ("2", 6.0, 2.0, "/Fan/TEMP_DN")]),
+            _make_fp("U10", "TEMP", [("1", 8.0, 0.0, "/Fan/TEMP_DP"), ("2", 8.0, 2.0, "/Fan/TEMP_DN")]),
+        ]
+        segs = [
+            _seg("/Fan/TEMP_P", 0.0, 0.0, 4.0, 0.0),
+            _seg("/Fan/TEMP_DP", 5.0, 0.0, 8.0, 0.0),
+            _seg("/Fan/TEMP_N", 0.0, 2.0, 4.0, 2.0),
+            _seg("/Fan/TEMP_DN", 5.0, 2.0, 8.0, 2.0),
+        ]
+        metrics, warns = audit_si_emc.analyze_diff_pair_skews(segs, max_skew_mm=0.5, footprints=fps)
+        self.assertEqual(warns, [])
+        self.assertEqual(len(metrics), 2)
+        by_pair = {m["pair"]: m for m in metrics}
+        self.assertEqual(by_pair["/Fan/TEMP"]["p_nets"], ["/Fan/TEMP_P"])
+        self.assertEqual(by_pair["/Fan/TEMP"]["n_nets"], ["/Fan/TEMP_N"])
+        self.assertEqual(by_pair["/Fan/TEMP_D"]["p_nets"], ["/Fan/TEMP_DP"])
+        self.assertEqual(by_pair["/Fan/TEMP_D"]["n_nets"], ["/Fan/TEMP_DN"])
+        # 100-ohm R23/R22 are NOT 0-ohm couplers; ensure C50 shunt across TEMP_DP/TEMP_DN is excluded too
+        fps_0r = [
+            _make_fp("U8", "ASIC", [("1", 0.0, 0.0, "/Fan/TEMP_P"), ("2", 0.0, 2.0, "/Fan/TEMP_N")]),
+            _make_fp("R23", "0R", [("1", 4.0, 0.0, "/Fan/TEMP_P"), ("2", 5.0, 0.0, "/Fan/TEMP_DP")]),
+            _make_fp("R22", "0R", [("1", 4.0, 2.0, "/Fan/TEMP_N"), ("2", 5.0, 2.0, "/Fan/TEMP_DN")]),
+            _make_fp("C50", "470pF", [("1", 6.0, 0.0, "/Fan/TEMP_DP"), ("2", 6.0, 2.0, "/Fan/TEMP_DN")]),
+            _make_fp("U10", "TEMP", [("1", 8.0, 0.0, "/Fan/TEMP_DP"), ("2", 8.0, 2.0, "/Fan/TEMP_DN")]),
+        ]
+        metrics_0r, warns_0r = audit_si_emc.analyze_diff_pair_skews(segs, max_skew_mm=0.5, footprints=fps_0r)
+        self.assertEqual(warns_0r, [])
+        self.assertEqual(len(metrics_0r), 1)
+        self.assertEqual(set(metrics_0r[0]["p_nets"]), {"/Fan/TEMP_P", "/Fan/TEMP_DP"})
+        self.assertEqual(set(metrics_0r[0]["n_nets"]), {"/Fan/TEMP_N", "/Fan/TEMP_DN"})
+
     def test_multi_drop_continuation_excluded_and_json_output(self) -> None:
         fps = [
             _make_fp("U1", "TX", [("1", 0.0, 0.0, "LVDS_P"), ("2", 0.0, 2.0, "LVDS_N")]),

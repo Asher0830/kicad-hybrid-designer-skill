@@ -212,15 +212,14 @@ class TestPhase1PolishAndDeepValidate(unittest.TestCase):
             self.assertEqual(len(ckt006), 1)
             self.assertIn("0.80 mm", ckt006[0]["message"])
 
-    def test_si001_catches_zero_degree_hairpin_overlap(self) -> None:
+    def test_si001_excludes_zero_degree_overlap(self) -> None:
         segments = [
             {"net": "SIG", "layer": "F.Cu", "start": (10.0, 10.0), "end": (20.0, 10.0)},
             {"net": "SIG", "layer": "F.Cu", "start": (20.0, 10.0), "end": (15.0, 10.0)},
         ]
+        # Per updated SI-001 policy, 0-deg overlapping collinear segments are excluded.
         findings = audit_si_emc.check_acute_bends(segments)
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["severity"], "error")
-        self.assertEqual(findings[0]["angle_deg"], 0.0)
+        self.assertEqual(findings, [])
 
 
 if __name__ == "__main__":

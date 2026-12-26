@@ -217,15 +217,30 @@ class TestCornerChecks(unittest.TestCase):
         ]
         self.assertEqual(audit_si_emc.check_acute_bends(cross), [])
 
-        # T-junction with an acute 45-deg branch (< 85 deg) -> SHOULD be flagged once
+        # T-junction with an acute 45-deg branch (deg == 3) -> NOT flagged (only deg == 2 bends)
         acute_t = [
             {"start": (0.0, 0.0), "end": (10.0, 0.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
             {"start": (10.0, 0.0), "end": (20.0, 0.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
             {"start": (10.0, 0.0), "end": (15.0, 5.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
         ]
-        hits = audit_si_emc.check_acute_bends(acute_t)
+        self.assertEqual(audit_si_emc.check_acute_bends(acute_t), [])
+
+        # Simple deg == 2 45-deg acute bend -> SHOULD be flagged as error
+        acute_deg2 = [
+            {"start": (0.0, 0.0), "end": (10.0, 0.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
+            {"start": (10.0, 0.0), "end": (5.0, 5.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
+        ]
+        hits = audit_si_emc.check_acute_bends(acute_deg2)
         self.assertEqual(len(hits), 1)
         self.assertAlmostEqual(hits[0]["angle_deg"], 45.0, places=1)
+        self.assertEqual(hits[0]["severity"], "error")
+
+        # 0-deg overlapping collinear segments -> NOT flagged
+        overlap_zero = [
+            {"start": (0.0, 0.0), "end": (10.0, 0.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
+            {"start": (10.0, 0.0), "end": (2.0, 0.0), "layer": "F.Cu", "net": "SIG2", "width": 0.2},
+        ]
+        self.assertEqual(audit_si_emc.check_acute_bends(overlap_zero), [])
 
         # T-junction with 86-deg branch (>= 85 deg) -> NOT flagged
         dx = math.cos(math.radians(86.0)) * 5.0
@@ -1114,6 +1129,105 @@ class TestPhase1SiEmcCalibration(unittest.TestCase):
             audit_si_emc.check_diff_skew(segs, None, pro_netclasses=pro_nc, footprints=fps),
             [],
         )
+
+    def test_real_board_regressions_netclass_fallback_leaf_matching_dpdm_and_qfb_targets(self) -> None:
+        from scripts._pipeline import diagnostics, power_integrity as pi
+
+        # Default-only .kicad_pro pattern must not disable PI-001, SI-002, or SI-003 heuristics
+        default_pat = [("GND", "Default")]
+        self.assertTrue(pi.is_power_audit_net("/5V", pro_patterns=default_pat))
+        self.assertTrue(pi.is_power_audit_net("GND", pro_patterns=default_pat))
+        pairs = audit_si_emc.extract_diff_pairs(
+            [
+                "/ESP32/USB_D+", "/ESP32/USB_D-",
+                "/mcu/usb/power/DP", "/mcu/usb/power/DM",
+                "USB_DP", "USB_DM",
+                "USB0_DP", "USB0_DM",
+                "/Fan/TEMP_P", "/Fan/TEMP_N",
+                "/Fan/TEMP_DP", "/Fan/TEMP_DN",
+            ],
+            pro_patterns=default_pat,
+        )
+        self.assertEqual(
+            set(pairs.keys()),
+            {"/ESP32/USB_D", "/mcu/usb/power/D", "USB_D", "USB0_D", "/Fan/TEMP", "/Fan/TEMP_D"},
+        )
+        self.assertEqual(
+            len(audit_si_emc.check_return_vias([{"at": (10.0, 10.0), "net": "/USB_N"}], 2.0, pro_patterns=default_pat)),
+            1,
+        )
+
+        # Explicit rail_currents_a must always be audited even if NetClass is non-POWER
+        board_data = {
+            "copper_layers": ["F.Cu", "B.Cu"],
+            "segments": [{"start": (0.0, 0.0), "end": (10.0, 0.0), "width": 0.2, "layer": "F.Cu", "net": "CUSTOM_RAIL"}],
+            "arcs": [],
+            "vias": [],
+            "copper_zones": [],
+            "footprints": [],
+        }
+        pi_res = pi.check_power_copper_necking(
+            board_data,
+            pro_netclasses={"CUSTOM_RAIL": {"LOGIC"}, "+5V": {"POWER"}},
+            params=pi.resolve_power_audit_params(rail_currents_a={"CUSTOM_RAIL": 2.0}),
+        )
+        self.assertEqual([r["net"] for r in pi_res["rails"]], ["CUSTOM_RAIL"])
+
+        # Leaf-node power & HS matching
+        for pwr_ok in ("VAA", "VDDA", "+15V", "-15V", "LS_3V3", "/BM1370/0V8", "/5V"):
+            self.assertTrue(pi.is_power_audit_net(pwr_ok), msg=pwr_ok)
+            self.assertTrue(audit_si_emc.is_pwr_name(pwr_ok), msg=pwr_ok)
+        for pwr_no in ("/mcu/usb/power/VBUSCTRL", "/PG_{VBUS}", "/IO Banks/Bank A/Vin+", "/IO Banks/Bank A/Vin-"):
+            self.assertFalse(pi.is_power_audit_net(pwr_no), msg=pwr_no)
+            self.assertFalse(audit_si_emc.is_pwr_name(pwr_no), msg=pwr_no)
+
+        for hs_ok in ("/USB_N", "/mcu/usb/power/DP", "/mcu/usb/power/DM", "SSP1_SCK", "RX"):
+            self.assertTrue(audit_si_emc.is_high_speed_name(hs_ok), msg=hs_ok)
+        for hs_no in (
+            "/mcu/usb/power/RESET",
+            "/mcu/usb/power/I2C1_SCL",
+            "/mcu/usb/power/VBUS",
+            "/USB/CC1",
+            "MIXER_RESETX",
+            "RXENABLE",
+            "/frontend/!ANT_BIAS",
+            "!TX_AMP_PWR",
+        ):
+            self.assertFalse(audit_si_emc.is_high_speed_name(hs_no), msg=hs_no)
+
+        # SI-004 includes Q* and FB* as decoupling targets
+        fps_q = [
+            {
+                "ref": "Q3", "at": (10.0, 0.0), "dnp": False, "nets": ["VCC"],
+                "pads": [{"num": "1", "at": (10.0, 0.0), "net": "VCC"}],
+            },
+            {
+                "ref": "C167", "at": (12.0, 0.0), "value": "100nF", "dnp": False, "nets": ["VCC", "GND"],
+                "pads": [
+                    {"num": "1", "at": (12.0, 0.0), "net": "VCC"},
+                    {"num": "2", "at": (13.0, 0.0), "net": "GND"},
+                ],
+            },
+        ]
+        self.assertEqual(audit_si_emc.check_decoupling_caps(fps_q, max_dist_mm=5.0), [])
+
+        # diagnostics.py propagates SI-001 severity="error" as priority="high"
+        suggestions: list[dict] = []
+        diagnostics._suggest_si_repairs(
+            {
+                "findings": {
+                    "acute_or_90deg_bends": [
+                        {"net": "SIG", "layer": "F.Cu", "at_mm": [1.0, 2.0], "angle_deg": 45.0, "severity": "error"},
+                        {"net": "CLK", "layer": "F.Cu", "at_mm": [3.0, 4.0], "angle_deg": 90.0, "severity": "warning"},
+                    ]
+                }
+            },
+            suggestions,
+        )
+        self.assertEqual(suggestions[0]["priority"], "high")
+        self.assertEqual(suggestions[0]["severity"], "error")
+        self.assertEqual(suggestions[1]["priority"], "medium")
+        self.assertEqual(suggestions[1]["severity"], "warning")
 
 
 if __name__ == "__main__":

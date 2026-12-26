@@ -579,9 +579,11 @@ def _suggest_si_repairs(si_report, suggestions):
         findings = si_report.get("findings") or {}
         suggestions.extend(_suggest_return_repairs(findings))
         for item in findings.get("acute_or_90deg_bends") or []:
+            sev = item.get("severity") or "warning"
             suggestions.append(
                 {
-                    "priority": "medium",
+                    "priority": "high" if sev == "error" else "medium",
+                    "severity": sev,
                     "source": "si_emc",
                     "code": "SI-001",
                     "at_mm": item.get("at_mm"),

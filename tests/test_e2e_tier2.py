@@ -528,7 +528,8 @@ class TestTier2F6AuditBoundaries(unittest.TestCase):
             _run_script("audit_si_emc.py", ["--pcb", str(pcb), "--out-json", str(out_json)])
             rep = json.loads(out_json.read_text(encoding="utf-8"))
             flagged_nets = sorted(f["net"] for f in rep["findings"]["acute_or_90deg_bends"])
-            self.assertEqual(flagged_nets, ["ACUTE_T", "CLK_90"])
+            # Per updated SI-001 policy, deg >= 3 T-junctions (including ACUTE_T) are excluded.
+            self.assertEqual(flagged_nets, ["CLK_90"])
 
     def test_t2_f6_03_segment_filter_threshold_0_049_vs_0_050_shifted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
