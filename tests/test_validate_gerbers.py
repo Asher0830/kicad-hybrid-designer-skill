@@ -265,8 +265,8 @@ class TestReviewBundleIntegration(unittest.TestCase):
             self.assertEqual(rc, 0, msg=json.dumps(payload.get("iron_laws"), indent=2))
             rb_path = out_dir / "reports" / "review_bundle.json"
             self.assertTrue(rb_path.is_file())
-            self.assertEqual(payload["review_bundle_path"], str(rb_path))
-            self.assertEqual(payload["files"]["review_bundle"], str(rb_path))
+            self.assertEqual(payload["review_bundle_path"], str(rb_path.resolve()))
+            self.assertEqual(payload["files"]["review_bundle"], str(rb_path.resolve()))
             bundle = json.loads(rb_path.read_text(encoding="utf-8"))
             self.assertEqual(bundle["schema_version"], "1.0")
             for key in ("project", "board_summary", "files", "iron_laws", "routing_summary", "si_emc_summary", "repair_suggestions"):

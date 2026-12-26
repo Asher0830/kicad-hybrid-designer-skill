@@ -69,7 +69,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run live KiCad 10 acceptance
-        run: docker run --rm -v "${{ github.workspace }}:/work" -w /work kicad/kicad:10.0 python3 demo/run_acceptance.py "${{ matrix.case }}"
+        shell: bash
+        run: docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "${{ github.workspace }}:/work" -w /work kicad/kicad:10.0 python3 demo/run_acceptance.py "${{ matrix.case }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
