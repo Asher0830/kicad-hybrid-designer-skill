@@ -1045,6 +1045,41 @@ def _stage_route(
     return routing_stage, freerouting_skipped
 
 
+def _recover_split_plane_nets(
+    pcb_root, rules, eff_contract, astar_cfg, forbid_diff_vias, power_widening,
+    is_diy_single, split_nets, measured,
+):
+    """Route high-current split rails off inner planes first, then remaining split rails."""
+    rail_currents = ((eff_contract.get("fab") or {}).get("rail_currents_a") or {})
+    plane_layers = {
+        str(p.get("layer"))
+        for p in (eff_contract.get("pours") or ())
+        if isinstance(p, dict) and str(p.get("layer") or "") not in ("", "F.Cu", "B.Cu")
+    }
+    board_layers = extract_routing_context(pcb_root).get("copper_layers") or []
+    sig_only_layers = [ly for ly in board_layers if ly not in plane_layers] or None
+    hc_split = [] if is_diy_single else [n for n in split_nets if float(rail_currents.get(n, 0.0) or 0.0) > 0.5]
+    lc_split = split_nets if is_diy_single else [n for n in split_nets if n not in set(hc_split)]
+    common_kw = dict(
+        contract=eff_contract, grid_mm=astar_cfg.get("grid_mm"),
+        lock_mode=str(astar_cfg.get("lock_mode") or "none"), forbid_diff_vias=forbid_diff_vias,
+        skip_plane_trunks=False, max_expansions=min(int(astar_cfg.get("max_expansions") or 50000), 15000),
+        measured_plane_islands=measured, power_widening=power_widening,
+    )
+    rec_res = None
+    if hc_split:
+        rec_res = route_pcb_astar(
+            pcb_root, rules, allowed_layers=sig_only_layers, allow_vias=None, target_nets=set(hc_split), **common_kw,
+        )
+    if lc_split:
+        rec_lc = route_pcb_astar(
+            pcb_root, rules, allowed_layers=["B.Cu"] if is_diy_single else None,
+            allow_vias=False if is_diy_single else None, target_nets=set(lc_split), **common_kw,
+        )
+        rec_res = rec_lc if rec_res is None else rec_res
+    return rec_res
+
+
 def _stage_refill_and_recover(
     *,
     pcb_path: Path,
@@ -1089,24 +1124,49 @@ def _stage_refill_and_recover(
         pcb_path, dru_path=dru_path if dru_path.is_file() else None, pro_path=pro_path if pro_path.is_file() else None, contract=eff_contract
     )
     is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
-    rec_res = route_pcb_astar(
-        pcb_root,
-        rules,
-        contract=eff_contract,
-        grid_mm=astar_cfg.get("grid_mm"),
-        lock_mode=str(astar_cfg.get("lock_mode") or "none"),
-        forbid_diff_vias=forbid_diff_vias,
-        skip_plane_trunks=False,
-        max_expansions=astar_cfg.get("max_expansions"),
-        allowed_layers=["B.Cu"] if is_diy_single else None,
-        allow_vias=False if is_diy_single else None,
-        target_nets=set(split_nets),
-        measured_plane_islands=measured,
-        power_widening=power_widening,
+    rec_res = _recover_split_plane_nets(
+        pcb_root, rules, eff_contract, astar_cfg, forbid_diff_vias, power_widening,
+        is_diy_single, split_nets, measured,
     )
+    if bool(routing_cfg.get("polish_45deg", True)):
+        polish_pcb_ast(pcb_root, chamfer_mm=float(routing_cfg.get("chamfer_mm", 0.5)), respect_locked=True, split_junctions=True, rules=rules)
     write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-    routing_stage["plane_island_recovery"] = {"recovered_nets": split_nets, "astar_recovery": rec_res}
+    recovery_info: dict[str, Any] = {"recovered_nets": split_nets, "astar_recovery": rec_res}
     final_refill = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
+
+    # Fallback pass: if any plane net remains split after the protected first pass, retry once.
+    if not is_diy_single and final_refill.get("unfilled_after", 1) == 0 and not final_refill.get("ast_unfilled_zones_skipped"):
+        pcb_root2 = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        conn2 = check_pcb_connectivity(pcb_root2)
+        measured2 = {
+            item["net"]: [island["pads"] for island in item["islands"]]
+            for item in conn2.get("incomplete_nets", ()) if item["net"] in plane_nets
+        }
+        if measured2:
+            split_nets2 = sorted(measured2)
+            rec_res2 = route_pcb_astar(
+                pcb_root2,
+                rules,
+                contract=eff_contract,
+                grid_mm=astar_cfg.get("grid_mm"),
+                lock_mode=str(astar_cfg.get("lock_mode") or "none"),
+                forbid_diff_vias=forbid_diff_vias,
+                skip_plane_trunks=False,
+                max_expansions=min(int(astar_cfg.get("max_expansions") or 50000), 15000),
+                allowed_layers=None,
+                allow_vias=None,
+                target_nets=set(split_nets2),
+                measured_plane_islands=measured2,
+                power_widening=power_widening,
+            )
+            if bool(routing_cfg.get("polish_45deg", True)):
+                polish_pcb_ast(pcb_root2, chamfer_mm=float(routing_cfg.get("chamfer_mm", 0.5)), respect_locked=True, split_junctions=True, rules=rules)
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root2) + "\n")
+            recovery_info["fallback_recovered_nets"] = split_nets2
+            recovery_info["fallback_astar_recovery"] = rec_res2
+            final_refill = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, force=True)
+
+    routing_stage["plane_island_recovery"] = recovery_info
     if ai_res is not None:
         final_refill["auto_island"] = ai_res
     return final_refill
@@ -1477,6 +1537,64 @@ def _execute_build_stages(
     return sch_path, pro_path, dru_path, freerouting_skipped, symbol_fallbacks, refill_stage, kicad_cli
 
 
+def _run_export_and_preview(
+    *,
+    iron_laws, export_dir, export_anyway, v_res, sch_path, pcb_path, fab_mode,
+    spec_path, eff_contract, require_routed, stages, reports_dir,
+    check_lcsc_online, lcsc_cache, strict_cpl, skip_preview, eff_preview_mode,
+    deep_res, freerouting_skipped, timings,
+):
+    """Run export and preview concurrently when all Iron Laws pass."""
+    export_kwargs = dict(
+        export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
+        kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
+        spec_path=spec_path, eff_contract=eff_contract, require_routed=require_routed,
+        routing_skipped=(str((stages.get("routing") or {}).get("strategy") or "") == "skip"),
+        reports_dir=reports_dir, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache, strict_cpl=strict_cpl,
+    )
+    want_export = export_dir is not None and (iron_laws["all_passed"] or export_anyway)
+    overlap = want_export and iron_laws["all_passed"] and eff_preview_mode != "never" and not skip_preview
+    t_post = time.monotonic()
+    if overlap:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            exp_fut = pool.submit(_stage_export, **export_kwargs)
+            prev_fut = pool.submit(
+                _stage_preview,
+                pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, kicad_cli=v_res["kicad_cli"],
+                skip_preview=skip_preview, preview_mode=eff_preview_mode, all_passed=True, repair_suggestions=None,
+            )
+            exports_manifest, export_stage, export_errors = exp_fut.result()
+            preview_stage = prev_fut.result()
+        timings["export"] = round(time.monotonic() - t_post, 3)
+        timings["preview"] = 0.0
+    else:
+        exports_manifest, export_stage, export_errors = _stage_export(**export_kwargs)
+        timings["export"] = round(time.monotonic() - t_post, 3)
+        preview_stage = None
+    bom_audit, cpl_audit = _run_bom_audit_stage(
+        fab_mode=fab_mode, eff_contract=eff_contract, reports_dir=reports_dir,
+        exports_manifest=exports_manifest, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache,
+    )
+    repair_suggestions = build_repair_suggestions(
+        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
+        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
+        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
+        routing_stage=stages["routing"], contract=eff_contract, bom_audit=bom_audit, cpl_audit=cpl_audit,
+    )
+    if export_stage is not None:
+        stages["export"] = export_stage
+    if preview_stage is None:
+        t_s = time.monotonic()
+        preview_stage = _stage_preview(
+            pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, kicad_cli=v_res["kicad_cli"],
+            skip_preview=skip_preview, preview_mode=eff_preview_mode, all_passed=bool(iron_laws["all_passed"]),
+            repair_suggestions=repair_suggestions,
+        )
+        timings["preview"] = round(time.monotonic() - t_s, 3)
+    stages["preview"] = preview_stage
+    return exports_manifest, export_errors, preview_stage, bom_audit, cpl_audit, repair_suggestions
+
+
 def _run_post_build_stages(
     *,
     contract: dict[str, Any],
@@ -1532,37 +1650,14 @@ def _run_post_build_stages(
     }
     timings["verification"] = round(time.monotonic() - t_s, 3)
 
-    t_s = time.monotonic()
-    exports_manifest, export_stage, export_errors = _stage_export(
-        export_dir=export_dir, export_anyway=export_anyway, all_passed=iron_laws["all_passed"],
-        kicad_cli=v_res["kicad_cli"], sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode,
-        spec_path=spec_path, eff_contract=eff_contract,
-        require_routed=require_routed,
-        routing_skipped=(str((stages.get("routing") or {}).get("strategy") or "") == "skip"),
-        reports_dir=reports_dir, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache, strict_cpl=strict_cpl,
+    exports_manifest, export_errors, preview_stage, bom_audit, cpl_audit, repair_suggestions = _run_export_and_preview(
+        iron_laws=iron_laws, export_dir=export_dir, export_anyway=export_anyway, v_res=v_res,
+        sch_path=sch_path, pcb_path=pcb_path, fab_mode=fab_mode, spec_path=spec_path, eff_contract=eff_contract,
+        require_routed=require_routed, stages=stages, reports_dir=reports_dir,
+        check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache, strict_cpl=strict_cpl,
+        skip_preview=skip_preview, eff_preview_mode=eff_preview_mode,
+        deep_res=deep_res, freerouting_skipped=freerouting_skipped, timings=timings,
     )
-    bom_audit, cpl_audit = _run_bom_audit_stage(
-        fab_mode=fab_mode, eff_contract=eff_contract, reports_dir=reports_dir,
-        exports_manifest=exports_manifest, check_lcsc_online=check_lcsc_online, lcsc_cache=lcsc_cache,
-    )
-    repair_suggestions = build_repair_suggestions(
-        deep_validation=deep_res, erc_report=v_res["erc_report"], drc_report=v_res["drc_report"],
-        connectivity=v_res["connectivity"], diy_errors=v_res["diy_errors"], si_report=v_res["si_report"],
-        fab_mode=fab_mode, freerouting_skipped=freerouting_skipped, board_origin_mm=eff_contract["board"]["origin_mm"],
-        routing_stage=stages["routing"], contract=eff_contract, bom_audit=bom_audit, cpl_audit=cpl_audit,
-    )
-    if export_stage is not None:
-        stages["export"] = export_stage
-    timings["export"] = round(time.monotonic() - t_s, 3)
-
-    t_s = time.monotonic()
-    preview_stage = _stage_preview(
-        pcb_path=pcb_path, sch_path=sch_path, reports_dir=reports_dir, kicad_cli=v_res["kicad_cli"],
-        skip_preview=skip_preview, preview_mode=eff_preview_mode, all_passed=bool(iron_laws["all_passed"]),
-        repair_suggestions=repair_suggestions,
-    )
-    stages["preview"] = preview_stage
-    timings["preview"] = round(time.monotonic() - t_s, 3)
     return _finalize_pipeline_report(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir, sch_path=sch_path,
         pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, final_report_path=final_report_path,

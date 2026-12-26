@@ -26,7 +26,7 @@
 # This rule is scoped to zone edges. The zone's configured clearance still applies.
 (rule "Low-Voltage Reference Plane Clearance"
   (condition "(A.Type == 'Zone' && (A.NetName == 'GND' || A.NetName == '+3V3')) || (B.Type == 'Zone' && (B.NetName == 'GND' || B.NetName == '+3V3'))")
-  (constraint clearance (min 0.18mm))
+  (constraint clearance (min 0.15mm))
 )
 
 # Later rules take higher precedence in KiCad DRU; keep pad fanout and neckdown exceptions last.

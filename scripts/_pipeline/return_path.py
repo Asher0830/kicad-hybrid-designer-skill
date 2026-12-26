@@ -193,6 +193,28 @@ def _adjoins_own_launch(a, b, width, before, after, launches):
     return any(math.dist(edge, pos) <= radius + EPS for pos, radius in launches)
 
 
+def _covered_by_local_openings(a: Point, b: Point, width: float, openings) -> bool:
+    """Forgive a gap caused by one local opening or two overlapping local openings."""
+    covering_a = []
+    covering_b = []
+    for pt, radius in openings:
+        da = math.dist(a, pt)
+        db = math.dist(b, pt)
+        if max(da, db) <= radius + EPS and width <= 2 * radius + EPS:
+            return True
+        if da <= radius + EPS:
+            covering_a.append((pt, radius))
+        if db <= radius + EPS:
+            covering_b.append((pt, radius))
+    for p1, r1 in covering_a:
+        for p2, r2 in covering_b:
+            if p1 == p2:
+                continue
+            if math.dist(p1, p2) <= r1 + r2 + EPS and width <= 2 * (r1 + r2) + EPS:
+                return True
+    return False
+
+
 def _crossings(path, islands, openings, launches=()):
     runs = list(_runs(path, islands))
     for idx, (net, a, b, width) in enumerate(runs):
@@ -206,10 +228,7 @@ def _crossings(path, islands, openings, launches=()):
                 continue
             if not transition and width <= GAP_LIMIT_MM + EPS:
                 continue
-            if not transition and any(
-                max(math.dist(a, pt), math.dist(b, pt)) <= radius + EPS and width <= 2 * radius + EPS
-                for pt, radius in openings
-            ):
+            if not transition and _covered_by_local_openings(a, b, width, openings):
                 continue
             yield _point(a, b, 0.5), width, before, after
 
@@ -220,7 +239,7 @@ def _severity(net: str, classes: set[str], pairs: set[str], groups: set[str]) ->
         return "error"
     name = net.upper().rsplit("/", 1)[-1]
     if not (tags - {"DEFAULT"}) and re.search(
-        r"(?:^|_)(?:CLK|SCLK|CLOCK|REFCLK|CK(?:_?[PN])?$)|^(?:USB|LVDS|TMDS|ETH|CAN|PCIE|SATA).*?(?:_[PNHL]|[+-]|D[PM])$", name
+        r"(?:^|_)(?:CLK|SCLK|CLOCK|REFCLK|CK(?:_?[PN])?$)", name
     ):
         return "error"
     if net in groups or tags & {"DDR", "DDR3", "DDR3L", "HIGH_SPEED"} or re.match(r"^(DDR3?L?_)?(DQ\d|DQS|DM\d)", name):

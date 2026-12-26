@@ -452,12 +452,17 @@ def _bfs_bga_escape(
     def _xy(k: tuple[int, int]) -> tuple[float, float]:
         return (_rf(s0[0] + k[0] * step_mm), _rf(s0[1] + k[1] * step_mm))
 
+    step_dirs = list(dirs)
+    if step_mm < 0.45:
+        for ddiag in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            if ddiag not in step_dirs:
+                step_dirs.append(ddiag)
     pops = 0
     while q and pops < max_pops:
         cur = q.popleft()
         pops += 1
         cx, cy = _xy(cur)
-        for dx, dy in dirs:
+        for dx, dy in step_dirs:
             nxt = (cur[0] + dx, cur[1] + dy)
             if nxt in parent:
                 continue
@@ -718,6 +723,102 @@ def _escape_ring0_bga_signal(
     return False
 
 
+def _escape_poured_less_power_ball(router, ball, ref, cx, cy, esc_layers, bbox, w_stub, pitch, diff_edges, pad_layer, vx, vy):
+    """Escape a power ball with no plane pour before signal traces can trap it."""
+    dirs = _escape_directions(router, ball["net"], ref, float(ball["pad"]["x"]), float(ball["pad"]["y"]), cx, cy)
+    for try_ly in esc_layers:
+        if _route_inner_escape_stub(
+            router, ball["net"], try_ly, vx, vy, dirs, bbox, w_stub, pitch=pitch,
+            avoid_exit_edges=diff_edges, pad_layer=pad_layer,
+        ):
+            break
+
+
+def _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edges, diff_sigs):
+    """Place signal vias before inner escapes on <0.95 mm BGAs; escape immediately on coarser pitches."""
+    ref = pkg["ref"]
+    pitch = float(pkg["pitch_mm"])
+    pad_layer = str(pkg["pad_layer"])
+    bbox = pkg["bbox"]
+    grid_bounds = pkg.get("grid_bounds")
+    cx, cy = float(pkg["cx"]), float(pkg["cy"])
+    nx, ny = int(pkg["nx"]), int(pkg["ny"])
+    defer_stubs = pitch < 0.95
+    sig_balls = sorted([b for b in pkg["balls"] if not b["is_power"]], key=lambda b: (b["ring_idx"], b["net"], str(b["pad"]["pnum"])))
+    pending_stubs = []
+    for ball in sig_balls:
+        pad, net = ball["pad"], ball["net"]
+        if ball["ring_idx"] == 0:
+            if _escape_ring0_bga_signal(router, ball, nx, ny, pad_layer, float(router.net_track_width(net)), diff_edges, bbox=bbox):
+                stats["escaped_inner_signals"] += 1
+            continue
+        if len(router.net_pads.get(net) or ()) < 2:
+            continue
+        if ball["is_diff"] and (router.forbid_diff_vias or ball["ring_idx"] <= 1):
+            continue
+        if (ref, str(pad.get("pnum") or "")) in router.locked_pad_nets:
+            continue
+        start_li = (int(ball["ix"]) + int(ball["iy"])) % len(esc_layers)
+        ordered_esc_layers = esc_layers[start_li:] + esc_layers[:start_li]
+        esc_ly = ordered_esc_layers[0]
+        w_sig = float(router.net_track_width(net))
+        w_stub = max(0.12, min(w_sig, 0.16))
+        dirs = _escape_directions(router, net, ref, float(pad["x"]), float(pad["y"]), cx, cy)
+        avoid_edges = None if ball["is_diff"] else diff_edges
+        placed = _try_place_ball_via(
+            router, ball, pitch, pad_layer, w_stub,
+            allow_vip=eff_vip and (ball["ring_idx"] >= 2 or pitch < 0.95),
+            target_layer=esc_ly,
+            grid_bounds=grid_bounds,
+            diff_edges=diff_edges if not ball["is_diff"] else None,
+            diff_sigs=diff_sigs if not ball["is_diff"] else None,
+        )
+        if placed is not None:
+            vx, vy, used_vip = placed
+            router.bga_fanned_pad_ids.add(id(pad))
+            stats["signal_vias"] += 1
+            if used_vip:
+                stats["vip_vias"] += 1
+            router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": vx, "y": vy, "vip": used_vip})
+            if defer_stubs:
+                pending_stubs.append((ball, vx, vy, ordered_esc_layers, dirs, w_sig, avoid_edges))
+            else:
+                if any(_route_inner_escape_stub(router, net, try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch, avoid_exit_edges=avoid_edges, pad_layer=pad_layer) for try_ly in ordered_esc_layers):
+                    stats["escaped_inner_signals"] += 1
+                if ball["is_hs"]:
+                    router.pending_stitch.append((vx, vy))
+        else:
+            esc = _try_fcu_interball_escape(
+                router, ball, pitch, pad_layer, esc_ly, bbox, dirs, w_stub, avoid_exit_edges=avoid_edges
+            )
+            if esc is not None:
+                ex, ey, has_via = esc
+                router.bga_fanned_pad_ids.add(id(pad))
+                stats["escaped_inner_signals"] += 1
+                if has_via:
+                    stats["signal_vias"] += 1
+                    router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": ex, "y": ey, "vip": False})
+                    if defer_stubs:
+                        pending_stubs.append((ball, ex, ey, ordered_esc_layers, dirs, w_sig, avoid_edges))
+                    else:
+                        for try_ly in ordered_esc_layers:
+                            if _route_inner_escape_stub(router, net, try_ly, ex, ey, dirs, bbox, w_sig, pitch=pitch, avoid_exit_edges=avoid_edges, pad_layer=pad_layer):
+                                break
+                        if ball["is_hs"]:
+                            router.pending_stitch.append((ex, ey))
+    for ball, vx, vy, ordered_esc_layers, dirs, w_sig, avoid_edges in pending_stubs:
+        if any(
+            _route_inner_escape_stub(
+                router, ball["net"], try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch,
+                avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
+            )
+            for try_ly in ordered_esc_layers
+        ):
+            stats["escaped_inner_signals"] += 1
+        if ball["is_hs"]:
+            router.pending_stitch.append((vx, vy))
+
+
 def _fanout_single_bga(
     router: Any,
     pkg: dict[str, Any],
@@ -740,6 +841,7 @@ def _fanout_single_bga(
     diff_edges = _detect_diff_edges(balls, nx, ny)
 
     pwr_balls = sorted([b for b in balls if b["is_power"]], key=lambda b: (-b["ring_idx"], b["net"], str(b["pad"]["pnum"])))
+    pending_pwr_escapes = []
     for ball in pwr_balls:
         pad, net = ball["pad"], ball["net"]
         if (ref, str(pad.get("pnum") or "")) in router.locked_pad_nets:
@@ -754,7 +856,7 @@ def _fanout_single_bga(
             w_stub = min(w_stub, float(router.power_neckdown_width))
         placed = _try_place_ball_via(
             router, ball, pitch, pad_layer, w_stub,
-            allow_vip=eff_vip and ball["ring_idx"] >= 2,
+            allow_vip=eff_vip and (ball["ring_idx"] >= 2 or pitch < 0.95),
             target_layer=target_ly,
             avoid_signals=avoid_sigs,
             grid_bounds=grid_bounds,
@@ -768,71 +870,14 @@ def _fanout_single_bga(
             if used_vip:
                 stats["vip_vias"] += 1
             router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": vx, "y": vy, "vip": used_vip})
-
-    sig_balls = sorted([b for b in balls if not b["is_power"]], key=lambda b: (b["ring_idx"], b["net"], str(b["pad"]["pnum"])))
-    for ball in sig_balls:
-        pad, net = ball["pad"], ball["net"]
-        if ball["ring_idx"] == 0:
-            if _escape_ring0_bga_signal(router, ball, nx, ny, pad_layer, float(router.net_track_width(net)), diff_edges, bbox=bbox):
-                stats["escaped_inner_signals"] += 1
-            continue
-        if len(router.net_pads.get(net) or ()) < 2:
-            continue
-        if ball["is_diff"] and (router.forbid_diff_vias or ball["ring_idx"] <= 1):
-            continue
-        if (ref, str(pad.get("pnum") or "")) in router.locked_pad_nets:
-            continue
-        start_li = (int(ball["ix"]) + int(ball["iy"])) % len(esc_layers)
-        ordered_esc_layers = esc_layers[start_li:] + esc_layers[:start_li]
-        esc_ly = ordered_esc_layers[0]
-        w_sig = float(router.net_track_width(net))
-        w_stub = max(0.12, min(w_sig, 0.16))
-        dirs = _escape_directions(router, net, ref, float(pad["x"]), float(pad["y"]), cx, cy)
-        avoid_edges = None if ball["is_diff"] else diff_edges
-        placed = _try_place_ball_via(
-            router, ball, pitch, pad_layer, w_stub,
-            allow_vip=eff_vip and ball["ring_idx"] >= 2,
-            target_layer=esc_ly,
-            grid_bounds=grid_bounds,
-            diff_edges=diff_edges if not ball["is_diff"] else None,
-            diff_sigs=diff_sigs if not ball["is_diff"] else None,
+            if not pours:
+                pending_pwr_escapes.append((ball, vx, vy, w_stub))
+    for ball, vx, vy, w_stub in pending_pwr_escapes:
+        _escape_poured_less_power_ball(
+            router, ball, ref, cx, cy, esc_layers, bbox, w_stub, pitch, diff_edges, pad_layer, vx, vy,
         )
-        if placed is not None:
-            vx, vy, used_vip = placed
-            router.bga_fanned_pad_ids.add(id(pad))
-            stats["signal_vias"] += 1
-            if used_vip:
-                stats["vip_vias"] += 1
-            router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": vx, "y": vy, "vip": used_vip})
-            if any(
-                _route_inner_escape_stub(
-                    router, net, try_ly, vx, vy, dirs, bbox, w_sig, pitch=pitch,
-                    avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
-                )
-                for try_ly in ordered_esc_layers
-            ):
-                stats["escaped_inner_signals"] += 1
-            if ball["is_hs"]:
-                router.pending_stitch.append((vx, vy))
-        else:
-            esc = _try_fcu_interball_escape(
-                router, ball, pitch, pad_layer, esc_ly, bbox, dirs, w_stub, avoid_exit_edges=avoid_edges
-            )
-            if esc is not None:
-                ex, ey, has_via = esc
-                router.bga_fanned_pad_ids.add(id(pad))
-                stats["escaped_inner_signals"] += 1
-                if has_via:
-                    stats["signal_vias"] += 1
-                    router.fanout_vias.append({"ref": ref, "pad": pad["pnum"], "net": net, "x": ex, "y": ey, "vip": False})
-                    for try_ly in ordered_esc_layers:
-                        if _route_inner_escape_stub(
-                            router, net, try_ly, ex, ey, dirs, bbox, w_sig, pitch=pitch,
-                            avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
-                        ):
-                            break
-                    if ball["is_hs"]:
-                        router.pending_stitch.append((ex, ey))
+
+    _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edges, diff_sigs)
 
 
 def fanout_bga_packages(router: Any, *, enable_vip: bool = False) -> dict[str, Any]:

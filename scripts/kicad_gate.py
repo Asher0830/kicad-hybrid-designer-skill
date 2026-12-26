@@ -212,7 +212,7 @@ def _export_native_files(kicad_cli, sch_path, pcb_path, mode, export_dir):
         pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
         commands.append(("Schematic PDF", [kicad_cli, "sch", "export", "pdf", "-o", str(pdf), str(sch_path)]))
     errors = []
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=5) as executor:
         results = [(label, executor.submit(run_cmd, cmd)) for label, cmd in commands]
         for label, future in results:
             result = future.result()

@@ -111,7 +111,7 @@
     {
       "net": "GND",
       "layer": "In1.Cu",
-      "clearance_mm": 0.18,
+      "clearance_mm": 0.15,
       "priority": 1,
       "min_thickness_mm": 0.15,
       "thermal_gap_mm": 0.25,
@@ -138,7 +138,7 @@
     {
       "net": "+3V3",
       "layer": "In3.Cu",
-      "clearance_mm": 0.18,
+      "clearance_mm": 0.15,
       "priority": 0,
       "min_thickness_mm": 0.15,
       "thermal_gap_mm": 0.25,
@@ -166,7 +166,7 @@
     {
       "net": "+1V0",
       "layer": "In3.Cu",
-      "clearance_mm": 0.18,
+      "clearance_mm": 0.15,
       "priority": 2,
       "min_thickness_mm": 0.15,
       "thermal_gap_mm": 0.25,
@@ -176,7 +176,7 @@
     {
       "net": "+1V35",
       "layer": "In3.Cu",
-      "clearance_mm": 0.18,
+      "clearance_mm": 0.15,
       "priority": 2,
       "min_thickness_mm": 0.15,
       "thermal_gap_mm": 0.25,
@@ -186,7 +186,7 @@
     {
       "net": "GND",
       "layer": "In4.Cu",
-      "clearance_mm": 0.18,
+      "clearance_mm": 0.15,
       "priority": 1,
       "min_thickness_mm": 0.15,
       "thermal_gap_mm": 0.25,

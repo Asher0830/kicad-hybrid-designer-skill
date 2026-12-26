@@ -117,9 +117,25 @@ The five board cases, nine OS and Python combinations, KiCad 8/9/10, Bandit and 
 
 ## v0.7.2 acceptance measurements
 
-Run each acceptance case with the same KiCad release, libraries and machine. Compare the standard Demo 3 exports with previews enabled for the cold-run benchmark. Record the three slowest stages from `stage_timings_s` and measure the warm rerun separately. On the Windows 10.0.8 v0.7.1 reference run, verification took 126.970 s, zone refill took 117.483 s, and routing took 28.987 s. Compare the 30% target against a same-machine baseline.
+All runs below were executed on the same Windows host with local KiCad **10.0.8** (`kicad-cli` + headless `pcbnew`) and Python **3.14.6**, using `demo/run_acceptance.py` (`--no-cache --export-review-bundle`).
 
-The CI jobs include Demo 4 and enforce its electrical, power, DDR3L length, and manufacturing criteria. Demo 5 preflight reports the unsupported package and memory topology. The test does not require a routed manufacturing package for Demo 5.
+### Demo 3 Cold-Run Speed Comparison (same machine vs `v0.7.1` commit `083175b`)
+
+| Build | Elapsed | Top 3 `stage_timings_s` | `ERC / Unconn / DRC / SI` | `PI-001` |
+| :--- | ---: | :--- | :---: | :---: |
+| `v0.7.1` baseline (`083175b`) | `142.156 s` | `zone_refill: 78.938 s`, `routing: 22.281 s`, `verification: 19.703 s` | `0 / 0 / 0 / (0, 7)` | `7` |
+| `v0.7.2` current | **`86.907 s`** (**`-38.9%`**) | `zone_refill: 35.063 s`, `routing: 24.844 s`, `verification: 14.468 s` | `0 / 0 / 0 / (0, 2)` | **`2`** |
+| `v0.7.2` `demo3-multipage` (`--skip-preview`) | `88.312 s` | `zone_refill: 35.047 s`, `routing: 25.828 s`, `verification: 15.782 s` | `0 / 0 / 0 / (0, 2)` | **`2`** |
+
+`demo/compare_acceptance.py` exited `0` (`-38.9%`, exceeding the `>= 30%` target). Concurrent preview + export execution reduced `preview` wall time overhead to `0.0 s`, and non-background zone outline protection plus high-current split-plane routing cut Demo 3 `zone_refill` from `78.938 s` to `35.063 s`. Remaining Demo 3 `PI-001` items are two congested `+5V` `F.Cu<->B.Cu` single-barrel transitions (`[174.25, 106.25]` and `[174.25, 120.75]`).
+
+### Demo 2, Reference 4-Layer, Demo 4 & Demo 5
+
+- **`demo2_stm32_data_logger`**: `PASS` (`48.313 s`, `ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI(err=0, warn=0)`, `SI-007=0`, direct `--audit-only` passed).
+- **`reference_4l_highspeed_eth`**: `PASS` (`92.235 s`, `ERC=0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI(err=0, warn=2 [SI-003])`, `SI-007=0`, direct `--audit-only` passed).
+- **`demo4_fpga_ddr3l_carrier` (WIP benchmark — not yet passing)**: Latest solo KiCad 10.0.8 run (`251.578 s`, `routing: 220.563 s`, `zone_refill: 17.796 s`, `verification: 11.625 s`) reached `ERC=0`, `DRC=0`, `SI(err=0, warn=0)`, **`SI-007=0`**, and **`PI-001=0`**, with **9 of 11** `DDR3L_BYTE0` nets routed (matched lengths `55.0015`–`60.0425 mm`). Three connections remain unrouted (`DDR_DQ2` `U1.L1 -> U2.F2`, `DDR_DQ3` `U1.D1 -> U2.F8`, and `+1V8` `U1.L8 -> U1.F9`), keeping `DDR3L_BYTE0` skew at `56.3225 mm` (vs `0.25 mm` target) and blocking BOM/CPL/Gerber export.
+- **`demo5_fpga_sfp_frontier`**: Preflight honestly reports the unsupported large-BGA (`> 256` balls) and multi-drop fly-by DDR/VTT topology without hanging or emitting a passing fabrication pack.
+- **Built-in subcircuit blocks (`resources/blocks/`)**: All **11** blocks (including `usb_c_power_esd`, `ldo_1v8_1v0`, and `can_rs485_transceiver`) pass contract expansion, deep validation, and live KiCad 10 scaffold/ERC smoke checks (`tests/test_blocks_v072.py`).
 
 ## 4. Honest Failure Modes & `--lock` / Manual Intervention Cases
 

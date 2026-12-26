@@ -205,13 +205,13 @@ def _segment_candidates_for_net(
 
 def _find_partial_meander(router, net, layer, start, end, remaining, width, min_amplitude_mm):
     """Let several short open spans contribute to a large length correction."""
-    for portion in (1.0, 0.5, 0.25, 0.125):
+    for portion in (1.0, 0.5, 0.25, 0.125, 0.0625):
         delta = remaining * portion
         # Preserve the full-target fine correction, and bound coarse fallback work.
-        if portion < 1.0 and delta < 0.6:
+        if portion < 1.0 and delta < 0.25:
             break
         pts = None
-        if delta >= 0.6:
+        if delta >= 0.25:
             pts = router._try_chamfered_trombone_on_segment(net, layer, *start, *end, delta, width)
         if pts is None:
             pts = router._try_uniform_meander_on_segment(
@@ -294,10 +294,12 @@ def apply_byte_lane_trombones(
     min_amplitude_mm: float = DEFAULT_MIN_AMPLITUDE_MM,
     tolerance_mm: float = DEFAULT_TOLERANCE_MM,
     clearance_3w_factor: float = DEFAULT_CLEARANCE_3W_FACTOR,
-    max_passes: int = 12,
+    max_passes: int = 20,
 ) -> dict[str, Any]:
     """Apply 3W-cleared trombones/meanders to `targets` on `router` by wrapping meander checks."""
     orig_check = router._check_meander_polyline_ok
+
+    eff_factor = clearance_3w_factor
 
     def _check_with_3w(
         short_net: str,
@@ -311,7 +313,7 @@ def apply_byte_lane_trombones(
     ) -> bool:
         if not orig_check(short_net, layer, x1, y1, x2, y2, meander_pts, hw):
             return False
-        return _passes_3w_foreign_clearance(router, short_net, layer, meander_pts, hw, clearance_3w_factor)
+        return _passes_3w_foreign_clearance(router, short_net, layer, meander_pts, hw, eff_factor)
 
     results: dict[str, dict[str, Any]] = {}
     total_mods = 0
@@ -327,11 +329,38 @@ def apply_byte_lane_trombones(
                 delta_mm,
                 min_amplitude_mm=min_amplitude_mm,
                 tolerance_mm=tolerance_mm,
-                clearance_3w_factor=clearance_3w_factor,
+                clearance_3w_factor=eff_factor,
                 max_passes=max_passes,
             )
             results[net] = res
             total_mods += int(res["segments_modified"])
+
+        if clearance_3w_factor > 2.0:
+            eff_factor = 2.0
+            for net in sorted(n for n, r in results.items() if r["status"] != "matched"):
+                prev = results[net]
+                rem = float(prev["remaining_mm"])
+                if rem <= tolerance_mm:
+                    continue
+                res2 = _tune_single_net(
+                    router,
+                    net,
+                    rem,
+                    min_amplitude_mm=min_amplitude_mm,
+                    tolerance_mm=tolerance_mm,
+                    clearance_3w_factor=eff_factor,
+                    max_passes=max_passes,
+                )
+                if int(res2["segments_modified"]) > 0:
+                    total_mods += int(res2["segments_modified"])
+                    results[net] = {
+                        "net": net,
+                        "target_delta_mm": prev["target_delta_mm"],
+                        "added_mm": round(float(prev["added_mm"]) + float(res2["added_mm"]), 4),
+                        "remaining_mm": res2["remaining_mm"],
+                        "segments_modified": int(prev["segments_modified"]) + int(res2["segments_modified"]),
+                        "status": res2["status"],
+                    }
     finally:
         router._check_meander_polyline_ok = orig_check  # type: ignore[method-assign]
 

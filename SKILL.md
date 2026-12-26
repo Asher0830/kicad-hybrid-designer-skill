@@ -161,5 +161,6 @@ Before creating or editing `design.json`, classify the user's starting point:
 
 - To review an existing project, run `python scripts/run_pipeline.py --audit-only board.kicad_pcb`. Optional `--bom`, `--cpl` and `--rail-currents` inputs provide assembly and power data. Review inferred settings and skipped checks in `reports/review_bundle.json`.
 - For a design contract, start with `python scripts/run_pipeline.py --spec design.json --validate-only`. Resolve preflight errors before placing or routing.
+- Built-in reusable blocks (`blocks` field in `design.json`, stored under `resources/blocks/`): `buck_1v0_tlv62569`, `buck_1v8_tlv62569`, `buck_3v3_2a`, `can_rs485_transceiver`, `diy_5v_check_header`, `esp32_min_sys`, `i2c_pullups`, `ldo_1v8_1v0`, `ldo_3v3_ams1117`, `usb_c_5v_cc`, `usb_c_power_esd`.
 - Iterate with `--skip-preview` and read `reports/actionable_fixes.txt`. Check the full reports for electrical and manufacturing decisions. Leave caching enabled for an unchanged generated project or pass `--no-cache` to reproduce the full run.
 - Run the final pass with previews and `--export-dir`. Confirm the iron laws, return-path checks, and manufacturing outputs before handing the files to fabrication.

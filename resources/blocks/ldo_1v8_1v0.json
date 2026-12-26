@@ -1,0 +1,106 @@
+{
+  "block_name": "ldo_1v8_1v0",
+  "description": "Dual low-noise SOT-23-5 fixed LDO rails (+1V8 and +1V2) fed from +3V3 with local decoupling",
+  "netclasses": {
+    "POWER": [
+      "+3V3",
+      "+1V8",
+      "+1V2",
+      "GND"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U_LDO_1V8",
+      "value": "AP2112K-1.8",
+      "lib_id": "Regulator_Linear:AP2112K-1.8",
+      "footprint": "Package_TO_SOT_SMD:SOT-23-5",
+      "lcsc": "C347377",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND",
+        "3": "+3V3",
+        "4": "NC",
+        "5": "+1V8"
+      }
+    },
+    {
+      "ref": "C_LDO18_IN",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_LDO18_OUT",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "pins": {
+        "1": "+1V8",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "U_LDO_1V0",
+      "value": "AP2112K-1.2",
+      "lib_id": "Regulator_Linear:AP2112K-1.2",
+      "footprint": "Package_TO_SOT_SMD:SOT-23-5",
+      "lcsc": "C48105",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND",
+        "3": "+3V3",
+        "4": "NC",
+        "5": "+1V2"
+      }
+    },
+    {
+      "ref": "C_LDO10_IN",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C_LDO10_OUT",
+      "value": "1uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C15849",
+      "pins": {
+        "1": "+1V2",
+        "2": "GND"
+      }
+    }
+  ],
+  "placement": {
+    "groups": [
+      {
+        "anchor": "U_LDO_1V8",
+        "members": [
+          "C_LDO18_IN",
+          "C_LDO18_OUT"
+        ],
+        "max_dist_mm": 5.0
+      },
+      {
+        "anchor": "U_LDO_1V0",
+        "members": [
+          "C_LDO10_IN",
+          "C_LDO10_OUT"
+        ],
+        "max_dist_mm": 5.0
+      }
+    ]
+  }
+}

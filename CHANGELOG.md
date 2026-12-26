@@ -6,12 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- Add the PCB-only review entry point, read-only SI-007 and SI-008 checks, and compact repair summaries.
-- Add a validation-only command and track generated inputs for safe cache reuse across audit and routing changes.
-- Run independent native fabrication exports in parallel and assemble the pack after they finish.
-- Add the DDR3L carrier acceptance case and an explicit preflight report for unsupported large-BGA or multidrop DDR designs.
-- Add named built-in blocks with three TLV62569 rails from Demo 3. Validate the block in the destination board before fabrication.
-- Run KiCad 10 acceptance on Ubuntu with native pcbnew bindings. Keep the KiCad 8 and 9 container checks.
+- Add the PCB-only review entry point (`--audit-only`), read-only `SI-007` (split-plane crossings) and `SI-008` (return stitching vias) checks, and compact `actionable_fixes` summaries (`<= 30` lines).
+- Refined `SI-007` to avoid classifying single-ended `DEFAULT` `*_N` nets (e.g., `CAN1_TERM_N`) as differential pairs and to forgive pairs of overlapping local via antipads on continuous reference planes while still flagging 3+ via slots and plane transitions.
+- Add a validation-only command (`--validate-only`) and track generated inputs for safe cache reuse across audit and routing changes.
+- Run independent native fabrication exports in parallel (`max_workers=5`) and overlap preview rendering with export when all four Iron Laws pass; Demo 3 cold-run time improved `-38.9%` on the same KiCad 10.0.8 host (`142.156 s -> 86.907 s`, `PI-001: 7 -> 2`).
+- Protect non-background inner-plane zone outlines during split-plane recovery, route high-current split rails off inner planes first, cap recovery A* expansions (`15000`), and polish recovered traces to eliminate sharp `SI-001` bends.
+- Enable VIP fan-out for `< 0.95 mm` pitch BGAs (deferring poured-less power escapes and fine-pitch signal escapes so neighboring VIP vias can land first), add diagonal `< 0.45 mm` BFS escape steps, prioritize `length_groups` nets in A*, and add `0.25 mm` partial meander + `2W` fallback passes in `ddr_tuning.py`.
+- Lower `Low-Voltage Reference Plane Clearance` in `resources/high_speed_4layer.kicad_dru` to `0.15 mm` so `0.45 mm` VIP vias on `0.80 mm` pitch BGAs retain copper webs to inner reference planes.
+- Add the DDR3L carrier acceptance case (`demo4_fpga_ddr3l_carrier`, currently WIP: `ERC=0`, `DRC=0`, `SI=0`, `PI-001=0`, `9/11` byte-lane nets routed) and an explicit preflight report for unsupported large-BGA or multidrop DDR designs (`demo5_fpga_sfp_frontier`).
+- Add named built-in blocks (`buck_1v0_tlv62569`, `buck_1v8_tlv62569`, `buck_3v3_2a`, `usb_c_power_esd`, `ldo_1v8_1v0`, `can_rs485_transceiver`) bringing `resources/blocks/` to 11 validated blocks (`tests/test_blocks_v072.py`).
+- Run KiCad 10 acceptance on Ubuntu with native `pcbnew` bindings. Keep the KiCad 8 and 9 container checks.
 
 ## [0.7.1] - 2026-12-24
 

@@ -18,7 +18,7 @@ if __package__ == "scripts._routing":
         DIFF_SKEW_DEFAULT_BY_NETCLASS as _DIFF_SKEW_DEFAULT,
         HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
     )
-    from .._sexp import find_all_sub, find_sub, is_gnd_name, parse_xy
+    from .._sexp import find_all_sub, find_sub, is_gnd_name, parse_xy, resolve_net_name
     from .common import (
         RoutingRules,
         _pad_matches_layer,
@@ -40,7 +40,7 @@ else:
         DIFF_SKEW_DEFAULT_BY_NETCLASS as _DIFF_SKEW_DEFAULT,
         HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
     )
-    from _sexp import find_all_sub, find_sub, is_gnd_name, parse_xy
+    from _sexp import find_all_sub, find_sub, is_gnd_name, parse_xy, resolve_net_name
     from _routing.common import (
         RoutingRules,
         _pad_matches_layer,
@@ -835,6 +835,8 @@ class BoardRouter:
         # Copper pours (for inner-layer plane detection, including auto_island placeholders)
         self.pours_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.plane_layers: set[str] = set()
+        self._foreign_plane_polys: dict[str, list[tuple[str, list[tuple[float, float]], tuple[float, float, float, float]]]] = defaultdict(list)
+        self.measured_plane_islands: dict[str, list[list[str]]] = {}
         for _, pour_meta in extract_pcb_pours(pcb_root, self.id_to_name):
             p_net = str(pour_meta.get("net") or "").strip()
             p_layer = str(pour_meta.get("layer") or "").strip()
@@ -868,6 +870,53 @@ class BoardRouter:
         self.signal_layers = [ly for ly in self.layers if ly not in self.plane_layers]
         if not self.signal_layers:
             self.signal_layers = list(self.layers)
+        self._index_filled_plane_polygons(pcb_root)
+
+    def _index_filled_plane_polygons(self, pcb_root) -> None:
+        """Record non-background inner-plane zone outlines so recovery avoids slicing foreign islands."""
+        board_area = max(1.0, (self.max_x - self.origin_x) * (self.max_y - self.origin_y))
+        for item in pcb_root:
+            if not isinstance(item, list) or not item or item[0] != "zone":
+                continue
+            if find_sub(item, "keepout") is not None:
+                continue
+            net_name_sub = find_sub(item, "net_name")
+            net_sub = find_sub(item, "net")
+            znet = str(net_name_sub[1]).strip() if net_name_sub and len(net_name_sub) >= 2 else ""
+            if not znet and net_sub and len(net_sub) >= 2:
+                znet = resolve_net_name(str(net_sub[1]), self.id_to_name)
+            if not znet:
+                continue
+            layer_sub = find_sub(item, "layer")
+            ly = str(layer_sub[1]) if layer_sub and len(layer_sub) >= 2 else ""
+            if ly not in self.plane_layers:
+                continue
+            poly_node = find_sub(item, "polygon")
+            pts_node = find_sub(poly_node, "pts") if poly_node else None
+            if not pts_node:
+                continue
+            pts = [(float(xy[1]), float(xy[2])) for xy in find_all_sub(pts_node, "xy") if len(xy) >= 3]
+            if len(pts) < 3:
+                continue
+            area = 0.5 * abs(sum(pts[i][0] * pts[i - 1][1] - pts[i - 1][0] * pts[i][1] for i in range(len(pts))))
+            if area > 0.85 * board_area:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            self._foreign_plane_polys[ly].append((znet, pts, (min(xs), min(ys), max(xs), max(ys))))
+
+    def _hits_foreign_plane_zone(self, net: str, layer: str, x: float, y: float) -> bool:
+        if not self.measured_plane_islands or layer not in self.plane_layers:
+            return False
+        polys = self._foreign_plane_polys.get(layer)
+        if not polys:
+            return False
+        for znet, pts, (x0, y0, x1, y1) in polys:
+            if znet == net or x < x0 or x > x1 or y < y0 or y > y1:
+                continue
+            if _point_in_poly(x, y, pts):
+                return True
+        return False
 
     def _init_electrical_pads(self):
         # Separate NPTH and electrical pads
@@ -2773,6 +2822,8 @@ class BoardRouter:
     ) -> bool:
         """Exact uncached reference point feasibility check (retained for parity verification)."""
         r_check = self.via_radius if is_via else hw
+        if (not is_via) and self._hits_foreign_plane_zone(net, layer, x, y):
+            return False
         if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
             return False
         if is_via and self._via_hits_ep_interior(
@@ -3040,6 +3091,8 @@ class BoardRouter:
                 if sv == _STATIC_FREE:
                     return self._dynamic_point_ok(net, layer, x, y, r_check, True, False)
 
+        if (not is_via) and self._hits_foreign_plane_zone(net, layer, x, y):
+            return False
         if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
             return False
         if is_via and self._via_hits_ep_interior(
@@ -3544,6 +3597,13 @@ class BoardRouter:
         stub_mode: bool = False,
         ignore_pad_ids: set[int] | None = None,
     ) -> bool:
+        if self.measured_plane_islands and layer in self.plane_layers:
+            if (
+                self._hits_foreign_plane_zone(net, layer, x1, y1)
+                or self._hits_foreign_plane_zone(net, layer, x2, y2)
+                or self._hits_foreign_plane_zone(net, layer, 0.5 * (x1 + x2), 0.5 * (y1 + y2))
+            ):
+                return False
         if not stub_mode and ignore_pad_ids is None:
             cached = self._static_track_cache.get((layer, round(hw, 4)))
             if cached is not None:
@@ -10123,6 +10183,16 @@ def _classify_routing_tiers(target_nets, router, rules):
 
     candidate_nets = sorted(target_nets) if target_nets is not None else sorted(router.net_pads.keys())
     diff_nets_set = set(router.diff_net_to_pair.keys())
+    length_group_nets: set[str] = set()
+    for lg in ((router.contract or {}).get("length_groups") or ()):
+        if isinstance(lg, dict):
+            ref_n = str(lg.get("reference_net") or "").strip()
+            if ref_n:
+                length_group_nets.add(ref_n)
+            for m in (lg.get("members") or ()):
+                ms = str(m or "").strip()
+                if ms:
+                    length_group_nets.add(ms)
 
     for net in candidate_nets:
         if len(router.net_pads.get(net) or ()) < 2:
@@ -10136,7 +10206,7 @@ def _classify_routing_tiers(target_nets, router, rules):
             power_nets.append(net)
         elif "RF_50" in ncs or "HS_CLK" in ncs:
             rf_clk_nets.append(net)
-        elif "SPI" in ncs:
+        elif "SPI" in ncs or net in length_group_nets:
             spi_nets.append(net)
         else:
             low_speed_nets.append(net)

@@ -53,3 +53,58 @@ class TestIslandWidth(unittest.TestCase):
         nodes = [{"ref": ref, "num": "1"} for ref in ("J1", "J2", "J3")]
         router.measured_plane_islands = {"+5V": [["J1.1", "J2.1"], ["J3.1"]]}
         self.assertEqual(router._net_connected_islands("+5V", nodes), [nodes[:2], nodes[2:]])
+
+    def test_plane_recovery_avoids_foreign_filled_plane_polygons(self):
+        pcb = parse_sexp("""(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (3 "In3.Cu" signal) (31 "B.Cu" signal))
+            (net 1 "+1V0") (net 2 "+1V8")
+            (zone (net 1) (net_name "+1V0") (layer "In3.Cu")
+                (polygon (pts (xy 2 2) (xy 10 2) (xy 10 10) (xy 2 10)))
+            )
+            (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+        )""")
+        router = BoardRouter(pcb, RoutingRules())
+        self.assertFalse(router._hits_foreign_plane_zone("+1V8", "In3.Cu", 6.0, 6.0))
+        router.measured_plane_islands = {"+1V8": [["U1.1"], ["U1.2"]]}
+        self.assertTrue(router._hits_foreign_plane_zone("+1V8", "In3.Cu", 6.0, 6.0))
+        self.assertFalse(router._hits_foreign_plane_zone("+1V0", "In3.Cu", 6.0, 6.0))
+        self.assertFalse(router._hits_foreign_plane_zone("+1V8", "In3.Cu", 15.0, 15.0))
+        self.assertFalse(router.seg_ok("+1V8", "In3.Cu", 1.0, 6.0, 11.0, 6.0, 0.15))
+
+    def test_plane_recovery_retries_once_if_still_split(self):
+        import tempfile
+        from pathlib import Path
+        from scripts import run_pipeline
+
+        pcb_text = """(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (3 "In3.Cu" signal) (31 "B.Cu" signal))
+            (net 1 "+1V8")
+        )"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = Path(tmp) / "board.kicad_pcb"
+            pcb.write_text(pcb_text, encoding="utf-8")
+            calls = []
+
+            def fake_astar(*args, **kwargs):
+                calls.append(kwargs.get("target_nets"))
+                return {"status": "passed"}
+
+            def fake_conn(_root):
+                if len(calls) < 2:
+                    return {"incomplete_nets": [{"net": "+1V8", "islands": [{"pads": ["U1.1"]}, {"pads": ["C1.1"]}]}]}
+                return {"incomplete_nets": []}
+
+            contract = {"pours": [{"net": "+1V8", "layer": "In3.Cu"}]}
+            routing_stage = {"astar": {"plane_nets_via_only": ["+1V8"]}}
+            refill_ok = {"status": "refilled_pcbnew", "unfilled_after": 0, "ast_unfilled_zones_skipped": False}
+            with patch.object(run_pipeline, "_stage_refill_zones", return_value=refill_ok), \
+                 patch.object(run_pipeline, "check_pcb_connectivity", side_effect=fake_conn), \
+                 patch.object(run_pipeline, "route_pcb_astar", side_effect=fake_astar):
+                run_pipeline._stage_refill_and_recover(
+                    pcb_path=pcb, pro_path=Path(tmp) / "x.kicad_pro", dru_path=Path(tmp) / "x.kicad_dru",
+                    eff_contract=contract, fab_mode="jlcpcb-4l-highspeed", routing_stage=routing_stage,
+                    kicad_cli=None, skip_kicad_cli=True, forbid_diff_vias=False, power_widening=True,
+                )
+            self.assertEqual(calls, [{"+1V8"}, {"+1V8"}])
+            self.assertEqual(routing_stage["plane_island_recovery"]["fallback_recovered_nets"], ["+1V8"])
+

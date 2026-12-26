@@ -1,0 +1,67 @@
+{
+  "block_name": "can_rs485_transceiver",
+  "description": "Industrial MAX3485 RS-485 transceiver with 120-ohm termination resistor and decoupling capacitor",
+  "netclasses": {
+    "POWER": [
+      "+3V3",
+      "GND"
+    ],
+    "DIFF_PAIR": [
+      "RS485_A",
+      "RS485_B"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U_RS485",
+      "value": "MAX3485ESA",
+      "lib_id": "Interface_UART:MAX3485",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "lcsc": "C8963",
+      "pins": {
+        "1": "RS485_RX",
+        "2": "RS485_DE",
+        "3": "RS485_DE",
+        "4": "RS485_TX",
+        "5": "GND",
+        "6": "RS485_A",
+        "7": "RS485_B",
+        "8": "+3V3"
+      }
+    },
+    {
+      "ref": "R_RS485_TERM",
+      "value": "120",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "lcsc": "C22787",
+      "pins": {
+        "1": "RS485_A",
+        "2": "RS485_B"
+      }
+    },
+    {
+      "ref": "C_RS485_DEC",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "lcsc": "C14663",
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      }
+    }
+  ],
+  "placement": {
+    "groups": [
+      {
+        "anchor": "U_RS485",
+        "members": [
+          "R_RS485_TERM",
+          "C_RS485_DEC"
+        ],
+        "max_dist_mm": 6.0
+      }
+    ]
+  }
+}
