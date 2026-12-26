@@ -35,3 +35,11 @@ class TestReturnPath(unittest.TestCase):
         stitch = {"net": "GND", "at": (6, 5), "layers": ["F.Cu", "In1.Cu"], "size": 0.4}
         self.assertEqual(len(run(segs, zones, [via, stitch])[1]), 1)
         self.assertEqual(run(segs, zones, [via, {**stitch, "layers": ["F.Cu", "B.Cu"]}])[1], [])
+
+    def test_local_launch_is_distinct_from_through_gap(self):
+        zones = [plane("In1.Cu", x1=1)]
+        launch = {"net": "USB_P", "at": (0.25, 4), "size": 0.4, "layers": ["F.Cu", "B.Cu"]}
+        gap = run([track("F.Cu", (0.25, 4), (5, 4))], zones, [launch])[0]
+        self.assertEqual(gap, [])
+        changed = {**launch, "net": "FOREIGN"}
+        self.assertEqual(len(run([track("F.Cu", (0.25, 4), (5, 4))], zones, [changed])[0]), 1)

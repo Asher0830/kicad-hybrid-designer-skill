@@ -7,10 +7,7 @@ import re
 import time
 from pathlib import Path
 
-if __package__ == "scripts._scaffold":
-    from .._routing.bga_fanout import MAX_BGA_BALLS
-else:
-    from _routing.bga_fanout import MAX_BGA_BALLS
+from .contract import MAX_BGA_BALLS
 
 _BALL_COUNT = re.compile(r"(?:BGA|FBG|FFG|FGG|FTG|CSGA|CLG)[_-]?(\d{3,4})(?!\d)", re.I)
 _DDR3 = re.compile(r"DDR3|MT41[JK]|AS4C\w+16D3|K4B[1248]", re.I)

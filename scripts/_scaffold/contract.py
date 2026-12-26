@@ -69,6 +69,9 @@ def new_uuid() -> QuotedStr:
     return QuotedStr(str(uuid.uuid4()))
 
 
+MAX_BGA_BALLS = 256
+
+
 def _rf(val: float) -> float:
     """Round floating-point coordinates cleanly and normalize -0.0 to 0.0."""
     rounded = round(float(val), 6)

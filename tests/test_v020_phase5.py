@@ -530,6 +530,7 @@ class TestPhase5DocsStdlibAndHygiene(unittest.TestCase):
             "scripts",
             "audit_si_emc", "calc_impedance",
             "kicad_gate",
+            "run_pipeline",
             "optimize_placement",
             "route_freerouting",
             "validate_gerbers",

@@ -9240,6 +9240,97 @@ class BoardRouter:
                     return (cx, cy)
         return None
 
+    def _isolated_power_via_blocker(self, entry, existing):
+        """Check that endpoint-preserving displacement leaves every copper junction intact."""
+        layer, signal = entry["layer"], entry["net"]
+        a, b = entry["start"], entry["end"]
+        radius = 0.5 * float(entry["width_mm"])
+        for pad in self.net_pads.get(signal, ()):
+            if _pad_matches_layer(layer, pad) and _segment_to_pad_edge_dist(a, b, pad) <= radius + 0.15:
+                return False
+        for net, x, y, vr in self.vias:
+            if net == signal and min(math.dist((x, y), a), math.dist((x, y), b)) > 0.05:
+                if point_to_segment_dist((x, y), a, b) <= vr + radius:
+                    return False
+        for other in self._near_segs(layer, min(a[0], b[0]) - 0.5, min(a[1], b[1]) - 0.5,
+                                     max(a[0], b[0]) + 0.5, max(a[1], b[1]) + 0.5):
+            if other is existing or other[0] != signal:
+                continue
+            c, d = (other[1], other[2]), (other[3], other[4])
+            if min(math.dist(q, end) for q in (c, d) for end in (a, b)) <= 0.001:
+                continue
+            if segment_to_segment_dist(a, b, c, d) <= radius + other[5] + 0.001:
+                return False
+        # A same-net zone might be the only connection along the original trace.
+        return not any(pour.get("layer") == layer for pour in self.pours_by_net.get(signal, ()))
+
+    def _try_displace_via_blocker(self, entry, existing, net, anchor, bridge_layers, bridge_width):
+        layer, signal = entry["layer"], entry["net"]
+        a, b = entry["start"], entry["end"]
+        length = math.dist(a, b)
+        dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+        radius = existing[5]
+        original_index = self.segs[layer].index(existing)
+        self.segs[layer].pop(original_index)
+        self._remove_seg_from_grid(layer, existing)
+        self._rebuild_node_vecs_for_net(signal)
+        for shift in (0.25, -0.25, 0.40, -0.40, 0.55, -0.55):
+            ramp = abs(shift) + 0.25
+            c = (_rf(a[0] + dx * ramp - dy * shift), _rf(a[1] + dy * ramp + dx * shift))
+            d = (_rf(b[0] - dx * ramp - dy * shift), _rf(b[1] - dy * ramp + dx * shift))
+            if not all(self._in_board_margin(*p, radius) for p in (c, d)):
+                continue
+            legs = ((a, c), (c, d), (d, b))
+            if not self.angle_ok(signal, layer, *a, c[0] - a[0], c[1] - a[1], min_deg=90):
+                continue
+            if not self.angle_ok(signal, layer, *b, d[0] - b[0], d[1] - b[1], min_deg=90):
+                continue
+            if not all(self.seg_ok(signal, layer, *p, *q, radius) for p, q in legs):
+                continue
+            shifted = [(signal, *p, *q, radius) for p, q in legs]
+            for segment in shifted:
+                self.segs[layer].append(segment)
+                self._index_seg(layer, segment)
+            spot = self._find_parallel_via_spot(net, *anchor, bridge_layers, bridge_width)
+            if spot:
+                self.new_segments.remove(entry)
+                self.new_segments.extend({**entry, "start": p, "end": q} for p, q in legs)
+                self._rebuild_node_vecs_for_net(signal)
+                return spot
+            for segment in shifted:
+                self.segs[layer].remove(segment)
+                self._remove_seg_from_grid(layer, segment)
+        self.segs[layer].insert(original_index, existing)
+        self._index_seg(layer, existing)
+        self._rebuild_node_vecs_for_net(signal)
+        return None
+
+    def _make_room_for_power_via(self, net, anchor, bridge_layers, bridge_width):
+        # Only displace one generated, unlocked slow signal segment, with fixed endpoints.
+        # Edits stay provisional until the via and every bridge clear the board rules.
+        eligible = []
+        for entry in self.new_segments:
+            signal, layer = entry["net"], entry["layer"]
+            if signal == net or signal in self.diff_net_to_pair or entry.get("locked") or entry.get("role") != "signal":
+                continue
+            if is_gnd_name(signal) or {c.upper() for c in self.rules.net_classes(signal)} - {"DEFAULT", "LOGIC"}:
+                continue
+            a, b = entry["start"], entry["end"]
+            if not 2.5 <= math.dist(a, b) <= 8.0 or self._seg_in_bga_or_courtyard(layer, *a, *b):
+                continue
+            distance = point_to_segment_dist(anchor, a, b)
+            if distance <= 1.55:
+                eligible.append((distance, entry))
+        for _, entry in sorted(eligible, key=lambda item: item[0])[:4]:
+            layer = entry["layer"]
+            coords = (entry["net"], *entry["start"], *entry["end"])
+            existing = next((segment for segment in self.segs[layer] if segment[:5] == coords), None)
+            if existing and self._isolated_power_via_blocker(entry, existing):
+                spot = self._try_displace_via_blocker(entry, existing, net, anchor, bridge_layers, bridge_width)
+                if spot:
+                    return spot
+        return None
+
     def stitch_parallel_power_vias(self) -> dict[str, Any]:
         """Add parallel stitching vias beside under-capacity non-BGA POWER transitions."""
         res: dict[str, Any] = {"added_vias": 0, "skipped_bga": [], "skipped_congested": [], "by_rail": {}}
@@ -9302,6 +9393,8 @@ class BoardRouter:
                 added_here = 0
                 for _ in range(needed):
                     spot = self._find_parallel_via_spot(net, anchor_x, anchor_y, bridge_layers, bw)
+                    if spot is None:
+                        spot = self._make_room_for_power_via(net, (anchor_x, anchor_y), bridge_layers, bw)
                     if spot is None:
                         break
                     cx, cy = spot

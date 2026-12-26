@@ -7,8 +7,9 @@
   (constraint clearance (min 0.15mm))
 )
 
+# Reference GND zones use the zone fill clearance. Retain lateral separation for traces and other rails.
 (rule "High-Speed 3W Crosstalk Clearance"
-  (condition "A.NetClass == 'HS_CLK' || A.NetClass == 'SPI' || A.NetClass == 'RF_50' || A.NetClass == 'DIFF_PAIR' || A.NetClass == 'USB_DIFF' || A.NetClass == 'ETH_DIFF' || A.NetClass == 'TMDS_DIFF' || A.NetClass == 'LVDS'")
+  (condition "!(A.Type == 'Zone' && A.NetName == 'GND') && !(B.Type == 'Zone' && B.NetName == 'GND') && (A.NetClass == 'HS_CLK' || A.NetClass == 'SPI' || A.NetClass == 'RF_50' || A.NetClass == 'DIFF_PAIR' || A.NetClass == 'USB_DIFF' || A.NetClass == 'ETH_DIFF' || A.NetClass == 'TMDS_DIFF' || A.NetClass == 'LVDS')")
   (constraint clearance (min 0.45mm))
 )
 
@@ -18,7 +19,7 @@
 )
 
 (rule "Power Rail Separation from High-Speed"
-  (condition "A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF' || B.NetClass == 'TMDS_DIFF' || B.NetClass == 'LVDS')")
+  (condition "!(A.Type == 'Zone' && A.NetName == 'GND') && !(B.Type == 'Zone' && B.NetName == 'GND') && (A.NetClass == 'POWER' && (B.NetClass == 'HS_CLK' || B.NetClass == 'SPI' || B.NetClass == 'RF_50' || B.NetClass == 'DIFF_PAIR' || B.NetClass == 'USB_DIFF' || B.NetClass == 'ETH_DIFF' || B.NetClass == 'TMDS_DIFF' || B.NetClass == 'LVDS'))")
   (constraint clearance (min 0.6mm))
 )
 

@@ -1,7 +1,11 @@
 """Power-island widening may grow copper on free cells only."""
 import unittest
+from unittest.mock import patch
 
 from scripts._routing.auto_island import _expand_narrow_cells
+from scripts._routing.astar import BoardRouter
+from scripts._routing.common import RoutingRules
+from scripts._sexp import parse_sexp
 
 
 class TestIslandWidth(unittest.TestCase):
@@ -18,3 +22,27 @@ class TestIslandWidth(unittest.TestCase):
         self.assertEqual(sum(mask[2 * ny + 2:2 * ny + 5]), 2)
         self.assertFalse(mask[3 * ny + 4])
         self.assertFalse(any(value and claimed[i] for i, value in enumerate(mask)))
+
+    def test_micro_shift_keeps_endpoints_or_restores_original_copper(self):
+        pcb = parse_sexp("""(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+            (net 1 "SIG") (net 2 "+5V")
+            (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+        )""")
+        for candidate in (None, (10.0, 11.4)):
+            with self.subTest(candidate=candidate):
+                router = BoardRouter(pcb, RoutingRules())
+                a, b = (8.0, 12.0), (12.0, 12.0)
+                router.commit_polyline("SIG", "F.Cu", [a, b], 0.2)
+                entry = router.new_segments[0]
+                segment = router.segs["F.Cu"][0]
+                with patch.object(router, "_find_parallel_via_spot", return_value=candidate):
+                    result = router._try_displace_via_blocker(entry, segment, "+5V", (10, 11), ["F.Cu"], 0.3)
+                self.assertEqual(result, candidate)
+                self.assertEqual(router.new_segments[0]["start"], a)
+                self.assertEqual(router.new_segments[-1]["end"], b)
+                if candidate is None:
+                    self.assertEqual(router.segs["F.Cu"], [segment])
+                    self.assertEqual(router.new_segments, [entry])
+                else:
+                    self.assertEqual(len(router.new_segments), 3)

@@ -173,7 +173,15 @@ def _small_openings(data: dict, layer: str):
                 yield pad["at"], min(pad.get("size", (0, 0))) / 2 + 0.4
 
 
-def _crossings(path, islands, openings):
+def _adjoins_own_launch(a, b, width, before, after, launches):
+    # A pad or via launch enters one local opening. A crossing has copper at both ends.
+    if width > 1.0 or bool(before) == bool(after):
+        return False
+    edge = b if before else a
+    return any(math.dist(edge, pos) <= radius + EPS for pos, radius in launches)
+
+
+def _crossings(path, islands, openings, launches=()):
     runs = list(_runs(path, islands))
     for idx, (net, a, b, width) in enumerate(runs):
         before = runs[idx - 1][0] if idx else None
@@ -182,6 +190,8 @@ def _crossings(path, islands, openings):
             yield a, 0.0, before, net
         elif not net:
             transition = before and after and before != after
+            if _adjoins_own_launch(a, b, width, before, after, launches):
+                continue
             if not transition and width <= GAP_LIMIT_MM + EPS:
                 continue
             if not transition and any(
@@ -273,13 +283,20 @@ def analyze_return_paths(data, *, classes, pairs, supply, groups, sample_arc, de
         coverage["skipped_reason"] = "No adjacent ground or supply plane geometry"
         return [], [], coverage
     openings = {ly: list(_small_openings(data, ly)) for ly in set(refs.values())}
+    launches = defaultdict(list)
+    for via in data.get("vias", ()):
+        launches[via["net"]].append((via["at"], via.get("size", 0.0) / 2))
+    for fp in data.get("footprints", ()):
+        for pad in fp.get("pads", ()):
+            if pad.get("net"):
+                launches[pad["net"]].append((pad["at"], min(pad.get("size", (0.0, 0.0))) / 2))
     gaps = []
     for (net, layer), tracks in paths.items():
         if layer not in refs:
             continue
         ref = refs[layer]
         for path in _paths(tracks, sample_arc):
-            for at, width, before, after in _crossings(path, planes[ref], openings[ref]):
+            for at, width, before, after in _crossings(path, planes[ref], openings[ref], launches[net]):
                 gaps.append({"net": net, "layer": layer, "reference_layer": ref, "at_mm": _coords(at),
                              "gap_mm": round(width, 4), "limit_mm": GAP_LIMIT_MM,
                              "before_net": before, "after_net": after, "severity": severity[net]})

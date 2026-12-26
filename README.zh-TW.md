@@ -143,6 +143,16 @@ python ./scripts/run_pipeline.py \
 - 後續修改 `design.json` 並對同一 `--out-dir` 重跑時，會自動執行 Forward ECO 增量更新，保留未鎖定零件座標與既有合法銅線。
 - 若驗證未過，請檢視 `<out-dir>/reports/pipeline_report.json` 中的 `repair_suggestions`（含板面座標與局部相對座標）。
 
+#### 審查既有 KiCad 板
+
+直接使用 PCB 檔檢查銅箔連通、組裝資料和高速回流路徑。
+
+```bash
+python ./scripts/run_pipeline.py --audit-only ./my_board.kicad_pcb --out-dir ./my_board_review
+```
+
+審查總表會列出推斷的參數和略過項目。若要在佈線前驗證設計合約，可搭配 --spec 使用 --validate-only。
+
 #### Scenario B：既有電路圖匯入並啟用唯讀保護（`--preserve-sch`）
 
 若已在 KiCad 繪製好 `.kicad_sch`，可直接用內建範本體驗：`import_schematic.py` 會匯出網表並轉為 Contract v2，接著由 `run_pipeline.py --preserve-sch` 以 SHA-256 保護原始 `.kicad_sch` 絕不被改寫：

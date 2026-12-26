@@ -8,13 +8,14 @@ from collections import defaultdict
 from typing import Any
 
 if __package__ == "scripts._routing":
+    from .._scaffold.contract import MAX_BGA_BALLS
     from .._sexp import is_gnd_name
 else:
+    from _scaffold.contract import MAX_BGA_BALLS
     from _sexp import is_gnd_name
 
 MIN_BGA_PITCH_MM = 0.80
 MAX_BGA_PITCH_MM = 1.27
-MAX_BGA_BALLS = 256
 _BGA_FP_HINTS = ("BGA", "FTG", "FBGA", "TFBGA", "LFBGA", "CSG", "PBGA")
 
 

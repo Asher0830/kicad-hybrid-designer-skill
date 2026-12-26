@@ -143,6 +143,16 @@ python ./scripts/run_pipeline.py \
 - Subsequent edits to `design.json` run Forward ECO automatically on the same `--out-dir`, preserving unlocked placement and valid copper.
 - If a check fails, inspect `<out-dir>/reports/pipeline_report.json` (`repair_suggestions` with exact board & local coordinates) before patching.
 
+#### Review a KiCad board
+
+Run an audit directly on a PCB to check copper connectivity, assembly data and high-speed return paths.
+
+```bash
+python ./scripts/run_pipeline.py --audit-only ./my_board.kicad_pcb --out-dir ./my_board_review
+```
+
+The review bundle lists inferred settings and any skipped checks. Use --validate-only with --spec to check a contract before routing.
+
 #### Scenario B: Existing Schematic Import (`--preserve-sch`, Read-Only Schematic Mode)
 
 Already designed your `.kicad_sch` in KiCad? Try the bundled sample schematic directly—`import_schematic.py` extracts the netlist into Contract v2, and `run_pipeline.py --preserve-sch` enforces SHA-256 read-only schematic protection so your `.kicad_sch` is never modified:
