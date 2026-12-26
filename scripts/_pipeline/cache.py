@@ -59,6 +59,7 @@ def compute_pipeline_hashes(
     forbid_diff_vias: bool = False,
     no_kicad_lib: bool = False,
     preserve_sch: bool = False,
+    routing_options: dict[str, Any] | None = None,
     hparams: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Compute hierarchical SHA-256 hashes for stage resume and placement caching."""
@@ -125,6 +126,9 @@ def compute_pipeline_hashes(
             "routes": eff_contract.get("routes") or [],
             "buses": eff_contract.get("buses") or [],
             "routing": routing_cfg,
+            "length_groups": eff_contract.get("length_groups") or [],
+            "rail_rules": eff_contract.get("fab") or {},
+            "routing_options": routing_options or {},
             "routing_strategy": eff_strategy,
             "forbid_diff_vias": bool(forbid_diff_vias),
         }
@@ -327,6 +331,39 @@ def save_stage_snapshot(
     meta["stages"][stage_name] = entry
     write_utf8_no_bom(cache_dir / _STAGE_META_FILE, json.dumps(meta, indent=2) + "\n")
     return snap_path
+
+
+def generated_project_fingerprints(paths: tuple[Path, ...]) -> dict[str, str]:
+    """Match only unedited KiCad objects that were produced by the pipeline."""
+    files = [path for path in paths if path.is_file()]
+    for path in paths:
+        if path.suffix == ".kicad_sch":
+            files.extend(sorted(path.parent.glob(f"{path.stem}_*.kicad_sch")))
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
+
+def same_generated_project(cache_dir: Path, paths: tuple[Path, ...]) -> bool:
+    try:
+        entry = _load_stage_meta(cache_dir)["stages"].get("pour") or {}
+        fingerprint = (entry.get("extra") or {}).get("generated_project")
+        return bool(fingerprint) and generated_project_fingerprints(paths) == fingerprint
+    except OSError:
+        return False
+
+
+def cached_project_stage(cache_dir: Path, paths: tuple[Path, ...], hashes: dict[str, str]) -> str | None:
+    """Select the earliest stage affected by changes to a pipeline-managed board."""
+    if not same_generated_project(cache_dir, paths):
+        return None
+    entry = _load_stage_meta(cache_dir)["stages"].get("pour") or {}
+    previous = entry.get("hashes") or {}
+    if previous.get("placement_sha256") != hashes.get("placement_sha256"):
+        return None
+    if previous.get("structure_sha256") != hashes.get("structure_sha256"):
+        return "rebuild"
+    if previous.get("routing_sha256") != hashes.get("routing_sha256"):
+        return "routing"
+    return "verify" if previous.get("pour_sha256") == hashes.get("pour_sha256") else "pour"
 
 
 def try_restore_stage_snapshot(

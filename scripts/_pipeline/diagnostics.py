@@ -553,9 +553,31 @@ def _suggest_connectivity_repairs(
         )
 
 
+def _suggest_return_repairs(findings: dict):
+    for item in findings.get("split_plane_crossings") or ():
+        net, layer, ref = item["net"], item["layer"], item["reference_layer"]
+        before, after = item["before_net"], item["after_net"]
+        issue = f"{before} to {after} boundary" if before and after and before != after else f"{item['gap_mm']} mm gap"
+        yield {
+            "priority": "high" if item["severity"] == "error" else "medium",
+            "source": "si_emc", "code": "SI-007", "at_mm": item["at_mm"], "target": net,
+            "message": f"{net} on {layer} crosses a {issue} on {ref}.",
+            "suggested_action": f"Move the trace over continuous reference copper or repair the zone on {ref} and refill.",
+        }
+    for item in findings.get("missing_return_stitches") or ():
+        target = item["reference_net"]
+        yield {
+            "priority": "medium", "source": "si_emc", "code": "SI-008",
+            "at_mm": item["via_at_mm"], "target": item["net"],
+            "message": f"Reference change across {item['reference_layers']} lacks a nearby {target} return via.",
+            "suggested_action": f"Check clearance near {item['suggested_at_mm']} and add a {target} via within {item['limit_mm']} mm.",
+        }
+
+
 def _suggest_si_repairs(si_report, suggestions):
     if si_report:
         findings = si_report.get("findings") or {}
+        suggestions.extend(_suggest_return_repairs(findings))
         for item in findings.get("acute_or_90deg_bends") or []:
             suggestions.append(
                 {

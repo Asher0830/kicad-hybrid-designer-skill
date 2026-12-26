@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kicad-version: ["8.0", "9.0", "10.0"]
+        kicad-version: ["8.0", "9.0"]
 
     steps:
       - uses: actions/checkout@v4
@@ -58,24 +58,38 @@ jobs:
             kicad/kicad:${{ matrix.kicad-version }} \
             python3 -m unittest discover -s tests -v
 
+  kicad-10-native:
+    name: KiCad 10.0 Live CLI Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-kicad10
+      - run: /usr/bin/python3 -m unittest discover -s tests -v
+
   acceptance:
     name: Board acceptance (${{ matrix.case }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        case: [demo1, demo2, ref4l, demo3, demo3-multipage]
+        case: [demo1, demo2, ref4l, demo3, demo3-multipage, demo4]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-kicad10
       - name: Run live KiCad 10 acceptance
-        shell: bash
-        run: docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "${{ github.workspace }}:/work" -w /work kicad/kicad:10.0 python3 demo/run_acceptance.py "${{ matrix.case }}"
+        env:
+          ACCEPTANCE_CASE: ${{ matrix.case }}
+        run: /usr/bin/python3 demo/run_acceptance.py "$ACCEPTANCE_CASE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: acceptance-${{ matrix.case }}
-          path: _acceptance/*/reports/
+          path: |
+            _acceptance/*/reports/
+            _acceptance/*/direct-audit/reports/
+            _acceptance/*/fab/gerber_validation.json
 
   security:
     name: Security Scan (Bandit)

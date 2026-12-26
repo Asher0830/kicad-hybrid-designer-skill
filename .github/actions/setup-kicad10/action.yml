@@ -1,0 +1,12 @@
+name: Install KiCad 10
+description: Install KiCad and native pcbnew bindings from the official Ubuntu PPA
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo add-apt-repository --yes ppa:kicad/kicad-10.0-releases
+        sudo apt-get update
+        sudo apt-get install --yes --install-recommends kicad
+        kicad-cli version | grep -E '^10[.]'
+        /usr/bin/python3 -c 'import pcbnew'

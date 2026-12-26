@@ -9218,7 +9218,7 @@ class BoardRouter:
         bw: float,
     ) -> tuple[float, float] | None:
         min_via_sep = max(self.via_size + self.base_clearance + 0.05, 0.60)
-        for r in (0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90):
+        for r in (0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 1.0, 1.1, 1.2, 1.35, 1.5):
             for deg in range(0, 360, 15):
                 ang = math.radians(deg)
                 cx = _rf(vx + r * math.cos(ang))

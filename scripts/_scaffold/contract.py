@@ -675,21 +675,36 @@ def _normalize_buses(
     return [_normalize_single_bus(bus, idx, board_copper_layers, is_single_sided) for idx, bus in enumerate(raw_buses)]
 
 
+def _included_paths(raw: dict[str, Any]) -> list[str]:
+    includes, blocks = raw.get("includes"), raw.get("blocks")
+    if includes is not None and not isinstance(includes, list):
+        raise ValueError("Contract 'includes' must be a list of relative or absolute JSON paths")
+    if blocks is not None and not isinstance(blocks, list):
+        raise ValueError("Contract 'blocks' must be a list of built-in block names")
+    library = Path(__file__).resolve().parents[2] / "resources" / "blocks"
+    known = {path.stem: path for path in library.glob("*.json")}
+    paths = list(includes or ())
+    for block in blocks or ():
+        if not isinstance(block, str) or block not in known:
+            raise ValueError(f"Unknown built-in block {block!r}")
+        paths.append(str(known[block]))
+    return paths
+
+
 def _load_and_merge_includes(
     raw: dict[str, Any],
     base_dir: Path | None,
     _seen: set[Path] | None = None,
 ) -> dict[str, Any]:
     """Recursively load and merge top-level `includes` subcircuit block JSON files."""
-    inc_list = raw.get("includes")
+    inc_list = _included_paths(raw)
     if not inc_list:
         return raw
-    if not isinstance(inc_list, list):
-        raise ValueError("Contract 'includes' must be a list of relative or absolute JSON paths")
 
     seen = set(_seen) if _seen else set()
     merged = copy.deepcopy(raw)
     merged.pop("includes", None)
+    merged.pop("blocks", None)
 
     acc_components: list[Any] = []
     acc_holes: list[Any] = []

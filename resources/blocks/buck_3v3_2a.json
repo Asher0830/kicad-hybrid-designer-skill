@@ -1,0 +1,167 @@
+{
+  "block_name": "buck_3v3_2a",
+  "description": "5 V to 3.3 V TLV62569 buck stage from Demo 3. Validate thermal and inductor ratings for the target load.",
+  "netclasses": {
+    "POWER": [
+      "+5V",
+      "+3V3",
+      "GND"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U7_buck_3v3_2a",
+      "value": "TLV62569DBV",
+      "lib_id": "Regulator_Switching:TLV62569DBV",
+      "footprint": "Package_TO_SOT_SMD:SOT-23-5",
+      "x_mm": 7.5,
+      "y_mm": 4.5,
+      "rot_deg": 0.0,
+      "locked": false,
+      "pins": {
+        "1": "EN_3V3",
+        "2": "GND",
+        "3": "SW_3V3",
+        "4": "+5V",
+        "5": "FB_3V3"
+      },
+      "lcsc": "C2071449",
+      "mpn": "TLV62569DBVR"
+    },
+    {
+      "ref": "L3_buck_3v3_2a",
+      "value": "2.2uH",
+      "lib_id": "Device:L",
+      "footprint": "Inductor_SMD:L_Changjiang_FNR4018S",
+      "x_mm": 7.5,
+      "y_mm": 10.5,
+      "rot_deg": 90.0,
+      "locked": false,
+      "pins": {
+        "1": "SW_3V3",
+        "2": "+3V3"
+      },
+      "lcsc": "C167218"
+    },
+    {
+      "ref": "C18_buck_3v3_2a",
+      "value": "10uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "x_mm": 3.0,
+      "y_mm": 3.5,
+      "rot_deg": 90.0,
+      "locked": false,
+      "pins": {
+        "1": "+5V",
+        "2": "GND"
+      },
+      "lcsc": "C15850"
+    },
+    {
+      "ref": "C19_buck_3v3_2a",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 3.0,
+      "y_mm": 7.5,
+      "rot_deg": 90.0,
+      "locked": false,
+      "pins": {
+        "1": "+5V",
+        "2": "GND"
+      },
+      "lcsc": "C14663"
+    },
+    {
+      "ref": "C20_buck_3v3_2a",
+      "value": "22uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "x_mm": 3.0,
+      "y_mm": 12.0,
+      "rot_deg": 90.0,
+      "locked": false,
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      },
+      "lcsc": "C45783"
+    },
+    {
+      "ref": "C21_buck_3v3_2a",
+      "value": "22uF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0805_2012Metric",
+      "x_mm": 3.0,
+      "y_mm": 16.0,
+      "rot_deg": 90.0,
+      "locked": false,
+      "pins": {
+        "1": "+3V3",
+        "2": "GND"
+      },
+      "lcsc": "C45783"
+    },
+    {
+      "ref": "R12_buck_3v3_2a",
+      "value": "100k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 12.0,
+      "y_mm": 3.0,
+      "rot_deg": 0.0,
+      "locked": false,
+      "pins": {
+        "1": "+3V3",
+        "2": "FB_3V3"
+      },
+      "lcsc": "C25803"
+    },
+    {
+      "ref": "R13_buck_3v3_2a",
+      "value": "22.1k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 12.0,
+      "y_mm": 5.5,
+      "rot_deg": 0.0,
+      "locked": false,
+      "pins": {
+        "1": "FB_3V3",
+        "2": "GND"
+      },
+      "lcsc": "C22937"
+    },
+    {
+      "ref": "R14_buck_3v3_2a",
+      "value": "220k",
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x_mm": 12.0,
+      "y_mm": 8.5,
+      "rot_deg": 0.0,
+      "locked": false,
+      "pins": {
+        "1": "+5V",
+        "2": "EN_3V3"
+      },
+      "lcsc": "C25811"
+    },
+    {
+      "ref": "C22_buck_3v3_2a",
+      "value": "100nF",
+      "lib_id": "Device:C",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x_mm": 12.0,
+      "y_mm": 11.0,
+      "rot_deg": 0.0,
+      "locked": false,
+      "pins": {
+        "1": "EN_3V3",
+        "2": "GND"
+      },
+      "lcsc": "C14663"
+    }
+  ]
+}

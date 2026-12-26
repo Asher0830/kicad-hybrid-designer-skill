@@ -4,6 +4,46 @@
   "note": "KiCad footprint -> JLCPCB 0-deg rotation offset (CCW degrees). Always verify with cpl_orientation_check.svg or JLCPCB 3D preview.",
   "rules": [
     {
+      "pattern": "^(?:Connector_(?:PinHeader|PinSocket|Wire)|TerminalBlock[^:]*):",
+      "offset_deg": 0,
+      "confidence": "low",
+      "rule_name": "connector_anchor_review",
+      "needs_3d_review": true,
+      "note": "Keep the original angle until the selected part is checked in the JLCPCB 3D preview. Verify Pin 1 or polarity."
+    },
+    {
+      "pattern": "^(?:Crystal|Oscillator):",
+      "offset_deg": 0,
+      "confidence": "low",
+      "rule_name": "oscillator_pin1_review",
+      "needs_3d_review": true,
+      "note": "Keep the original angle until the selected part is checked in the JLCPCB 3D preview. Verify Pin 1 or polarity."
+    },
+    {
+      "pattern": "^Package_TO_SOT_SMD:SOT-89",
+      "offset_deg": 0,
+      "confidence": "low",
+      "rule_name": "sot89_tab_review",
+      "needs_3d_review": true,
+      "note": "Keep the original angle until the selected part is checked in the JLCPCB 3D preview. Verify Pin 1 or polarity."
+    },
+    {
+      "pattern": "^Capacitor_SMD:(?:CP_|C_Tantalum|Tantalum)",
+      "offset_deg": 0,
+      "confidence": "low",
+      "rule_name": "polar_capacitor_review",
+      "needs_3d_review": true,
+      "note": "Keep the original angle until the selected part is checked in the JLCPCB 3D preview. Verify Pin 1 or polarity."
+    },
+    {
+      "pattern": "^Package_BGA:",
+      "offset_deg": 0,
+      "confidence": "low",
+      "rule_name": "bga_a1_review",
+      "needs_3d_review": true,
+      "note": "Keep the original angle until the selected part is checked in the JLCPCB 3D preview. Verify Pin 1 or polarity."
+    },
+    {
       "pattern": "(?:^|[:_\\-])(?:R|C|L|FB)_(?:0201|0402|0603|0805|1206|1210)(?:[_A-Za-z0-9]|$)",
       "offset_deg": 0,
       "confidence": "high",

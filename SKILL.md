@@ -155,3 +155,11 @@ Before creating or editing `design.json`, classify the user's starting point:
 3. **Repair-Loop Circuit Breaker & Hard Physical Ceilings**:
    - Cap automated `run_pipeline.py` repair retries at **3 rounds** (halt early if 2 consecutive rounds fail to reduce total error count, and escalate topology options to the user).
    - Never attempt Scenario A full-auto layout for **DDR3/DDR4/LPDDR buses (< 0.8 mm BGA)**, **> 6–10 GHz 3D EM / eye-diagram tuning**, **ultra-low-noise μV analog / optical TIA Guard-Ring frontends**, or **high-power thermal / high-voltage creepage / rigid-flex** — switch to Scenario B instead.
+
+
+## Existing board review and design iteration
+
+- To review an existing project, run `python scripts/run_pipeline.py --audit-only board.kicad_pcb`. Optional `--bom`, `--cpl` and `--rail-currents` inputs provide assembly and power data. Review inferred settings and skipped checks in `reports/review_bundle.json`.
+- For a design contract, start with `python scripts/run_pipeline.py --spec design.json --validate-only`. Resolve preflight errors before placing or routing.
+- Iterate with `--skip-preview` and read `reports/actionable_fixes.txt`. Check the full reports for electrical and manufacturing decisions. Leave caching enabled for an unchanged generated project or pass `--no-cache` to reproduce the full run.
+- Run the final pass with previews and `--export-dir`. Confirm the iron laws, return-path checks, and manufacturing outputs before handing the files to fabrication.

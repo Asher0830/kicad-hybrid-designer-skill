@@ -26,6 +26,9 @@ if __package__ == "scripts":
     from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting, validate_gerbers
     from ._eco import run_forward_eco, write_utf8_no_bom
     from ._kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
+    from ._pipeline.cache import cached_project_stage, generated_project_fingerprints
+    from ._pipeline.actionable_fixes import format_actionable_fixes, write_actionable_fixes
+    from ._scaffold.frontier import frontier_report
     from ._pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
@@ -61,6 +64,9 @@ else:
     import validate_gerbers
     from _eco import run_forward_eco, write_utf8_no_bom
     from _kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
+    from _pipeline.cache import cached_project_stage, generated_project_fingerprints
+    from _pipeline.actionable_fixes import format_actionable_fixes, write_actionable_fixes
+    from _scaffold.frontier import frontier_report
     from _pipeline import (
         VALID_RESUME_STAGES,
         apply_cached_poses_to_pcb,
@@ -1350,6 +1356,7 @@ def _finalize_pipeline_report(
         "diagnostics": {"deep_validation": deep_res, "zone_refill": refill_stage, "erc": v_res["erc_report"], "drc": v_res["drc_report"], "connectivity": v_res["connectivity"], "diy_guardrail_errors": v_res["diy_errors"], "si_emc": v_res["si_report"]},
         "repair_suggestions": repair_suggestions, "exports": exports_manifest, "elapsed_sec": elapsed,
     }
+    write_actionable_fixes(payload, out_dir / "reports")
     if export_review_bundle:
         rb_path = out_dir / "reports" / "review_bundle.json"
         bundle = build_review_bundle(
@@ -1458,7 +1465,10 @@ def _execute_build_stages(
             routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli,
             forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
         )
-        save_stage_snapshot(cache_dir, "pour", pcb_path, hashes)
+        if use_cache:
+            extra = {"generated_project": generated_project_fingerprints((pcb_path, sch_path, pro_path, dru_path)),
+                     "symbol_fallbacks": symbol_fallbacks, "zone_refill": refill_stage}
+            save_stage_snapshot(cache_dir, "pour", pcb_path, hashes, extra=extra)
     stages["zone_refill"] = refill_stage
     timings["zone_refill"] = round(time.monotonic() - t_s, 3)
     return sch_path, pro_path, dru_path, freerouting_skipped, symbol_fallbacks, refill_stage, kicad_cli
@@ -1560,6 +1570,30 @@ def _run_post_build_stages(
     )
 
 
+def _resolve_automatic_resume(
+    resume_from, use_cache, force_scaffold, preserve_sch, sync_poses,
+    reoptimize_placement, skip_placement, skip_kicad_cli, cache_dir, project_paths, hashes,
+):
+    can_resume = use_cache and not (force_scaffold or preserve_sch or sync_poses or reoptimize_placement or skip_placement)
+    if resume_from is None and can_resume and not skip_kicad_cli:
+        next_stage = cached_project_stage(cache_dir, project_paths, hashes)
+        if next_stage == "rebuild":
+            force_scaffold = True  # Refresh DRU/PRO; placement cache has its own key.
+        else:
+            resume_from = next_stage
+    return force_scaffold, resume_from
+
+
+def _restore_verification_metadata(active_resume, resume_meta, symbol_fallbacks, refill_stage, stages):
+    if active_resume == "verify":
+        cached = resume_meta.get("extra") or {}
+        symbol_fallbacks = list(cached.get("symbol_fallbacks") or ())
+        if cached.get("zone_refill"):
+            refill_stage = {**cached["zone_refill"], "status": "resumed_skipped"}
+            stages["zone_refill"] = refill_stage
+    return symbol_fallbacks, refill_stage
+
+
 @respect_offline_mode
 def run_pipeline(
     spec_path: Path,
@@ -1608,6 +1642,11 @@ def run_pipeline(
     final_report_path = report_path.resolve() if report_path else (reports_dir / "pipeline_report.json")
 
     contract = validate_and_normalize_contract(json.loads(spec_path.read_text(encoding="utf-8-sig")), default_project=spec_path.stem, base_dir=spec_path.parent)
+    if blocked := frontier_report(contract, out_dir):
+        if report_path:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_utf8_no_bom(report_path, json.dumps(blocked, indent=2) + "\n")
+        return 1, blocked
     fab_mode = _infer_fab_mode(contract, mode)
     eff_contract = _effective_contract_for_fab(contract, fab_mode)
     stem = contract["project_stem"]
@@ -1615,7 +1654,6 @@ def run_pipeline(
     pro_path, dru_path = pcb_path.with_suffix(".kicad_pro"), pcb_path.with_suffix(".kicad_dru")
     stages: dict[str, Any] = {}
     timings: dict[str, float] = {}
-
     t_s = time.monotonic()
     pre_stage, deep_res, fail_payload = _stage_preflight(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
@@ -1625,6 +1663,8 @@ def run_pipeline(
     timings["validate_deep"] = round(time.monotonic() - t_s, 3)
     stages["validate_deep"] = pre_stage
     if fail_payload is not None:
+        write_actionable_fixes(fail_payload, reports_dir)
+        write_utf8_no_bom(final_report_path, json.dumps(fail_payload, indent=2) + "\n")
         return 1, fail_payload
 
     t_s = time.monotonic()
@@ -1636,6 +1676,14 @@ def run_pipeline(
         eff_contract, fab_mode=fab_mode, placement_mode=placement_mode, seed=seed,
         routing_strategy=routing_strategy, forbid_diff_vias=forbid_diff_vias,
         no_kicad_lib=no_kicad_lib, preserve_sch=eff_preserve_sch,
+        routing_options={"power_widening": power_widening, "java": java_exe, "jar": jar_path,
+                         "skip_kicad_cli": skip_kicad_cli, "sch_multipage": sch_multipage,
+                         "symbols_dirs": [str(d.resolve()) for d in symbols_dirs or ()],
+                         "footprints_dirs": [str(d.resolve()) for d in footprints_dirs or ()]},
+    )
+    force_scaffold, resume_from = _resolve_automatic_resume(
+        resume_from, use_cache, force_scaffold, eff_preserve_sch, sync_poses, reoptimize_placement,
+        skip_placement, skip_kicad_cli, cache_dir, (pcb_path, sch_path, pro_path, dru_path), hashes,
     )
     active_resume, resume_meta = _prepare_resume_state(
         None if force_scaffold else resume_from, cache_dir=cache_dir, pcb_path=pcb_path,
@@ -1650,6 +1698,9 @@ def run_pipeline(
         java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, skip_kicad_cli=skip_kicad_cli,
         footprints_dirs=footprints_dirs, symbols_dirs=symbols_dirs, no_kicad_lib=no_kicad_lib, stages=stages, timings=timings,
         sch_multipage=sch_multipage, power_widening=power_widening,
+    )
+    symbol_fallbacks, refill_stage = _restore_verification_metadata(
+        active_resume, resume_meta, symbol_fallbacks, refill_stage, stages,
     )
     return _run_post_build_stages(
         contract=contract, eff_contract=eff_contract, fab_mode=fab_mode, spec_path=spec_path, out_dir=out_dir,
@@ -1668,8 +1719,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="One-command closed-loop KiCad design pipeline (Contract v2 -> Place -> Route -> 4 Iron Laws -> Fab Pack).",
     )
-    parser.add_argument("--spec", "--contract", dest="spec", required=True, help="Path to design.json / Hardware Contract")
-    parser.add_argument("--out-dir", required=True, help="Output KiCad project & reports directory")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--spec", "--contract", dest="spec", help="Path to design.json / Hardware Contract")
+    source.add_argument("--audit-only", type=Path, metavar="PCB", help="Audit an existing PCB without modifying it")
+    parser.add_argument("--validate-only", action="store_true", help="Validate the design without creating or routing a board")
+    parser.add_argument("--out-dir", help="Output KiCad project & reports directory")
+    parser.add_argument("--bom", type=Path, help="Optional assembly BOM for --audit-only")
+    parser.add_argument("--cpl", type=Path, help="Optional placement CSV for --audit-only")
+    parser.add_argument("--rail-currents", type=Path, help="Optional JSON mapping of rail names to amperes for --audit-only")
     parser.add_argument("--mode", choices=VALID_MODES, default=None, help="Override fabrication mode")
     parser.add_argument("--force-scaffold", action="store_true", help="Force fresh scaffold even if .kicad_pcb already exists")
     parser.add_argument("--preserve-sch", action="store_true", help="Treat existing .kicad_sch as read-only (SHA-256 verified)")
@@ -1722,10 +1779,75 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validation_cli(args: argparse.Namespace) -> int:
+    spec = Path(args.spec).resolve()
+    raw = json.loads(spec.read_text(encoding="utf-8-sig"))
+    contract = validate_and_normalize_contract(raw, default_project=spec.stem, base_dir=spec.parent)
+    mode = _infer_fab_mode(contract, args.mode)
+    contract = _effective_contract_for_fab(contract, mode)
+    checked = run_deep_validation(
+        contract, footprints_dirs=[Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None,
+        symbols_dirs=[Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None, no_kicad_lib=args.no_kicad_lib,
+    )
+    bom = audit_bom(contract, None) if mode != "diy-water-wash" else None
+    failures = checked["error_count"] + ((bom or {}).get("summary") or {}).get("error_count", 0)
+    warnings = checked["warning_count"] + ((bom or {}).get("summary") or {}).get("warning_count", 0)
+    rc = int(bool(failures or (warnings and args.strict_validate)))
+    fixes = [
+        {"code": f["rule_id"], "target": f.get("target") or f.get("ref"), "severity": f["severity"],
+         "message": f["message"], "suggested_action": f.get("suggested_action")}
+        for f in [*checked["errors"], *checked["warnings"]]
+    ]
+    fixes.extend(
+        {"code": f["rule_id"], "target": ", ".join(f.get("refs", [])), "severity": f["severity"],
+         "message": f["message"], "suggested_action": "Check components[].lcsc in design.json"}
+        for f in (bom or {}).get("findings", [])
+    )
+    result = {"status": "failed" if rc else "passed", "deep_validation": checked, "bom_audit": bom,
+              "repair_suggestions": fixes}
+    if args.out_dir:
+        write_actionable_fixes(result, Path(args.out_dir) / "reports")
+    print(json.dumps(result, indent=2) if args.json else format_actionable_fixes(result).rstrip())
+    return rc
+
+
+def _audit_cli(args: argparse.Namespace) -> int:
+    if __package__ == "scripts":
+        from ._pipeline.audit_only import run_audit_only
+    else:
+        from _pipeline.audit_only import run_audit_only
+    try:
+        report = run_audit_only(
+            args.audit_only, bom_csv=args.bom, cpl_csv=args.cpl, rail_currents_json=args.rail_currents,
+            out_dir=args.out_dir, check_lcsc_online=args.check_lcsc_online, lcsc_cache=args.lcsc_cache,
+            strict_cpl=args.strict_cpl, skip_kicad_cli=args.skip_kicad_cli, si_strict=args.si_strict,
+            forbid_diff_vias=args.forbid_diff_vias,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] Audit error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2) if args.json else format_actionable_fixes(report).rstrip())
+    return report["exit_code"]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.audit_only:
+        if args.validate_only:
+            parser.error("--validate-only requires --spec")
+        return _audit_cli(args)
+    if args.bom or args.cpl or args.rail_currents:
+        parser.error("--bom, --cpl and --rail-currents require --audit-only")
+    if args.validate_only:
+        try:
+            return _validation_cli(args)
+        except (OSError, ValueError) as exc:
+            print(f"[FAIL] Validation error: {exc}", file=sys.stderr)
+            return 1
+    if not args.out_dir:
+        parser.error("--spec requires --out-dir")
     spec_path = Path(args.spec).resolve()
     if not spec_path.is_file():
         print(f"[FAIL] Spec file not found: {spec_path}", file=sys.stderr)
@@ -1773,6 +1895,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Pipeline error: {exc}", file=sys.stderr)
         return 1
 
+    fixes = write_actionable_fixes(report, Path(args.out_dir).resolve() / "reports")
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -1789,9 +1912,7 @@ def main(argv: list[str] | None = None) -> int:
             f"waived={laws['si_emc_zero_unwaived']['waived_count']}) | "
             f"{report['elapsed_sec']}s"
         )
-        for sug in report.get("repair_suggestions") or []:
-            loc = f" @ {sug['at_mm']}" if sug.get("at_mm") else ""
-            print(f"  [{sug['code']}{loc}] {sug['message']} -> {sug['suggested_action']}")
+        print(fixes.read_text(encoding="utf8").rstrip())
     return rc
 
 

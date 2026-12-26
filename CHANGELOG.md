@@ -4,6 +4,15 @@ All notable changes to `kicad-hybrid-designer` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Add the PCB-only review entry point, read-only SI-007 and SI-008 checks, and compact repair summaries.
+- Add a validation-only command and track generated inputs for safe cache reuse across audit and routing changes.
+- Run independent native fabrication exports in parallel and assemble the pack after they finish.
+- Add the DDR3L carrier acceptance case and an explicit preflight report for unsupported large-BGA or multidrop DDR designs.
+- Add named built-in blocks with three TLV62569 rails from Demo 3. Validate the block in the destination board before fabrication.
+- Run KiCad 10 acceptance on Ubuntu with native pcbnew bindings. Keep the KiCad 8 and 9 container checks.
+
 ## [0.7.1] - 2026-12-24
 
 ### Added

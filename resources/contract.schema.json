@@ -1366,6 +1366,14 @@
         }
       }
     },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "description": "Optional built-in subcircuit names without .json, from resources/blocks."
+    },
     "includes": {
       "type": "array",
       "items": {

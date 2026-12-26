@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob  # noqa: F401 - re-exported for test mocking compatibility
 import json
 import shutil  # noqa: F401 - re-exported for test mocking compatibility
@@ -153,81 +154,72 @@ def check_diy_water_wash(pcb_path: Path, min_trace_mm: float) -> list[str]:
     return errors
 
 
+def _export_diy(kicad_cli: str, pcb_path: Path, export_dir: Path) -> list[str]:
+    errors: list[str] = []
+    etch_pdf = export_dir / "etch_mirror_B_Cu.pdf"
+    pdf_res = run_cmd([
+        kicad_cli, "pcb", "export", "pdf",
+        "--layers", "B.Cu,Edge.Cuts",
+        "--mirror", "--black-and-white", "--mode-single",
+        "-o", str(etch_pdf), str(pcb_path),
+    ])
+    if pdf_res.returncode != 0:
+        # KiCad 8.0 defaults to single-file PDF export and rejects --mode-single
+        combined_msg = f"{pdf_res.stdout}\n{pdf_res.stderr}".lower()
+        if "mode-single" in combined_msg or "unknown argument" in combined_msg:
+            pdf_res = run_cmd([
+                kicad_cli, "pcb", "export", "pdf",
+                "--layers", "B.Cu,Edge.Cuts",
+                "--mirror", "--black-and-white",
+                "-o", str(etch_pdf), str(pcb_path),
+            ])
+    if pdf_res.returncode != 0:
+        err_detail = (pdf_res.stderr or pdf_res.stdout).strip()
+        errors.append(f"Mirrored B.Cu PDF export failed: {err_detail}")
+
+    drl_res = run_cmd([
+        kicad_cli, "pcb", "export", "drill",
+        "--generate-map", "--map-format", "pdf",
+        "-o", str(export_dir), str(pcb_path),
+    ])
+    if drl_res.returncode != 0:
+        combined_drl = f"{drl_res.stdout}\n{drl_res.stderr}".lower()
+        if "generate-map" in combined_drl or "map-format" in combined_drl or "unknown argument" in combined_drl:
+            drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
+    if drl_res.returncode != 0:
+        errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
+    return errors
+
+
 def _export_native_files(kicad_cli, sch_path, pcb_path, mode, export_dir):
-    errors = []
     stem = pcb_path.stem
-    step_out = export_dir / f"{stem}.step"
-    step_res = run_cmd([kicad_cli, "pcb", "export", "step", "--subst-models", "-o", str(step_out), str(pcb_path)])
-    if step_res.returncode != 0:
-        errors.append(f"STEP export failed: {step_res.stderr.strip()}")
-
-    if mode == "diy-water-wash":
-        etch_pdf = export_dir / "etch_mirror_B_Cu.pdf"
-        pdf_res = run_cmd([
-            kicad_cli, "pcb", "export", "pdf",
-            "--layers", "B.Cu,Edge.Cuts",
-            "--mirror", "--black-and-white", "--mode-single",
-            "-o", str(etch_pdf), str(pcb_path),
-        ])
-        if pdf_res.returncode != 0:
-            # KiCad 8.0 defaults to single-file PDF export and rejects --mode-single
-            combined_msg = f"{pdf_res.stdout}\n{pdf_res.stderr}".lower()
-            if "mode-single" in combined_msg or "unknown argument" in combined_msg:
-                pdf_res = run_cmd([
-                    kicad_cli, "pcb", "export", "pdf",
-                    "--layers", "B.Cu,Edge.Cuts",
-                    "--mirror", "--black-and-white",
-                    "-o", str(etch_pdf), str(pcb_path),
-                ])
-        if pdf_res.returncode != 0:
-            err_detail = (pdf_res.stderr or pdf_res.stdout).strip()
-            errors.append(f"Mirrored B.Cu PDF export failed: {err_detail}")
-
-        drl_res = run_cmd([
-            kicad_cli, "pcb", "export", "drill",
-            "--generate-map", "--map-format", "pdf",
-            "-o", str(export_dir), str(pcb_path),
-        ])
-        if drl_res.returncode != 0:
-            combined_drl = f"{drl_res.stdout}\n{drl_res.stderr}".lower()
-            if "generate-map" in combined_drl or "map-format" in combined_drl or "unknown argument" in combined_drl:
-                drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(export_dir), str(pcb_path)])
-        if drl_res.returncode != 0:
-            errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
-    else:
+    pcb = str(pcb_path)
+    step = [kicad_cli, "pcb", "export", "step", "--subst-models", "-o", str(export_dir / f"{stem}.step"), pcb]
+    commands = [("STEP", step)]
+    if mode != "diy-water-wash":
         gerber_dir = export_dir / "gerbers"
         gerber_dir.mkdir(parents=True, exist_ok=True)
-        grb_res = run_cmd([kicad_cli, "pcb", "export", "gerbers", "-o", str(gerber_dir), str(pcb_path)])
-        if grb_res.returncode != 0:
-            errors.append(f"Gerber export failed: {grb_res.stderr.strip()}")
-        drl_res = run_cmd([kicad_cli, "pcb", "export", "drill", "-o", str(gerber_dir), str(pcb_path)])
-        if drl_res.returncode != 0:
-            errors.append(f"Drill export failed: {drl_res.stderr.strip()}")
-
-        cpl_out = export_dir / f"{stem}_cpl.csv"
-        pos_res = run_cmd([
-            kicad_cli, "pcb", "export", "pos",
-            "--format", "csv", "--units", "mm", "--side", "both",
-            "-o", str(cpl_out), str(pcb_path),
+        commands.extend([
+            ("Gerber", [kicad_cli, "pcb", "export", "gerbers", "-o", str(gerber_dir), pcb]),
+            ("Drill", [kicad_cli, "pcb", "export", "drill", "-o", str(gerber_dir), pcb]),
+            ("CPL (pos)", [kicad_cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm",
+                           "--side", "both", "-o", str(export_dir / f"{stem}_cpl.csv"), pcb]),
         ])
-        if pos_res.returncode != 0:
-            errors.append(f"CPL (pos) export failed: {pos_res.stderr.strip()}")
-
         if sch_path is not None:
-            bom_out = export_dir / f"{stem}_bom.csv"
-            bom_res = run_cmd([
-                kicad_cli, "sch", "export", "bom",
-                "-o", str(bom_out), str(sch_path),
-            ])
-            if bom_res.returncode != 0:
-                errors.append(f"BOM export failed: {bom_res.stderr.strip()}")
-
+            commands.append(("BOM", [kicad_cli, "sch", "export", "bom",
+                                      "-o", str(export_dir / f"{stem}_bom.csv"), str(sch_path)]))
     if sch_path is not None:
-        sch_pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
-        sch_res = run_cmd([kicad_cli, "sch", "export", "pdf", "-o", str(sch_pdf), str(sch_path)])
-        if sch_res.returncode != 0:
-            errors.append(f"Schematic PDF export failed: {sch_res.stderr.strip()}")
-
+        pdf = export_dir / f"{sch_path.stem}_schematic.pdf"
+        commands.append(("Schematic PDF", [kicad_cli, "sch", "export", "pdf", "-o", str(pdf), str(sch_path)]))
+    errors = []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        results = [(label, executor.submit(run_cmd, cmd)) for label, cmd in commands]
+        for label, future in results:
+            result = future.result()
+            if result.returncode:
+                errors.append(f"{label} export failed: {(result.stderr or result.stdout or '').strip()}")
+    if mode == "diy-water-wash":
+        errors.extend(_export_diy(kicad_cli, pcb_path, export_dir))
     return errors
 
 
@@ -248,6 +240,7 @@ def export_artifacts(
 ) -> list[str]:
     errors: list[str] = []
     export_dir.mkdir(parents=True, exist_ok=True)
+    stem = pcb_path.stem
 
     errors.extend(_export_native_files(kicad_cli, sch_path, pcb_path, mode, export_dir))
 

@@ -1,0 +1,286 @@
+"""SI-007/008. Project high-speed paths onto KiCad reference-plane copper."""
+from __future__ import annotations
+
+import math
+import re
+from collections import defaultdict
+from itertools import pairwise
+
+if __package__ == "scripts._pipeline":
+    from .._sexp import is_gnd_name
+    from .._scaffold.netclasses import DIFF_PAIR_NETCLASSES
+else:
+    from _sexp import is_gnd_name
+    from _scaffold.netclasses import DIFF_PAIR_NETCLASSES
+
+SAMPLE_MM = 0.5
+GAP_LIMIT_MM = 0.5
+VIA_RADIUS_MM = 2.5
+EPS = 1e-7
+Point = tuple[float, float]
+
+
+def _point(a: Point, b: Point, t: float) -> Point:
+    return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+
+
+def _coords(p: Point) -> list[float]:
+    return [round(q, 3) for q in p]
+
+
+class _Island:
+    """Even-odd scanlines preserve KiCad's keyhole cuts through filled polygons."""
+
+    def __init__(self, net: str, priority: int, pts: list[Point], filled: bool):
+        self.net, self.priority, self.filled = net, priority, filled
+        self.rows = defaultdict(list)
+        self.long_edges = []
+        for a, b in zip(pts, [*pts[1:], pts[0]]):
+            lo, hi = sorted((math.floor(a[1]), math.floor(b[1])))
+            if hi - lo > 512:
+                self.long_edges.append((a, b))
+                continue
+            for key in range(lo, hi + 1):
+                self.rows[key].append((a, b))
+
+    def contains(self, x: float, y: float) -> bool:
+        inside = False
+        for (x1, y1), (x2, y2) in (*self.rows.get(math.floor(y), ()), *self.long_edges):
+            if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                inside = not inside
+        return inside
+
+    def cuts(self, a: Point, b: Point):
+        """Refine fixed samples at exact copper boundaries, including sub-step gaps."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        lo, hi = sorted((math.floor(a[1]), math.floor(b[1])))
+        rows = (self.rows.get(k, ()) for k in range(lo, hi + 1))
+        for edges in (*rows, self.long_edges):
+            for (x, y), (x2, y2) in edges:
+                ex, ey = x2 - x, y2 - y
+                cross = dx * ey - dy * ex
+                if abs(cross) < 1e-12:
+                    continue
+                t = ((x - a[0]) * ey - (y - a[1]) * ex) / cross
+                u = ((x - a[0]) * dy - (y - a[1]) * dx) / cross
+                if 0 < t < 1 and -EPS <= u <= 1 + EPS:
+                    yield t
+
+
+def _planes(data: dict, supply: set[str]) -> dict[str, list[_Island]]:
+    planes = defaultdict(list)
+    for zone in data.get("copper_zones", []):
+        net = zone["net"]
+        if net not in supply and not is_gnd_name(net):
+            continue
+        filled = zone.get("filled_polygons") or []
+        polygons = filled or [{"layer": layer, "points": zone.get("polygon")} for layer in zone["layers"]]
+        for poly in polygons:
+            if len(poly.get("points") or ()) >= 3:
+                planes[poly["layer"]].append(_Island(net, zone.get("priority", 0), poly["points"], bool(filled)))
+    for layer, islands in planes.items():
+        # Never fill holes in a refilled layer with stale outlines of empty zones.
+        if any(i.filled for i in islands):
+            islands = [i for i in islands if i.filled]
+        planes[layer] = sorted(islands, key=lambda i: -i.priority)
+    return dict(planes)
+
+
+def _reference_map(layers: list[str], planes: dict, depths: dict) -> dict:
+    """Prefer nearest by stack-up depth, then GND on equally distant planes."""
+    position = depths if all(layer in depths for layer in layers) else dict(zip(layers, range(len(layers))))
+    references = {}
+    for signal in layers:
+        eligible = [layer for layer in planes if layer in position and layer != signal]
+        if eligible:
+            references[signal] = min(eligible, key=lambda layer: (
+                round(abs(position[layer] - position[signal]), 6),
+                not any(is_gnd_name(i.net) for i in planes[layer]), position[layer],
+            ))
+    return references
+
+
+def _paths(items: list[dict], sample_arc):
+    """Follow degree-two joints so a trace split at a bend cannot hide a gap."""
+    joints = defaultdict(list)
+    edges = {}
+    for i, item in enumerate(items):
+        a, b = tuple(item["start"]), tuple(item["end"])
+        points = sample_arc(a, item["mid"], b) if "mid" in item else [a, b]
+        edges[i] = (a, b, points)
+        joints[a].append(i)
+        joints[b].append(i)
+    starts = [pt for pt in joints if len(joints[pt]) != 2]
+    for pt in starts + list(joints):
+        for i in joints[pt]:
+            if i not in edges:
+                continue
+            current, path = pt, [pt]
+            while i in edges:
+                a, b, pts = edges.pop(i)
+                path.extend(pts[1:] if a == current else pts[-2::-1])
+                current = b if current == a else a
+                if len(joints[current]) != 2:
+                    break
+                first, second = joints[current]
+                i = first if first != i else second
+            yield path
+
+
+def _runs(path: list[Point], islands: list[_Island]):
+    """Yield consecutive intervals of like copper under a trace."""
+    prev, run = None, 0.0
+    start = path[0]
+    for a, b in pairwise(path):
+        length = math.dist(a, b)
+        if length <= EPS:
+            continue
+        if not math.isfinite(length) or length > 100_000:
+            raise ValueError("Invalid trace length in SI-007 projection")
+        steps = math.ceil(length / SAMPLE_MM)
+        cuts = {i / steps for i in range(steps + 1)}
+        for island in islands:
+            cuts.update(island.cuts(a, b))
+        for left, right in pairwise(sorted(cuts)):
+            width = (right - left) * length
+            if width < EPS:
+                continue
+            xy = _point(a, b, (left + right) / 2)
+            net = next((p.net for p in islands if p.contains(*xy)), None)
+            if run and net != prev:
+                end = _point(a, b, left)
+                yield prev, start, end, run
+                start, run = end, 0.0
+            run += width
+            prev = net
+    if run:
+        yield prev, start, path[-1], run
+
+
+def _small_openings(data: dict, layer: str):
+    """Only forgive local relief up to 0.4 mm beyond a pad, never between rails."""
+    layers = data["copper_layers"]
+    for via in data.get("vias", []):
+        ends = via.get("layers") or []
+        if len(ends) == 2 and all(ly in layers for ly in ends):
+            lo, hi = sorted(layers.index(ly) for ly in ends)
+            if layer not in layers[lo:hi + 1]:
+                continue
+        yield via["at"], via.get("size", 0) / 2 + 0.4
+    for fp in data.get("footprints", []):
+        for pad in fp["pads"]:
+            if pad.get("type") in ("thru_hole", "np_thru_hole") or layer in pad.get("layers", []):
+                yield pad["at"], min(pad.get("size", (0, 0))) / 2 + 0.4
+
+
+def _crossings(path, islands, openings):
+    runs = list(_runs(path, islands))
+    for idx, (net, a, b, width) in enumerate(runs):
+        before = runs[idx - 1][0] if idx else None
+        after = runs[idx + 1][0] if idx + 1 < len(runs) else None
+        if net and before and net != before:
+            yield a, 0.0, before, net
+        elif not net:
+            transition = before and after and before != after
+            if not transition and width <= GAP_LIMIT_MM + EPS:
+                continue
+            if not transition and any(
+                max(math.dist(a, pt), math.dist(b, pt)) <= radius + EPS and width <= 2 * radius + EPS
+                for pt, radius in openings
+            ):
+                continue
+            yield _point(a, b, 0.5), width, before, after
+
+
+def _severity(net: str, classes: set[str], pairs: set[str], groups: set[str]) -> str | None:
+    tags = {name.upper() for name in classes}
+    if net in pairs or tags & (DIFF_PAIR_NETCLASSES | {"HS_CLK", "CLK_HS"}):
+        return "error"
+    name = net.upper().rsplit("/", 1)[-1]
+    if not (tags - {"DEFAULT"}) and re.search(
+        r"(?:^|_)(?:CLK|SCLK|CLOCK|REFCLK|CK(?:_?[PN])?$)|^(?:USB|LVDS|TMDS|ETH|CAN|PCIE|SATA).*?(?:_[PNHL]|[+-]|D[PM])$", name
+    ):
+        return "error"
+    if net in groups or tags & {"DDR", "DDR3", "DDR3L", "HIGH_SPEED"} or re.match(r"^(DDR3?L?_)?(DQ\d|DQS|DM\d)", name):
+        return "warning"
+    return None
+
+
+def _via_checks(data, paths, planes, refs, severity):
+    layers = data["copper_layers"]
+    by_terminal = defaultdict(set)
+    for (net, layer), tracks in paths.items():
+        for track in tracks:
+            for key in ("start", "end"):
+                by_terminal[net, tuple(track[key])].add(layer)
+    for fp in data.get("footprints", []):
+        for pad in fp["pads"]:
+            if pad["type"] == "smd":
+                by_terminal[pad["net"], tuple(pad["at"])].add(fp["layer"])
+    for via in data["vias"]:
+        net, at = via["net"], via["at"]
+        if net not in severity:
+            continue
+        # A through-via may only be used on two inner layers. Prefer actual terminals.
+        contacts = by_terminal[net, tuple(at)]
+        touched = contacts if len(contacts) >= 2 else via.get("layers", [])
+        planes_used = sorted({refs[ly] for ly in touched if ly in refs}, key=layers.index)
+        if len(planes_used) < 2:
+            continue
+        nearby = []
+        for ly in planes_used:
+            candidates = [i.net for i in planes[ly] if i.contains(*at)]
+            nearby.extend(candidates or [i.net for i in planes[ly]])
+        return_net = next((n for n in nearby if is_gnd_name(n)), nearby[0])
+        matches = []
+        for hole in data["vias"]:
+            if hole["net"] != return_net:
+                continue
+            ends = hole.get("layers") or [layers[0], layers[-1]]
+            if not all(ly in layers for ly in ends):
+                continue
+            indices = [layers.index(ly) for ly in ends]
+            if min(indices) <= layers.index(planes_used[0]) and max(indices) >= layers.index(planes_used[-1]):
+                matches.append(math.dist(hole["at"], at))
+        if matches and min(matches) <= VIA_RADIUS_MM + EPS:
+            continue
+        yield {"net": net, "via_at_mm": _coords(at), "reference_layers": planes_used,
+               "reference_net": return_net, "limit_mm": VIA_RADIUS_MM,
+               "nearest_return_via_mm": round(min(matches), 3) if matches else None,
+               "suggested_at_mm": _coords((at[0] + max(1.0, via.get("size", 0.6)), at[1]))}
+
+
+def analyze_return_paths(data, *, classes, pairs, supply, groups, sample_arc, depths=None):
+    """Analyze reference changes and gaps. An absent plane is unknown, not proof of a gap."""
+    layers = data.get("copper_layers", [])
+    planes = _planes(data, supply)
+    refs = _reference_map(layers, planes, depths or {})
+    paths = defaultdict(list)
+    severity = {}
+    for item in (*data["segments"], *data["arcs"], *data["vias"]):
+        net = item["net"]
+        if not net or net in supply:
+            continue
+        level = _severity(net, classes.get(net, set()), pairs, groups)
+        if level:
+            severity[net] = level
+            if "start" in item:
+                paths[net, item["layer"]].append(item)
+    source = {ly: "filled_polygon" if islands[0].filled else "zone_outline" for ly, islands in planes.items()}
+    coverage = {"reference_layers": refs, "sources": source, "sample_mm": SAMPLE_MM,
+                "unknown_layers": sorted({ly for _, ly in paths if ly not in refs})}
+    if not refs:
+        coverage["skipped_reason"] = "No adjacent ground or supply plane geometry"
+        return [], [], coverage
+    openings = {ly: list(_small_openings(data, ly)) for ly in set(refs.values())}
+    gaps = []
+    for (net, layer), tracks in paths.items():
+        if layer not in refs:
+            continue
+        ref = refs[layer]
+        for path in _paths(tracks, sample_arc):
+            for at, width, before, after in _crossings(path, planes[ref], openings[ref]):
+                gaps.append({"net": net, "layer": layer, "reference_layer": ref, "at_mm": _coords(at),
+                             "gap_mm": round(width, 4), "limit_mm": GAP_LIMIT_MM,
+                             "before_net": before, "after_net": after, "severity": severity[net]})
+    return gaps, list(_via_checks(data, paths, planes, refs, severity)), coverage

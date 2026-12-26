@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 if __package__ == "scripts._routing":
+    from ..calc_impedance import compute_rail_power_widths
     from .common import extract_routing_context
     from .._scaffold._validate_geometry import (
         _min_dist_to_poly_edges_2d,
@@ -17,6 +18,7 @@ if __package__ == "scripts._routing":
     from .._scaffold.contract import new_uuid
     from .._sexp import QuotedStr, find_all_sub, find_sub, resolve_net_name
 else:
+    from calc_impedance import compute_rail_power_widths
     from _routing.common import extract_routing_context
     from _scaffold._validate_geometry import (
         _min_dist_to_poly_edges_2d,
@@ -513,6 +515,55 @@ def _make_zone_ast(
     ]
 
 
+def _expand_narrow_cells(mask, grid, bounds, required_width, foreign_ties, clearance):
+    """Offer one grid cell beside a narrow corridor. The refill remains authoritative."""
+    x0, y0, nx, ny, step = grid
+    if required_width <= step or step > 0.5:
+        return
+    minimum = math.ceil(required_width / step)
+    forbidden, claimed = bounds
+    candidates = set()
+    for idx, occupied in enumerate(mask):
+        if not occupied:
+            continue
+        x, y = divmod(idx, ny)
+        for dx, dy in ((1, 0), (0, 1)):
+            ends = []
+            span = 1
+            for sign in (-1, 1):
+                ix, iy = x + sign * dx, y + sign * dy
+                for _ in range(minimum - 1):
+                    if not (0 <= ix < nx and 0 <= iy < ny) or not mask[ix * ny + iy]:
+                        break
+                    span += 1
+                    ix, iy = ix + sign * dx, iy + sign * dy
+                ends.append((ix, iy))
+            if span >= minimum:
+                continue
+            # A wider island must not take area needed by a foreign tie or a keepout.
+            for ix, iy in ends:
+                if not (0 <= ix < nx and 0 <= iy < ny):
+                    continue
+                cell = ix * ny + iy
+                if forbidden[cell] or claimed[cell]:
+                    continue
+                cx, cy = _cell_coords(x0, y0, ix, iy, step)
+                if all(math.hypot(cx - vx, cy - vy) >= r + clearance + step / math.sqrt(2)
+                       for vx, vy, r in foreign_ties):
+                    candidates.add(cell)
+    for cell in candidates:
+        mask[cell] = 1
+
+
+def _island_window(own_ties, x0, y0, nx, ny, grid_mm):
+    return (
+        max(0, int(math.floor((min(t[0] for t in own_ties) - 2.5 - x0) / grid_mm))),
+        min(nx - 1, int(math.ceil((max(t[0] for t in own_ties) + 2.5 - x0) / grid_mm))),
+        max(0, int(math.floor((min(t[1] for t in own_ties) - 2.5 - y0) / grid_mm))),
+        min(ny - 1, int(math.ceil((max(t[1] for t in own_ties) + 2.5 - y0) / grid_mm))),
+    )
+
+
 def _process_layer_islands(
     layer: str,
     layer_pours: list[dict[str, Any]],
@@ -542,6 +593,7 @@ def _process_layer_islands(
     warnings_out: list[dict[str, Any]] = []
     sim_pours = [dict(p) for p in layer_pours if not (p.get("auto_island") and not p.get("background"))]
 
+    rail_widths = compute_rail_power_widths(contract)
     for pr in secondary:
         net = str(pr.get("net") or "")
         own_ties = list(ties_by_net.get(net) or ())
@@ -553,15 +605,7 @@ def _process_layer_islands(
         km = max(0.35, float(pr.get("keepout_margin_mm") or 0.35))
         forb = _compute_forbidden_mask(blocked, own_ties, foreign_ties, x0, y0, nx, ny, grid_mm, km + clr)
 
-        bx0 = min(t[0] for t in own_ties) - 2.5
-        bx1 = max(t[0] for t in own_ties) + 2.5
-        by0 = min(t[1] for t in own_ties) - 2.5
-        by1 = max(t[1] for t in own_ties) + 2.5
-        ix0 = max(0, int(math.floor((bx0 - x0) / grid_mm)))
-        ix1 = min(nx - 1, int(math.ceil((bx1 - x0) / grid_mm)))
-        iy0 = max(0, int(math.floor((by0 - y0) / grid_mm)))
-        iy1 = min(ny - 1, int(math.ceil((by1 - y0) / grid_mm)))
-
+        ix0, ix1, iy0, iy1 = _island_window(own_ties, x0, y0, nx, ny, grid_mm)
         mask = bytearray(nx * ny)
         for ix in range(ix0, ix1 + 1):
             row = ix * ny
@@ -583,6 +627,10 @@ def _process_layer_islands(
             if not claimed[tx * ny + ty] and not forb[tx * ny + ty]:
                 mask[tx * ny + ty] = 1
 
+        width = rail_widths.get(net, {}).get("inner_width_mm", 0.0)
+        if width > grid_mm:
+            near_ties = [tie for name, ties in ties_by_net.items() if name != net for tie in ties]
+            _expand_narrow_cells(mask, (x0, y0, nx, ny, grid_mm), (forb, claimed), width, near_ties, clr)
         _deburr_mask(mask, tie_cells, nx, ny)
         raw_comps = _connected_components(mask, nx, ny)
         tie_comps = [c for c in raw_comps if c & tie_cells]

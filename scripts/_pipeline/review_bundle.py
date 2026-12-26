@@ -81,6 +81,13 @@ def build_review_bundle(
             "diff_pair_skews": si_data.get("diff_pair_skews"),
             "length_groups": si_data.get("length_groups"),
             "power_integrity": si_data.get("power_integrity"),
+            "return_path_coverage": si_data.get("return_path_coverage"),
+            "split_plane_crossings": si_summary.get("split_plane_crossings", 0),
+            "missing_return_stitches": si_summary.get("missing_return_stitches", 0),
+            "return_path_findings": {
+                key: (si_data.get("findings") or {}).get(key, [])
+                for key in ("split_plane_crossings", "missing_return_stitches")
+            } if isinstance(si_data.get("findings"), dict) else {},
             "findings": list(si_data.get("findings") or ()),
         },
         "bom_audit": (

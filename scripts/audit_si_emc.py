@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 if __package__ == "scripts":
+    from ._pipeline.return_path import analyze_return_paths
     from ._pipeline.power_integrity import (
         check_power_copper_necking,
         load_pro_power_width_mm,
@@ -39,6 +40,7 @@ if __package__ == "scripts":
         resolve_net_name,
     )
 else:
+    from _pipeline.return_path import analyze_return_paths
     from _pipeline.power_integrity import (
         check_power_copper_necking,
         load_pro_power_width_mm,
@@ -112,6 +114,18 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "severity": "error",
         "basis": "High-speed differential pair impedance continuity & stub/mode-conversion avoidance",
         "description": "High-speed differential pair transitions layers via signal via (opt-in via --forbid-diff-vias)",
+    },
+    "SI-007": {
+        "category": "split_plane_crossings",
+        "severity": "error",
+        "basis": "High-speed traces require a continuous nearest reference plane (0.5 mm gap limit)",
+        "description": "Differential or clock trace over a void or plane boundary (warning for DDR data)",
+    },
+    "SI-008": {
+        "category": "missing_return_stitches",
+        "severity": "warning",
+        "basis": "Stitch changing high-speed reference planes within 2.5 mm of the signal via",
+        "description": "High-speed via changes reference planes without a nearby return via",
     },
     "PI-001": {
         "category": "power_copper_necking",
@@ -2232,6 +2246,48 @@ def _collect_signal_findings(data, pro_netclasses, pro_patterns, args):
     return acute_raw, all_diff_skews, skew_raw, ret_vias_raw, caps_raw
 
 
+def _stackup_depths(root: list) -> dict[str, float]:
+    """Physical centerlines in mm, or empty for boards without a complete stack-up."""
+    stack = find_sub(find_sub(root, "setup") or [], "stackup") or []
+    depths = {}
+    z = 0.0
+    for layer in find_all_sub(stack, "layer"):
+        if len(layer) < 2:
+            continue
+        name = str(layer[1])
+        if not name.endswith(".Cu") and not name.startswith("dielectric"):
+            continue
+        thick = find_sub(layer, "thickness")
+        try:
+            width = float(thick[1]) if thick and len(thick) >= 2 else 0.0
+        except (TypeError, ValueError):
+            return {}
+        if not math.isfinite(width) or width <= 0:
+            return {}
+        if name.endswith(".Cu"):
+            depths[name] = z + width / 2
+        z += width
+    return depths
+
+
+def check_return_paths(data, pro_netclasses=None, pro_patterns=None, length_groups=None):
+    """Return SI-007 and SI-008 findings and the reference geometry used for projection."""
+    names = {item["net"] for key in ("segments", "arcs", "vias", "copper_zones") for item in data.get(key, [])}
+    classes = {n: _resolve_net_classes(n, pro_netclasses, pro_patterns) for n in names}
+    pairs = extract_diff_pairs(names, pro_netclasses, pro_patterns)
+    groups = set()
+    for group in length_groups or ():
+        if isinstance(group, dict):
+            groups.update(group.get("members") or ())
+            groups.add(group.get("reference_net"))
+    gaps, stitches, coverage = analyze_return_paths(
+        data, classes=classes, pairs={name for sides in pairs.values() for name in sides.values()},
+        supply={n for n in names if _is_power_or_gnd_net(n, pro_netclasses, pro_patterns)},
+        groups=groups, sample_arc=_sample_arc_points, depths=data.get("copper_depths_mm"),
+    )
+    return _annotate_findings(gaps, "SI-007"), _annotate_findings(stitches, "SI-008"), coverage
+
+
 def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_params, waivers, pcb_path, spec_data):
     acute_raw, all_diff_skews, skew_raw, ret_vias_raw, caps_raw = _collect_signal_findings(
         data, pro_netclasses, pro_patterns, args,
@@ -2268,6 +2324,14 @@ def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_para
         params=pi_params,
     )
     pi_raw = _annotate_findings(pi_res["findings"], "PI-001")
+    gaps_raw, stitches_raw, coverage = check_return_paths(
+        data, pro_netclasses, pro_patterns, (spec_data or {}).get("length_groups")
+    )
+    # A confirmed plane transition supersedes the general SI-003 proximity advisory.
+    transitions = {(s["net"], tuple(round(x, 2) for x in s["via_at_mm"])) for s in stitches_raw}
+    ret_vias_raw = [v for v in ret_vias_raw if (v["net"], tuple(v["via_at_mm"])) not in transitions]
+    gaps, w_gaps = _apply_waivers(gaps_raw, waivers)
+    stitches, w_stitches = _apply_waivers(stitches_raw, waivers)
 
     acute, w_acute = _apply_waivers(acute_raw, waivers)
     skew, w_skew = _apply_waivers(skew_raw, waivers)
@@ -2276,8 +2340,8 @@ def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_para
     keepout_hits, w_keepout = _apply_waivers(keepout_raw, waivers)
     diff_vias, w_diff_vias = _apply_waivers(diff_vias_raw, waivers)
     power_neck, w_pi = _apply_waivers(pi_raw, waivers)
-    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias + w_pi
-    all_active = acute + skew + ret_vias + caps + keepout_hits + diff_vias + power_neck
+    all_waived = w_acute + w_skew + w_ret + w_caps + w_keepout + w_diff_vias + w_pi + w_gaps + w_stitches
+    all_active = acute + skew + ret_vias + caps + keepout_hits + diff_vias + power_neck + gaps + stitches
     error_count = sum(1 for item in all_active if item.get("severity") == "error")
     warning_count = sum(1 for item in all_active if item.get("severity") == "warning")
     info_count = sum(1 for item in all_active if item.get("severity") == "info")
@@ -2303,6 +2367,8 @@ def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_para
             "far_decoupling_caps": len(caps),
             "keepout_intrusions": len(keepout_hits),
             "diff_pair_vias": len(diff_vias),
+            "split_plane_crossings": len(gaps),
+            "missing_return_stitches": len(stitches),
             "power_copper_necking": len(power_neck),
             "error_count": error_count,
             "warning_count": warning_count,
@@ -2316,9 +2382,12 @@ def _build_audit_report(data, pro_netclasses, pro_patterns, args, boxes, pi_para
             "far_decoupling_caps": caps,
             "keepout_intrusions": keepout_hits,
             "diff_pair_vias": diff_vias,
+            "split_plane_crossings": gaps,
+            "missing_return_stitches": stitches,
             "power_copper_necking": power_neck,
         },
         "diff_pair_skews": all_diff_skews,
+        "return_path_coverage": coverage,
         "power_integrity": {
             "params": pi_res["params"],
             "rails": pi_res["rails"],
@@ -2374,6 +2443,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     data = extract_board_data(root)
+    data["copper_depths_mm"] = _stackup_depths(root)
     pro_netclasses, pro_patterns = load_netclass_map(pro_path if pro_path.is_file() else None)
 
     report, error_count, warning_count, info_count = _build_audit_report(
@@ -2392,6 +2462,7 @@ def main(argv: list[str] | None = None) -> int:
         f"90/acute={s['acute_or_90deg_bends']}, skew={s['diff_pair_skew_warnings']}, "
         f"ret_via={s['missing_return_vias']}, far_cap={s['far_decoupling_caps']}, "
         f"keepout={s['keepout_intrusions']}, diff_via={s['diff_pair_vias']}, "
+        f"split_plane={s['split_plane_crossings']}, return_stitch={s['missing_return_stitches']}, "
         f"pwr_neck={s['power_copper_necking']}, "
         f"errors={error_count}, warnings={warning_count}, infos={info_count}, waived={s['waived_count']}"
     )
