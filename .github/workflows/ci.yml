@@ -91,6 +91,33 @@ jobs:
             _acceptance/*/direct-audit/reports/
             _acceptance/*/fab/gerber_validation.json
 
+  demo3-speed:
+    name: Demo 3 cold-run comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 083175b57c0cd68836add29b4c309374ef2b0c9a
+          path: _v071_baseline
+      - uses: ./.github/actions/setup-kicad10
+      - name: Measure v0.7.1 baseline
+        working-directory: _v071_baseline
+        run: /usr/bin/python3 demo/run_acceptance.py demo3
+      - name: Measure current cold run
+        run: /usr/bin/python3 demo/run_acceptance.py demo3
+      - name: Compare elapsed time
+        if: always()
+        run: /usr/bin/python3 demo/compare_acceptance.py _v071_baseline/_acceptance/demo3/reports/pipeline_report.json _acceptance/demo3/reports/pipeline_report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo3-speed
+          path: |
+            _v071_baseline/_acceptance/demo3/reports/pipeline_report.json
+            _acceptance/demo3/reports/pipeline_report.json
+
   security:
     name: Security Scan (Bandit)
     runs-on: ubuntu-latest

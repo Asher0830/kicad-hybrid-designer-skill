@@ -88,6 +88,7 @@ def main(name):
     d = json.loads(path.read_text(encoding="utf8"))
     export = d.get("exports") or {}
     print("Slowest stages", sorted(d["stage_timings_s"].items(), key=lambda row: -row[1])[:3])
+    direct_ok = check_direct_audit(name, d, out)
     if name == "demo4":
         pack = export.get("fab_pack") or {}
         issues = demo4_acceptance_issues(d.get("diagnostics", {}).get("si_emc") or {}, pack)
@@ -104,7 +105,7 @@ def main(name):
             return 1
     if name in {"demo3", "demo3-multipage"} and not check_demo3_power(d):
         return 1
-    if not check_direct_audit(name, d, out):
+    if not direct_ok:
         return 1
     return rc
 

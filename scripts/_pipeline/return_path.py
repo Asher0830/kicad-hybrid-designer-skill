@@ -33,6 +33,8 @@ class _Island:
 
     def __init__(self, net: str, priority: int, pts: list[Point], filled: bool):
         self.net, self.priority, self.filled = net, priority, filled
+        xs, ys = zip(*pts)
+        self.bounds = min(xs), min(ys), max(xs), max(ys)
         self.rows = defaultdict(list)
         self.long_edges = []
         for a, b in zip(pts, [*pts[1:], pts[0]]):
@@ -44,6 +46,9 @@ class _Island:
                 self.rows[key].append((a, b))
 
     def contains(self, x: float, y: float) -> bool:
+        x0, y0, x1, y1 = self.bounds
+        if x < x0 or x >= x1 or y < y0 or y >= y1:
+            return False
         inside = False
         for (x1, y1), (x2, y2) in (*self.rows.get(math.floor(y), ()), *self.long_edges):
             if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
@@ -139,14 +144,21 @@ def _runs(path: list[Point], islands: list[_Island]):
             raise ValueError("Invalid trace length in SI-007 projection")
         steps = math.ceil(length / SAMPLE_MM)
         cuts = {i / steps for i in range(steps + 1)}
-        for island in islands:
+        x0, x1 = sorted((a[0], b[0]))
+        y0, y1 = sorted((a[1], b[1]))
+        candidates = [
+            island for island in islands
+            if island.bounds[0] <= x1 and island.bounds[1] <= y1
+            and island.bounds[2] >= x0 and island.bounds[3] >= y0
+        ]
+        for island in candidates:
             cuts.update(island.cuts(a, b))
         for left, right in pairwise(sorted(cuts)):
             width = (right - left) * length
             if width < EPS:
                 continue
             xy = _point(a, b, (left + right) / 2)
-            net = next((p.net for p in islands if p.contains(*xy)), None)
+            net = next((p.net for p in candidates if p.contains(*xy)), None)
             if run and net != prev:
                 end = _point(a, b, left)
                 yield prev, start, end, run
