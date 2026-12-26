@@ -7330,6 +7330,20 @@ class BoardRouter:
             "limit_mm": max_skew_mm,
         }
 
+    def _seed_measured_island_connections(self, net, nodes, uf):
+        """Reuse pad connectivity measured from the filled board during plane recovery."""
+        measured = getattr(self, "measured_plane_islands", {}).get(net)
+        if not measured:
+            return
+        by_label = defaultdict(list)
+        for idx, node in enumerate(nodes):
+            by_label[f"{node.get('ref')}.{node.get('num')}"].append(idx)
+        for labels in measured:
+            indices = [idx for label in labels for idx in by_label.get(label, ())]
+            if indices:
+                for idx in indices[1:]:
+                    uf.union(indices[0], idx)
+
     def _net_connected_islands(self, net: str, nodes: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         """Partition `nodes` into already-connected copper islands using existing segments & vias."""
         n_nodes = len(nodes)
@@ -7342,8 +7356,6 @@ class BoardRouter:
             if sn == net
         ]
         net_vias = [(vx, vy) for vn, vx, vy, _ in self.vias if vn == net]
-        if not net_segs and not net_vias:
-            return [[node] for node in nodes]
 
         n_s = len(net_segs)
         n_v = len(net_vias)
@@ -7377,6 +7389,7 @@ class BoardRouter:
                 if math.hypot(vx - net_vias[vj][0], vy - net_vias[vj][1]) <= tol + self.via_size:
                     uf.union(off_v + vi, off_v + vj)
 
+        self._seed_measured_island_connections(net, nodes, uf)
         groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for pi, node in enumerate(nodes):
             groups[uf.find(pi)].append(node)
@@ -9142,7 +9155,7 @@ class BoardRouter:
         return {idxs[pos] for pos in range(len(idxs)) if comp_lens[_find(pos)] > 2.8}
 
     def widen_inner_power_trunks(self) -> dict[str, Any]:
-        """Widen long inner-layer non-pour POWER trunks to their IPC-2221 inner target width when DRC-clean."""
+        """Widen long inner-layer POWER trunks to their IPC-2221 inner target width when DRC-clean."""
         res: dict[str, Any] = {"widened_segments": 0, "skipped_congested": 0, "skipped_bga_or_cy": 0, "by_rail": {}}
         if not self.power_widening:
             return res
@@ -9153,8 +9166,6 @@ class BoardRouter:
             if not net or is_gnd_name(net) or not (layer.startswith("In") and layer.endswith(".Cu")):
                 continue
             if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
-                continue
-            if any(str(pr.get("layer") or "") == layer for pr in (self.pours_by_net.get(net) or ())):
                 continue
             pairs.add((net, layer))
 
@@ -9170,7 +9181,10 @@ class BoardRouter:
                     continue
                 x1, y1 = float(ns["start"][0]), float(ns["start"][1])
                 x2, y2 = float(ns["end"][0]), float(ns["end"][1])
-                if self._seg_in_bga_or_courtyard(layer, x1, y1, x2, y2):
+                # Unfilled auto-island outlines do not guarantee that a trunk is shunted.
+                # Permit the inner-layer clearance check under a BGA, but preserve short pad escapes.
+                if (math.hypot(x2 - x1, y2 - y1) < 1.5
+                        and self._seg_in_bga_or_courtyard(layer, x1, y1, x2, y2)):
                     res["skipped_bga_or_cy"] += 1
                     continue
                 orig_seg = None
@@ -10408,6 +10422,7 @@ def route_pcb_astar(
     allowed_layers: list[str] | None = None,
     allow_vias: bool | None = None,
     target_nets: set[str] | None = None,
+    measured_plane_islands: dict[str, list[list[str]]] | None = None,
     critical_only: bool = False,
     lock_classes: tuple[str, ...] | list[str] | set[str] | None = None,
     hparams: RoutingHyperParams | None = None,
@@ -10436,6 +10451,7 @@ def route_pcb_astar(
         return bool({c.upper() for c in rules.net_classes(net_name)} & lock_cls_set)
 
     is_recovery_mode = target_nets is not None
+    router.measured_plane_islands = measured_plane_islands or {}
     bga_report = _prepare_package_fanout(is_recovery_mode, router, contract, target_nets)
 
     default_layer = rules.default_signal_layer()

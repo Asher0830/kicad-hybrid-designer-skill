@@ -570,7 +570,7 @@ def _process_layer_islands(
     contract: dict[str, Any],
     ctx: dict[str, Any],
     copper_layers: list[str],
-    grid_mm: float,
+    grid_mm: float, *, widen_corridors: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     board = contract.get("board") or {}
     ox, oy = (board.get("origin_mm") or [0.0, 0.0])[:2]
@@ -593,7 +593,7 @@ def _process_layer_islands(
     warnings_out: list[dict[str, Any]] = []
     sim_pours = [dict(p) for p in layer_pours if not (p.get("auto_island") and not p.get("background"))]
 
-    rail_widths = compute_rail_power_widths(contract)
+    rail_widths = compute_rail_power_widths(contract) if widen_corridors else {}
     for pr in secondary:
         net = str(pr.get("net") or "")
         own_ties = list(ties_by_net.get(net) or ())
@@ -715,6 +715,12 @@ def generate_auto_islands(
 
     for ly in target_layers:
         isl, warns, errs = _process_layer_islands(ly, pours_by_layer[ly], contract, ctx, copper_layers, grid_mm)
+        if errs and (contract.get("fab") or {}).get("rail_currents_a"):
+            original = _process_layer_islands(
+                ly, pours_by_layer[ly], contract, ctx, copper_layers, grid_mm, widen_corridors=False,
+            )
+            if len(original[2]) < len(errs):
+                isl, warns, errs = original
         for item in isl:
             replaced_keys.add((item["net"], item["layer"]))
         layers_summary[ly] = {

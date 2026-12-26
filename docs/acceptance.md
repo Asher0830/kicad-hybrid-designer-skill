@@ -111,6 +111,10 @@ All runs executed end-to-end with `run_pipeline.py --no-cache` under live KiCad 
 
 ---
 
+## v0.7.1 repair checkpoint
+
+The five board cases, nine OS and Python combinations, KiCad 8/9/10, Bandit and CodeQL completed successfully on the repair checkpoint. [GitHub Actions run](https://github.com/Asher0830/kicad-hybrid-designer-skill-dev/actions/runs/51893103879)
+
 ## v0.7.2 acceptance measurements
 
 Run each acceptance case with the same KiCad release, libraries and machine. Compare the standard Demo 3 exports with previews enabled for the cold-run benchmark. Record the three slowest stages from `stage_timings_s` and measure the warm rerun separately. On the Windows 10.0.8 v0.7.1 reference run, verification took 126.970 s, zone refill took 117.483 s, and routing took 28.987 s. Compare the 30% target against a same-machine baseline.

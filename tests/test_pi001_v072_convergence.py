@@ -46,3 +46,10 @@ class TestIslandWidth(unittest.TestCase):
                     self.assertEqual(router.new_segments, [entry])
                 else:
                     self.assertEqual(len(router.new_segments), 3)
+
+    def test_plane_recovery_preserves_measured_copper_groups(self):
+        pcb = parse_sexp('(kicad_pcb (version 20240108) (net 1 "+5V"))')
+        router = BoardRouter(pcb, RoutingRules())
+        nodes = [{"ref": ref, "num": "1"} for ref in ("J1", "J2", "J3")]
+        router.measured_plane_islands = {"+5V": [["J1.1", "J2.1"], ["J3.1"]]}
+        self.assertEqual(router._net_connected_islands("+5V", nodes), [nodes[:2], nodes[2:]])

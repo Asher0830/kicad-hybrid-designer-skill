@@ -1075,9 +1075,11 @@ def _stage_refill_and_recover(
         return refill_stage
     pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
     conn = check_pcb_connectivity(pcb_root)
-    split_nets = sorted(
-        item["net"] for item in (conn.get("incomplete_nets") or ()) if item.get("net") in plane_nets
-    )
+    measured = {
+        item["net"]: [island["pads"] for island in item["islands"]]
+        for item in conn.get("incomplete_nets", ()) if item["net"] in plane_nets
+    }
+    split_nets = sorted(measured)
     if not split_nets:
         return refill_stage
 
@@ -1099,6 +1101,7 @@ def _stage_refill_and_recover(
         allowed_layers=["B.Cu"] if is_diy_single else None,
         allow_vias=False if is_diy_single else None,
         target_nets=set(split_nets),
+        measured_plane_islands=measured,
         power_widening=power_widening,
     )
     write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")

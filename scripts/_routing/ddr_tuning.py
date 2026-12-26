@@ -203,6 +203,25 @@ def _segment_candidates_for_net(
     return cands
 
 
+def _find_partial_meander(router, net, layer, start, end, remaining, width, min_amplitude_mm):
+    """Let several short open spans contribute to a large length correction."""
+    for portion in (1.0, 0.5, 0.25, 0.125):
+        delta = remaining * portion
+        # Preserve the full-target fine correction, and bound coarse fallback work.
+        if portion < 1.0 and delta < 0.6:
+            break
+        pts = None
+        if delta >= 0.6:
+            pts = router._try_chamfered_trombone_on_segment(net, layer, *start, *end, delta, width)
+        if pts is None:
+            pts = router._try_uniform_meander_on_segment(
+                net, layer, *start, *end, delta, width, min_amp_mm=min_amplitude_mm
+            )
+        if pts is not None:
+            return pts
+    return None
+
+
 def _tune_single_net(
     router: BoardRouter,
     net: str,
@@ -227,13 +246,7 @@ def _tune_single_net(
         cands = _segment_candidates_for_net(router, net, rejected)
         placed = False
         for _, ly, x1, y1, x2, y2, width in cands:
-            pts = None
-            if rem >= 0.6:
-                pts = router._try_chamfered_trombone_on_segment(net, ly, x1, y1, x2, y2, rem, width)
-            if pts is None:
-                pts = router._try_uniform_meander_on_segment(
-                    net, ly, x1, y1, x2, y2, rem, width, min_amp_mm=min_amplitude_mm
-                )
+            pts = _find_partial_meander(router, net, ly, (x1, y1), (x2, y2), rem, width, min_amplitude_mm)
             key = (net, ly, round(x1 * 100), round(y1 * 100), round(x2 * 100), round(y2 * 100))
             if pts is None:
                 rejected.add(key)
@@ -304,7 +317,7 @@ def apply_byte_lane_trombones(
     total_mods = 0
     router._check_meander_polyline_ok = _check_with_3w  # type: ignore[method-assign]
     try:
-        for net in sorted(targets.keys()):
+        for net in sorted(targets, key=lambda name: (-targets[name], name)):
             delta_mm = float(targets[net])
             if delta_mm <= tolerance_mm:
                 continue
