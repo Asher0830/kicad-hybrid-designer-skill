@@ -62,14 +62,15 @@ class TestPipelineCacheAndResume(unittest.TestCase):
                 self.assertGreaterEqual(v, 0.0, k)
             poses1 = extract_pcb_poses(Path(rep1["files"]["pcb"]))
 
-            # Warm run with identical spec hits placement cache in < 0.1 s (using force_scaffold so placement stage runs)
-            rc2, rep2 = run_pipeline.run_pipeline(
-                spec, out_dir, force_scaffold=True, skip_kicad_cli=True, skip_preview=True, no_kicad_lib=True, use_cache=True
-            )
+            # A warm run must skip the placement solver entirely. Runner load is variable.
+            with mock.patch.object(run_pipeline, "_run_placement_in_process") as place:
+                rc2, rep2 = run_pipeline.run_pipeline(
+                    spec, out_dir, force_scaffold=True, skip_kicad_cli=True, skip_preview=True,
+                    no_kicad_lib=True, use_cache=True
+                )
+                place.assert_not_called()
             self.assertEqual(rc2, 0)
             self.assertTrue(rep2["stages"]["placement"].get("cache_hit", False), rep2["stages"]["placement"])
-            self.assertLess(rep2["stage_timings_s"]["placement"], 0.5)
-            self.assertLess(rep2["stage_timings_s"]["placement"], rep1["stage_timings_s"]["placement"] * 0.5)
             poses2 = extract_pcb_poses(Path(rep2["files"]["pcb"]))
             self.assertEqual(poses1, poses2)
 
