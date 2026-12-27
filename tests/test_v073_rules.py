@@ -213,6 +213,84 @@ class TestV073Rules(unittest.TestCase):
             segs = [item for item in root if isinstance(item, list) and item and item[0] == "segment"]
             self.assertTrue(segs)
 
+    def test_bga_vippo_dru_rule_and_router_parity(self) -> None:
+        from scripts._routing.astar import BoardRouter
+        from scripts._routing.common import RoutingRules, detect_bga_vip_via_clearance, parse_dru_rules
+        from scripts.calc_impedance import compute_fab_rules
+
+        pins = {f"A{i}": f"S{i}" for i in range(1, 17)}
+        base_6l = {
+            "project": "bga_vip_test",
+            "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 6},
+            "fab": {"mode": "jlcpcb-6l-highspeed", "stackup": "jlc-6l-3313", "power_current_a": 1.0},
+            "routing": {"astar": {"enable_vip": True}},
+            "netclasses": {"POWER": ["+3V3", "GND"], "SPI": ["QSPI_D0"]},
+            "components": [
+                {"ref": "U1", "value": "FPGA", "footprint": "Package_BGA:Xilinx_CSGA225", "pins": pins}
+            ],
+        }
+        rules_6l = compute_fab_rules(base_6l)
+        dru_6l = rules_6l["merged_dru"]
+        self.assertIn('BGA VIPPO Via Escape Clearance', dru_6l)
+        self.assertLess(dru_6l.index('BGA VIPPO Via Escape Clearance'), dru_6l.index('Fine-Pitch Power Pad Neckdown'))
+
+        non_vip = {**base_6l, "routing": {"astar": {"enable_vip": False}}}
+        self.assertNotIn('BGA VIPPO Via Escape Clearance', compute_fab_rules(non_vip)["merged_dru"])
+        board_4l = {**base_6l, "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 4}}
+        self.assertNotIn('BGA VIPPO Via Escape Clearance', compute_fab_rules(board_4l)["merged_dru"])
+        large_via = {**base_6l, "routing": {"astar": {"enable_vip": True}, "via": {"size_mm": 0.45, "drill_mm": 0.2}}}
+        self.assertNotIn('BGA VIPPO Via Escape Clearance', compute_fab_rules(large_via)["merged_dru"])
+        coarse_bga = {**base_6l, "components": [{"ref": "U1", "value": "FPGA", "footprint": "Package_BGA:Xilinx_FTG256", "pins": pins}]}
+        self.assertNotIn('BGA VIPPO Via Escape Clearance', compute_fab_rules(coarse_bga)["merged_dru"])
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (3 "In3.Cu" signal) (4 "In4.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "+3V3") (net 2 "QSPI_D0")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Package_BGA:TestBGA" (layer "F.Cu") (at 15 15 0)\n'
+            '    (property "Reference" "U1" (at 0 -5 0) (layer "F.SilkS"))\n'
+            '    (fp_rect (start -4 -4) (end 4 4) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu") (net 2 "QSPI_D0"))\n'
+            '  )\n'
+            '  (via (at 15 15) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 2))\n'
+            '  (via (at 30 15) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 2))\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb_p = Path(td) / "b.kicad_pcb"
+            dru_p = Path(td) / "b.kicad_dru"
+            pro_p = Path(td) / "b.kicad_pro"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            dru_p.write_text(dru_6l, encoding="utf-8")
+            pro_p.write_text(
+                json.dumps({
+                    "net_settings": {
+                        "classes": [
+                            {"name": "Default", "track_width": 0.15, "clearance": 0.15},
+                            {"name": "POWER", "track_width": 0.3, "clearance": 0.15},
+                            {"name": "SPI", "track_width": 0.15, "clearance": 0.15},
+                        ],
+                        "netclass_assignments": {"+3V3": ["POWER"], "QSPI_D0": ["SPI"]},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            rr = RoutingRules.from_sources(pcb_p, dru_path=dru_p, pro_path=pro_p, contract=base_6l)
+            self.assertEqual(detect_bga_vip_via_clearance(rr), (0.15, frozenset({"U1"})))
+            router = BoardRouter(parse_sexp(pcb_text), rr, contract=base_6l)
+            # Inside U1 courtyard: 0.80 mm c2c between +3V3 and QSPI_D0 vias is allowed (0.15 mm rule)
+            self.assertTrue(router.point_ok("+3V3", "In3.Cu", 15.8, 15.0, 0.1, is_via=True, stub_mode=True))
+            self.assertTrue(router._point_ok_exact("+3V3", "In3.Cu", 15.8, 15.0, 0.1, is_via=True, stub_mode=True))
+            # Outside U1 courtyard: 0.80 mm c2c still fails 0.60 mm Power-vs-HS rule
+            self.assertFalse(router.point_ok("+3V3", "In3.Cu", 30.8, 15.0, 0.1, is_via=True, stub_mode=True))
+            self.assertFalse(router._point_ok_exact("+3V3", "In3.Cu", 30.8, 15.0, 0.1, is_via=True, stub_mode=True))
+            # Inner-layer track parity inside U1 courtyard next to QSPI_D0 via
+            self.assertEqual(
+                router.seg_ok("+3V3", "In2.Cu", 15.4, 14.5, 15.4, 15.5, 0.1),
+                router._seg_ok_exact("+3V3", "In2.Cu", 15.4, 14.5, 15.4, 15.5, 0.1),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

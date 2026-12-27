@@ -1011,6 +1011,80 @@ class TestKiCad10Regressions(unittest.TestCase):
         self.assertEqual(len(u1_pads), 1)
         self.assertIn("F.Cu", u1_pads[0]["layers"])
 
+    def test_symbols_dir_prepends_ahead_of_system_library_dirs(self) -> None:
+        from _scaffold.deep_validate import run_deep_validation
+        from _scaffold.symbols import find_symbol_dirs, resolve_symbol_dirs
+        from _scaffold.contract import validate_and_normalize_contract
+
+        custom_sym = (
+            '(kicad_symbol_lib (version 20231120) (generator "test")\n'
+            '  (symbol "MyChip" (in_bom yes) (on_board yes)\n'
+            '    (property "Reference" "U" (at 0 2.54 0) (effects (font (size 1.27 1.27))))\n'
+            '    (property "Value" "MyChip" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))\n'
+            '    (symbol "MyChip_1_1"\n'
+            '      (pin passive line (at -5.08 0 0) (length 2.54) (name "A" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))\n'
+            '      (pin passive line (at 5.08 0 180) (length 2.54) (name "B" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))\n'
+            '    )\n'
+            '  )\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sym_dir = tdir / "custom_syms"
+            sym_dir.mkdir(parents=True, exist_ok=True)
+            (sym_dir / "CustomReg.kicad_sym").write_text(custom_sym, encoding="utf-8")
+
+            self.assertEqual(resolve_symbol_dirs([sym_dir], no_kicad_lib=True), [])
+            self.assertEqual(resolve_symbol_dirs([], no_kicad_lib=False), [])
+            resolved = resolve_symbol_dirs([sym_dir], no_kicad_lib=False)
+            self.assertEqual(resolved[0], sym_dir.resolve())
+            sys_dirs = find_symbol_dirs()
+            for sd in sys_dirs:
+                self.assertIn(sd, resolved)
+
+            spec = {
+                "project": "sym_prepend_test",
+                "board": {"width_mm": 40.0, "height_mm": 30.0, "layers": 2},
+                "components": [
+                    {"ref": "U1", "value": "MyChip", "lib_id": "CustomReg:MyChip", "footprint": "Resistor_SMD:R_0603_1608Metric", "x_mm": 12.0, "y_mm": 15.0, "pins": {"1": "+3V3", "2": "GND"}},
+                    {"ref": "R1", "value": "10k", "lib_id": "Device:R", "footprint": "Resistor_SMD:R_0603_1608Metric", "x_mm": 25.0, "y_mm": 15.0, "pins": {"1": "+3V3", "2": "GND"}},
+                ],
+            }
+            norm = validate_and_normalize_contract(spec)
+            dv = run_deep_validation(norm, symbols_dirs=[sym_dir], no_kicad_lib=False)
+            self.assertEqual(dv["symbol_resolution"]["U1"], "official_single_unit")
+            if sys_dirs:
+                self.assertEqual(dv["symbol_resolution"]["R1"], "official_single_unit")
+
+            spec_path = tdir / "spec.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            meta: dict[str, Any] = {}
+            sk.scaffold_from_contract(spec_path, out_dir=tdir / "out", symbols_dirs=[sym_dir], no_kicad_lib=False, meta_out=meta)
+            if sys_dirs:
+                self.assertEqual(meta["symbol_fallbacks"], [])
+            else:
+                self.assertFalse(any("CustomReg:MyChip" in s for s in meta["symbol_fallbacks"]))
+
+            proc_sk = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "scaffold_kicad.py"), "--contract", str(spec_path), "--validate", "--deep", "--json", "--symbols-dir", str(sym_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_sk.returncode, 0, msg=proc_sk.stdout + proc_sk.stderr)
+            sk_json = json.loads(proc_sk.stdout)
+            self.assertEqual(sk_json["deep"]["symbol_resolution"]["U1"], "official_single_unit")
+            if sys_dirs:
+                self.assertEqual(sk_json["deep"]["symbol_resolution"]["R1"], "official_single_unit")
+
+            proc_rp = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "run_pipeline.py"), "--spec", str(spec_path), "--validate-only", "--json", "--symbols-dir", str(sym_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_rp.returncode, 0, msg=proc_rp.stdout + proc_rp.stderr)
+            rp_json = json.loads(proc_rp.stdout)
+            self.assertEqual(rp_json["deep_validation"]["symbol_resolution"]["U1"], "official_single_unit")
+            if sys_dirs:
+                self.assertEqual(rp_json["deep_validation"]["symbol_resolution"]["R1"], "official_single_unit")
+
 
 if __name__ == "__main__":
     unittest.main()

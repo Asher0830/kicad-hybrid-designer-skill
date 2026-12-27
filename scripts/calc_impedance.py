@@ -705,6 +705,61 @@ def _append_usb_ethernet_rules(lines, dp, w_diff, g_diff, include_class_skew, et
             )
 
 
+_BGA_FP_HINTS_DRU = ("BGA", "FTG", "FBGA", "TFBGA", "LFBGA", "CSG", "PBGA")
+
+
+_BGA_COARSE_FP_HINTS = ("FTG", "P1.0", "P1.27")
+
+
+def _detect_vip_bga_refs(
+    contract: dict[str, Any],
+    *,
+    is_diy: bool,
+    board_design_rules: dict[str, float] | None = None,
+) -> list[str]:
+    if is_diy or int(((contract.get("board") or {}).get("layers")) or 2) < 6:
+        return []
+    routing = contract.get("routing") or {}
+    enable_vip = bool((routing.get("bga") or {}).get("enable_vip") or (routing.get("astar") or {}).get("enable_vip"))
+    if not enable_vip:
+        return []
+    via_cfg = routing.get("via") if isinstance(routing.get("via"), dict) else {}
+    eff_via = float(via_cfg.get("size_mm") or (board_design_rules or {}).get("min_via_diameter") or 0.45)
+    if eff_via > 0.40:
+        return []
+    refs: list[str] = []
+    seen: set[str] = set()
+    for comp in contract.get("components") or ():
+        if not isinstance(comp, dict):
+            continue
+        ref = str(comp.get("ref") or "").strip()
+        fp_up = str(comp.get("footprint") or "").upper()
+        if any(tok in fp_up for tok in _BGA_COARSE_FP_HINTS):
+            continue
+        if ref and ref not in seen and len(comp.get("pins") or {}) >= 16 and any(t in fp_up for t in _BGA_FP_HINTS_DRU):
+            seen.add(ref)
+            refs.append(ref)
+    return sorted(refs)
+
+
+def _build_bga_vip_dru_lines(vip_bga_refs: list[str] | None) -> list[str]:
+    if not vip_bga_refs:
+        return []
+    if len(vip_bga_refs) == 1:
+        r = vip_bga_refs[0].replace("'", "\\'")
+        cy_expr = f"A.intersectsCourtyard('{r}') && B.intersectsCourtyard('{r}')"
+    else:
+        parts = [f"(A.intersectsCourtyard('{r.replace(chr(39), chr(92) + chr(39))}') && B.intersectsCourtyard('{r.replace(chr(39), chr(92) + chr(39))}'))" for r in vip_bga_refs]
+        cy_expr = "(" + " || ".join(parts) + ")"
+    return [
+        "",
+        '(rule "BGA VIPPO Via Escape Clearance"',
+        f'  (condition "{cy_expr} && (A.Type == \'Via\' || B.Type == \'Via\')")',
+        "  (constraint clearance (min 0.15mm))",
+        ")",
+    ]
+
+
 def _build_dru_snippet(
     result: dict[str, Any],
     *,
@@ -716,6 +771,7 @@ def _build_dru_snippet(
     tmds_diff: dict[str, Any] | None = None,
     lvds_diff: dict[str, Any] | None = None,
     can_diff: dict[str, Any] | None = None,
+    vip_bga_refs: list[str] | None = None,
 ) -> str:
     params = result["params"]
     se = result["single_ended"]
@@ -805,6 +861,7 @@ def _build_dru_snippet(
                 ")",
             ]
         )
+    lines.extend(_build_bga_vip_dru_lines(vip_bga_refs))
     return "\n".join(lines) + "\n"
 
 
@@ -833,7 +890,11 @@ def merge_dru_texts(base_dru: str | None, generated_dru: str) -> str:
                 merged_rules.append(form)
 
     # KiCad DRU evaluates rules in file order (later overrides earlier); keep pad fanout & power neckdown exceptions last.
-    tail_order = ("Fine-Pitch Pad Fanout Clearance", "Fine-Pitch Power Pad Neckdown")
+    tail_order = (
+        "Fine-Pitch Pad Fanout Clearance",
+        "BGA VIPPO Via Escape Clearance",
+        "Fine-Pitch Power Pad Neckdown",
+    )
     tail_set = set(tail_order)
     other_rules = [r for r in merged_rules if not (len(r) >= 2 and str(r[1]) in tail_set)]
     tail_rules: list[list] = []
@@ -1151,6 +1212,7 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
         tmds_diff=eth_dp if "TMDS_DIFF" in netclasses_map else None,
         lvds_diff=eth_dp if "LVDS" in netclasses_map else None,
         can_diff=can_dp if "CAN_DIFF" in netclasses_map else None,
+        vip_bga_refs=_detect_vip_bga_refs(contract, is_diy=is_diy, board_design_rules=board_design_rules),
     )
 
     tpl_name = _MODE_TO_DRU_TEMPLATE.get(fab_mode)

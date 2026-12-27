@@ -15,7 +15,7 @@ from ._validate_schema import (
     validate_pins_and_footprints,
 )
 from .footprints import find_footprint_dirs
-from .symbols import find_symbol_dirs
+from .symbols import resolve_symbol_dirs
 
 __all__ = [
     "_extract_footprint_courtyard",
@@ -74,7 +74,7 @@ def run_deep_validation(
     raw_infos: list[dict[str, Any]] = []
 
     fp_dirs = [] if no_kicad_lib else (footprints_dirs if footprints_dirs is not None else find_footprint_dirs())
-    sym_dirs = [] if no_kicad_lib else (symbols_dirs if symbols_dirs is not None else find_symbol_dirs())
+    sym_dirs = resolve_symbol_dirs(symbols_dirs, no_kicad_lib=no_kicad_lib)
 
     check_ref_identifiers(contract, errors)
     schema_res = validate_pins_and_footprints(

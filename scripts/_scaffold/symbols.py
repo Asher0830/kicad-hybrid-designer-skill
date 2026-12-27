@@ -87,6 +87,17 @@ def find_symbol_dirs(explicit_dirs: list[str | Path] | str | Path | None = None)
     return dirs
 
 
+def resolve_symbol_dirs(
+    symbols_dirs: list[Path] | None,
+    *,
+    no_kicad_lib: bool = False,
+) -> list[Path]:
+    """Resolve symbol library dirs: prepend custom dirs ahead of system dirs unless disabled."""
+    if no_kicad_lib or (symbols_dirs is not None and len(symbols_dirs) == 0):
+        return []
+    return find_symbol_dirs(symbols_dirs)
+
+
 def resolve_symbol_file(lib_name: str, search_dirs: list[Path]) -> Path | None:
     """Resolve `LibName` to `<LibName>.kicad_sym` in `search_dirs`."""
     cleaned = lib_name.strip()

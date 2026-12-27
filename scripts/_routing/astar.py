@@ -19,10 +19,12 @@ if __package__ == "scripts._routing":
         HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
     )
     from .._sexp import find_all_sub, find_sub, is_gnd_name, parse_xy, resolve_net_name
+    from .._placement.geometry import _segment_intersects_box_liang_barsky
     from .common import (
         RoutingRules,
         _pad_matches_layer,
         _segment_to_pad_edge_dist,
+        detect_bga_vip_via_clearance,
         detect_pad_fanout_clearance,
         extract_pcb_pours,
         extract_routing_context,
@@ -41,10 +43,12 @@ else:
         HS_RETURN_VIA_NETCLASSES as _HS_RETURN_CLASSES,
     )
     from _sexp import find_all_sub, find_sub, is_gnd_name, parse_xy, resolve_net_name
+    from _placement.geometry import _segment_intersects_box_liang_barsky
     from _routing.common import (
         RoutingRules,
         _pad_matches_layer,
         _segment_to_pad_edge_dist,
+        detect_bga_vip_via_clearance,
         detect_pad_fanout_clearance,
         extract_pcb_pours,
         extract_routing_context,
@@ -1029,6 +1033,64 @@ class BoardRouter:
         self.has_ultra_fine_pitch: bool = bool(
             self.min_pitch_mm is not None and self.min_pitch_mm <= 0.50
         )
+
+    def _init_bga_via_clearance(self, rules: RoutingRules) -> None:
+        clr, refs = detect_bga_vip_via_clearance(rules)
+        self.bga_vip_via_clr: float | None = clr
+        self._bga_via_clr_boxes: list[tuple[float, float, float, float]] = []
+        if clr is None or not refs:
+            return
+        for fp in self.ctx["footprints"]:
+            ref = str(fp.get("ref") or "")
+            if "*" not in refs and ref not in refs:
+                continue
+            cb = fp.get("courtyard_bbox")
+            if isinstance(cb, (list, tuple)) and len(cb) == 4:
+                cx0, cy0, cx1, cy1 = float(cb[0]) + 0.03, float(cb[1]) + 0.03, float(cb[2]) - 0.03, float(cb[3]) - 0.03
+                if cx1 > cx0 and cy1 > cy0:
+                    self._bga_via_clr_boxes.append((cx0, cy0, cx1, cy1))
+
+    def _pt_bga_via_box(self, x: float, y: float) -> tuple[float, float, float, float] | None:
+        for box in self._bga_via_clr_boxes:
+            if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                return box
+        return None
+
+    def _via_clr_for_seg(
+        self,
+        clr_v: float,
+        vx: float,
+        vy: float,
+        seg_in_cy: bool,
+        layer: str,
+        pfc: float | None,
+        is_plane_stub: bool,
+        seg_bga_boxes: tuple[tuple[float, float, float, float], ...],
+        bga_clr: float | None,
+    ) -> float:
+        if is_plane_stub and clr_v > 0.20:
+            clr_v = 0.20
+        if seg_in_cy and pfc is not None and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
+            clr_v = pfc
+        if seg_bga_boxes and bga_clr is not None and clr_v > bga_clr:
+            if any(b[0] <= vx <= b[2] and b[1] <= vy <= b[3] for b in seg_bga_boxes):
+                clr_v = bga_clr
+        return clr_v
+
+    def _bga_track_clr(
+        self,
+        clr_s: float,
+        sx1: float,
+        sy1: float,
+        sx2: float,
+        sy2: float,
+        bga_box: tuple[float, float, float, float] | None,
+        bga_clr: float | None,
+    ) -> float:
+        if bga_box is not None and bga_clr is not None and clr_s > bga_clr:
+            if _segment_intersects_box_liang_barsky((sx1, sy1), (sx2, sy2), bga_box[0], bga_box[1], bga_box[2], bga_box[3]):
+                return bga_clr
+        return clr_s
         if self.has_ultra_fine_pitch and self._explicit_grid_mm is None and not self.is_single_sided:
             self.grid_mm = min(self.grid_mm, 0.20)
 
@@ -1210,6 +1272,7 @@ class BoardRouter:
         self._init_electrical_pads()
 
         self._init_footprint_constraints()
+        self._init_bga_via_clearance(rules)
 
         self._init_net_classes(rules)
 
@@ -2879,6 +2942,8 @@ class BoardRouter:
                 return False
 
         pfc = self.pad_fanout_clr
+        bga_clr = self.bga_vip_via_clr
+        bga_box = self._pt_bga_via_box(x, y) if (is_via and bga_clr is not None) else None
         pt_in_cy = (
             (not is_via)
             and layer in ("F.Cu", "B.Cu")
@@ -2894,6 +2959,8 @@ class BoardRouter:
             clr_v = self.req_clearance(net, vn)
             if pt_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
                 clr_v = pfc
+            if bga_box is not None and clr_v > bga_clr and bga_box[0] <= vx <= bga_box[2] and bga_box[1] <= vy <= bga_box[3]:
+                clr_v = bga_clr
             if d_via < vrad + r_check + clr_v:
                 return False
 
@@ -2905,13 +2972,15 @@ class BoardRouter:
                 clr_s = self.req_clearance(net, sn)
                 if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                     clr_s = pfc
+                if bga_box is not None and clr_s > bga_clr:
+                    clr_s = self._bga_track_clr(clr_s, sx1, sy1, sx2, sy2, bga_box, bga_clr)
                 if point_to_segment_dist((x, y), (sx1, sy1), (sx2, sy2)) < shw + r_check + clr_s:
                     return False
         return True
 
     def _point_clear_of_tracks(
         self, is_via, layer, r_check, max_clr, x, y, sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh, net, clr_cache, req_clr,
-        pt_in_cy, pfc,
+        pt_in_cy, pfc, bga_box=None, bga_clr=None,
     ):
         chk_layers = self.layers if is_via else (layer,)
         q_s = r_check + max_clr - 1.0 + 1e-4
@@ -2936,6 +3005,8 @@ class BoardRouter:
                         clr_s = req_clr(net, sn)
                     if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                         clr_s = pfc
+                    if bga_box is not None and clr_s > bga_clr:
+                        clr_s = self._bga_track_clr(clr_s, sx1, sy1, sx2, sy2, bga_box, bga_clr)
                     reach = shw + r_check + clr_s
                     if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
                         continue
@@ -2963,6 +3034,8 @@ class BoardRouter:
                                 clr_s = req_clr(net, sn)
                             if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                                 clr_s = pfc
+                            if bga_box is not None and clr_s > bga_clr:
+                                clr_s = self._bga_track_clr(clr_s, sx1, sy1, sx2, sy2, bga_box, bga_clr)
                             reach = shw + r_check + clr_s
                             if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
                                 continue
@@ -2980,6 +3053,8 @@ class BoardRouter:
                             clr_s = req_clr(net, sn)
                         if pt_in_cy and clr_s > pfc and self._seg_in_any_courtyard(cl, sx1, sy1, sx2, sy2, fine_pitch_only=False):
                             clr_s = pfc
+                        if bga_box is not None and clr_s > bga_clr:
+                            clr_s = self._bga_track_clr(clr_s, sx1, sy1, sx2, sy2, bga_box, bga_clr)
                         reach = shw + r_check + clr_s
                         if x + reach < min_x or x - reach > max_x or y + reach < min_y or y - reach > max_y:
                             continue
@@ -3003,6 +3078,8 @@ class BoardRouter:
         clr_cache = self._clr_cache
         req_clr = self.req_clearance
         pfc = self.pad_fanout_clr
+        bga_clr = self.bga_vip_via_clr
+        bga_box = self._pt_bga_via_box(x, y) if (is_via and bga_clr is not None) else None
         pt_in_cy = (
             (not is_via)
             and layer in ("F.Cu", "B.Cu")
@@ -3022,6 +3099,8 @@ class BoardRouter:
                     clr = req_clr(net, vn)
                 if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
                     clr = pfc
+                if bga_box is not None and clr > bga_clr and bga_box[0] <= vx <= bga_box[2] and bga_box[1] <= vy <= bga_box[3]:
+                    clr = bga_clr
                 if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                     return False
         else:
@@ -3050,6 +3129,8 @@ class BoardRouter:
                             clr = req_clr(net, vn)
                         if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
                             clr = pfc
+                        if bga_box is not None and clr > bga_clr and bga_box[0] <= vx <= bga_box[2] and bga_box[1] <= vy <= bga_box[3]:
+                            clr = bga_clr
                         if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                             return False
             if vov:
@@ -3068,12 +3149,14 @@ class BoardRouter:
                         clr = req_clr(net, vn)
                     if pt_in_cy and clr > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
                         clr = pfc
+                    if bga_box is not None and clr > bga_clr and bga_box[0] <= vx <= bga_box[2] and bga_box[1] <= vy <= bga_box[3]:
+                        clr = bga_clr
                     if math.hypot(x - vx, y - vy) < vrad + r_check + clr:
                         return False
 
         return self._point_clear_of_tracks(
             is_via, layer, r_check, max_clr, x, y, sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh, net, clr_cache, req_clr,
-            pt_in_cy, pfc,
+            pt_in_cy, pfc, bga_box, bga_clr,
         )
 
     def point_ok(
@@ -3234,6 +3317,11 @@ class BoardRouter:
                 return False
 
         pfc = self.pad_fanout_clr
+        bga_clr = self.bga_vip_via_clr
+        seg_bga_boxes = (
+            tuple(b for b in self._bga_via_clr_boxes if _segment_intersects_box_liang_barsky((x1, y1), (x2, y2), b[0], b[1], b[2], b[3]))
+            if (bga_clr is not None and self._bga_via_clr_boxes) else ()
+        )
         seg_in_cy = (
             layer in ("F.Cu", "B.Cu")
             and pfc is not None
@@ -3244,11 +3332,10 @@ class BoardRouter:
                 continue
             if abs(vx - cx_m) > half_dx + vrad + 1.2 or abs(vy - cy_m) > half_dy + vrad + 1.2:
                 continue
-            clr_v = self.req_clearance(net, vn)
-            if stub_mode and layer in self.plane_layers:
-                clr_v = min(clr_v, 0.20)
-            if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
-                clr_v = pfc
+            clr_v = self._via_clr_for_seg(
+                self.req_clearance(net, vn), vx, vy, seg_in_cy, layer, pfc,
+                stub_mode and layer in self.plane_layers, seg_bga_boxes, bga_clr,
+            )
             if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                 return False
 
@@ -3375,6 +3462,11 @@ class BoardRouter:
         v_reach_dx = half_dx + 1.2
         v_reach_dy = half_dy + 1.2
         pfc = self.pad_fanout_clr
+        bga_clr = self.bga_vip_via_clr
+        seg_bga_boxes = (
+            tuple(b for b in self._bga_via_clr_boxes if _segment_intersects_box_liang_barsky((x1, y1), (x2, y2), b[0], b[1], b[2], b[3]))
+            if (bga_clr is not None and self._bga_via_clr_boxes) else ()
+        )
         seg_in_cy = (
             layer in ("F.Cu", "B.Cu")
             and pfc is not None
@@ -3382,27 +3474,20 @@ class BoardRouter:
         )
         if gx0 == gx1 and gy0 == gy1 and sg_gx0 <= gx0 <= sg_gx1 and sg_gy0 <= gy0 <= sg_gy1 and not vov:
             for _, vn, vx, vy, vrad, _ in vf[(gx0 - sg_gx0) * nh + (gy0 - sg_gy0)]:
-                if vn == net:
-                    continue
-                if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                if vn == net or abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
                     continue
                 clr_v = clr_cache.get((net, vn))
                 if clr_v is None:
                     clr_v = req_clr(net, vn)
-                if is_plane_stub and clr_v > 0.20:
-                    clr_v = 0.20
-                if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
-                    clr_v = pfc
+                clr_v = self._via_clr_for_seg(clr_v, vx, vy, seg_in_cy, layer, pfc, is_plane_stub, seg_bga_boxes, bga_clr)
                 if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                     return False
         else:
             ep = self._via_query_epoch + 1
             self._via_query_epoch = ep
             seen = self._via_seen_epoch
-            cgx0 = gx0 if gx0 >= sg_gx0 else sg_gx0
-            cgx1 = gx1 if gx1 <= sg_gx1 else sg_gx1
-            cgy0 = gy0 if gy0 >= sg_gy0 else sg_gy0
-            cgy1 = gy1 if gy1 <= sg_gy1 else sg_gy1
+            cgx0, cgx1 = max(gx0, sg_gx0), min(gx1, sg_gx1)
+            cgy0, cgy1 = max(gy0, sg_gy0), min(gy1, sg_gy1)
             for gx in range(cgx0, cgx1 + 1):
                 base = (gx - sg_gx0) * nh - sg_gy0
                 for gy in range(cgy0, cgy1 + 1):
@@ -3410,37 +3495,26 @@ class BoardRouter:
                         if seen[uid] == ep:
                             continue
                         seen[uid] = ep
-                        if vn == net:
-                            continue
-                        if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                        if vn == net or abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
                             continue
                         clr_v = clr_cache.get((net, vn))
                         if clr_v is None:
                             clr_v = req_clr(net, vn)
-                        if is_plane_stub and clr_v > 0.20:
-                            clr_v = 0.20
-                        if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
-                            clr_v = pfc
+                        clr_v = self._via_clr_for_seg(clr_v, vx, vy, seg_in_cy, layer, pfc, is_plane_stub, seg_bga_boxes, bga_clr)
                         if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
                             return False
-            if vov:
-                for uid, vn, vx, vy, vrad, _ in vov:
-                    if seen[uid] == ep:
-                        continue
-                    seen[uid] = ep
-                    if vn == net:
-                        continue
-                    if abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
-                        continue
-                    clr_v = clr_cache.get((net, vn))
-                    if clr_v is None:
-                        clr_v = req_clr(net, vn)
-                    if is_plane_stub and clr_v > 0.20:
-                        clr_v = 0.20
-                    if seg_in_cy and clr_v > pfc and self._seg_in_any_courtyard(layer, vx, vy, vx, vy, fine_pitch_only=False):
-                        clr_v = pfc
-                    if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
-                        return False
+            for uid, vn, vx, vy, vrad, _ in vov:
+                if seen[uid] == ep:
+                    continue
+                seen[uid] = ep
+                if vn == net or abs(vx - cx_m) > v_reach_dx + vrad or abs(vy - cy_m) > v_reach_dy + vrad:
+                    continue
+                clr_v = clr_cache.get((net, vn))
+                if clr_v is None:
+                    clr_v = req_clr(net, vn)
+                clr_v = self._via_clr_for_seg(clr_v, vx, vy, seg_in_cy, layer, pfc, is_plane_stub, seg_bga_boxes, bga_clr)
+                if point_to_segment_dist((vx, vy), (x1, y1), (x2, y2)) < vrad + hw + clr_v:
+                    return False
 
         return self._segment_clear_of_tracks(
             layer, gx0, gx1, gy0, gy1, sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh, net, clr_cache, req_clr, seg_in_cy, pfc,
@@ -9905,9 +9979,11 @@ def _run_pathfinder_reroute(
     _ensure_single_cfg = _single_reroute_config_factory(net_route_cfg, rules, router, sig_layers, default_layer)
 
     prev_round_failed = init_failed
+    max_rounds = 2 if is_recovery_mode else 4
+    rr_budget_sec = 20.0 if is_recovery_mode else 75.0
     try:
-        for rr_round in range(1, 5):
-            if not router.failed_connections or (time.monotonic() - rr_t0) > 75.0:
+        for rr_round in range(1, max_rounds + 1):
+            if not router.failed_connections or (time.monotonic() - rr_t0) > rr_budget_sec:
                 break
             ripup_rounds = rr_round
             failed_items, seen_fnets, aabbs, endpoint_pts = _pathfinder_failure_regions(
@@ -9917,7 +9993,9 @@ def _run_pathfinder_reroute(
                 break
             any_diff_failed = any(k == "diff" for k, _ in failed_items)
             congested_rr = len(failed_items) > 4
-            if is_ufp_ml:
+            if is_recovery_mode:
+                router.max_expansions_override = min(prev_max_exp or 15000, 15000)
+            elif is_ufp_ml:
                 round_cap = (
                     (15000, 40000, 80000)[min(rr_round - 1, 2)]
                     if congested_rr
@@ -9954,7 +10032,7 @@ def _run_pathfinder_reroute(
                     best_diff_reports = dict(diff_reports_by_base)
             if cur_failed == 0:
                 break
-            if congested_rr and rr_round >= 2 and cur_failed >= prev_round_failed:
+            if (is_recovery_mode or (congested_rr and rr_round >= 2)) and cur_failed >= prev_round_failed:
                 break
             prev_round_failed = cur_failed
         if is_recovery_mode:

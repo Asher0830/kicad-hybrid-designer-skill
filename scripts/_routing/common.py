@@ -1692,6 +1692,25 @@ def detect_pad_fanout_clearance(rules: RoutingRules) -> float | None:
     return max(vals) if vals else None
 
 
+def detect_bga_vip_via_clearance(rules: RoutingRules) -> tuple[float | None, frozenset[str]]:
+    """Return `(min_clr_mm, refs)` for DRU BGA VIPPO via-escape rules scoped by intersectsCourtyard."""
+    vals: list[float] = []
+    refs: set[str] = set()
+    for rule in (rules.dru_data or {}).get("rules") or ():
+        cond = str(rule.get("condition") or "")
+        if "intersectsCourtyard" not in cond:
+            continue
+        if not re.search(r"[AB]\.Type\s*==\s*['\"]Via['\"]", cond, re.IGNORECASE):
+            continue
+        clr_bounds = (rule.get("constraints") or {}).get("clearance") or {}
+        v = clr_bounds.get("min") if clr_bounds.get("min") is not None else clr_bounds.get("opt")
+        found = re.findall(r"intersectsCourtyard\(\s*['\"]([^'\"]+)['\"]\s*\)", cond)
+        if v is not None and float(v) > 0.0 and found:
+            vals.append(float(v))
+            refs.update(found)
+    return (min(vals), frozenset(refs)) if (vals and refs) else (None, frozenset())
+
+
 def extract_pcb_pours(root: list, nets: dict[int, str]) -> list[tuple[int, dict[str, Any]]]:
     """Return `(root_idx, pour_meta)` for every non-keepout copper pour `(zone ...)`."""
     pours: list[tuple[int, dict[str, Any]]] = []
@@ -1761,6 +1780,7 @@ def extract_pcb_pours(root: list, nets: dict[int, str]) -> list[tuple[int, dict[
 __all__ = [
     "RoutingRules",
     "backup_file",
+    "detect_bga_vip_via_clearance",
     "detect_pad_fanout_clearance",
     "extract_pcb_pours",
     "extract_routing_context",

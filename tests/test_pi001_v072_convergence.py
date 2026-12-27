@@ -108,3 +108,30 @@ class TestIslandWidth(unittest.TestCase):
             self.assertEqual(calls, [{"+1V8"}, {"+1V8"}])
             self.assertEqual(routing_stage["plane_island_recovery"]["fallback_recovered_nets"], ["+1V8"])
 
+    def test_recovery_pathfinder_keeps_expansion_cap_and_stops_on_flat_round(self):
+        from scripts._routing.astar import _run_pathfinder_reroute
+
+        pcb = parse_sexp("""(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+            (net 1 "+3V3")
+            (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+        )""")
+        router = BoardRouter(pcb, RoutingRules())
+        router.has_ultra_fine_pitch = True
+        router.max_expansions_override = 15000
+        router.failed_connections = [{"net": "+3V3", "from_xy": [2.0, 2.0], "to_xy": [4.0, 4.0]}]
+        seen_caps = []
+
+        def fake_reroute(*_args, **_kwargs):
+            seen_caps.append(router.max_expansions_override)
+
+        with patch("scripts._routing.astar._reroute_pathfinder_selection", side_effect=fake_reroute):
+            rounds, rec = _run_pathfinder_reroute(
+                router, RoutingRules(), ["F.Cu", "In2.Cu", "B.Cu"], "F.Cu",
+                {"+3V3": {"width": 0.2}}, {}, {}, is_recovery_mode=True,
+            )
+        self.assertEqual(rounds, 1)
+        self.assertEqual(rec, 0)
+        self.assertEqual(seen_caps, [15000])
+        self.assertEqual(router.max_expansions_override, 15000)
+

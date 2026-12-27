@@ -31,10 +31,10 @@ from .contract import (
 from .footprints import adapt_footprint_ast, build_parametric_footprint_ast, find_footprint_dirs, resolve_footprint_file
 from .symbols import (
     build_pwr_flag_symbol_ast,
-    find_symbol_dirs,
     load_library_symbol,
     make_pwr_flag_instance,
     resolve_component_pins_with_symbol,
+    resolve_symbol_dirs,
 )
 
 
@@ -649,7 +649,7 @@ def _prepare_sch_symbols(
     no_kicad_lib: bool,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[list[tuple[str, float, float, int]], float, float, float]], dict[str, list[Any]], list[str], dict[Path, dict[str, list]], list[Path]]:
     """Load official KiCad symbols or build parametric fallbacks for all contract components."""
-    search_sym_dirs = [] if no_kicad_lib else (symbols_dirs if symbols_dirs is not None else find_symbol_dirs())
+    search_sym_dirs = resolve_symbol_dirs(symbols_dirs, no_kicad_lib=no_kicad_lib)
     sym_file_cache: dict[Path, dict[str, list]] = {}
     lib_pins: dict[str, list[str]] = {}
     lib_ref_prefix: dict[str, str] = {}

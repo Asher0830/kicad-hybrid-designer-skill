@@ -58,6 +58,7 @@ from .symbols import (
     find_symbol_dirs,
     load_library_symbol,
     resolve_component_pins_with_symbol,
+    resolve_symbol_dirs,
     resolve_symbol_file,
 )
 
@@ -86,6 +87,7 @@ __all__ = [
     "new_uuid",
     "resolve_component_pins_with_symbol",
     "resolve_footprint_file",
+    "resolve_symbol_dirs",
     "resolve_symbol_file",
     "run_deep_validation",
     "scaffold_from_contract",
