@@ -291,6 +291,31 @@ class TestV073Rules(unittest.TestCase):
                 router._seg_ok_exact("+3V3", "In2.Cu", 15.4, 14.5, 15.4, 15.5, 0.1),
             )
 
+    def test_restricted_allowed_layers_via_checks_all_board_copper(self) -> None:
+        from scripts._routing.astar import BoardRouter
+        from scripts._routing.common import RoutingRules
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "NET_A") (net 2 "NET_B")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (segment (start 10 15) (end 30 15) (width 0.2) (layer "In2.Cu") (net 1))\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb_p = Path(td) / "b.kicad_pcb"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            rr = RoutingRules.from_sources(pcb_p)
+            router = BoardRouter(parse_sexp(pcb_text), rr, allowed_layers=["F.Cu", "B.Cu"])
+            # Track on F.Cu crossing over In2.Cu segment is legal
+            self.assertTrue(router.point_ok("NET_B", "F.Cu", 20.0, 15.0, 0.1, is_via=False))
+            # Through-hole via on F.Cu<->B.Cu pierces In2.Cu -> must collide with NET_A In2.Cu segment
+            self.assertFalse(router.point_ok("NET_B", "F.Cu", 20.0, 15.0, 0.1, is_via=True))
+            self.assertFalse(router._point_ok_exact("NET_B", "F.Cu", 20.0, 15.0, 0.1, is_via=True))
+            # Far from the In2.Cu segment is legal
+            self.assertTrue(router.point_ok("NET_B", "F.Cu", 20.0, 20.0, 0.1, is_via=True))
+
 
 if __name__ == "__main__":
     unittest.main()

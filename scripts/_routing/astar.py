@@ -1144,8 +1144,9 @@ class BoardRouter:
         for p in self.pads:
             self._index_pad(p)
 
-        self.segs: dict[str, list[tuple]] = {ly: [] for ly in self.layers}
-        self.seg_grid: dict[str, dict[tuple[int, int], list[tuple]]] = {ly: defaultdict(list) for ly in self.layers}
+        seg_layers = list(dict.fromkeys([*self.board_copper_layers, *self.layers]))
+        self.segs: dict[str, list[tuple]] = {ly: [] for ly in seg_layers}
+        self.seg_grid: dict[str, dict[tuple[int, int], list[tuple]]] = {ly: defaultdict(list) for ly in seg_layers}
         self.vias: list[tuple[str, float, float, float]] = []  # (net, x, y, radius)
         self.via_layers_by_id: dict[int, list[str]] = {}
         self.via_grid: dict[tuple[int, int], list[tuple[str, float, float, float]]] = defaultdict(list)
@@ -1415,8 +1416,9 @@ class BoardRouter:
         self._pad_seen_epoch: list[int] = [0] * len(self.pads)
         self._pad_query_epoch: int = 0
 
-        self._seg_flat: dict[str, list[list[tuple]]] = {ly: [[] for _ in range(sg_total)] for ly in self.layers}
-        self._seg_overflow: dict[str, list[tuple]] = {ly: [] for ly in self.layers}
+        seg_layers = list(self.segs.keys())
+        self._seg_flat: dict[str, list[list[tuple]]] = {ly: [[] for _ in range(sg_total)] for ly in seg_layers}
+        self._seg_overflow: dict[str, list[tuple]] = {ly: [] for ly in seg_layers}
         self._seg_uid_by_id: dict[int, int] = {}
         self._next_seg_uid: int = 0
         self._seg_seen_epoch: list[int] = [0] * 256
@@ -1800,14 +1802,15 @@ class BoardRouter:
         if "adjacent_shared_bridges" in snap:
             self.adjacent_shared_bridges = int(snap["adjacent_shared_bridges"])
 
-        self.seg_grid = {ly: defaultdict(list) for ly in self.layers}
-        self._seg_flat = {ly: [[] for _ in range(self._sg_total)] for ly in self.layers}
-        self._seg_overflow = {ly: [] for ly in self.layers}
+        seg_layers = list(self.segs.keys())
+        self.seg_grid = {ly: defaultdict(list) for ly in seg_layers}
+        self._seg_flat = {ly: [[] for _ in range(self._sg_total)] for ly in seg_layers}
+        self._seg_overflow = {ly: [] for ly in seg_layers}
         self._seg_uid_by_id = {}
         self._next_seg_uid = 0
         self.node_vecs = defaultdict(list)
         self._node_vec_nl = set()
-        for ly in self.layers:
+        for ly in seg_layers:
             for seg in self.segs[ly]:
                 self._index_seg(ly, seg)
                 net, x1, y1, x2, y2, _ = seg
@@ -1979,7 +1982,7 @@ class BoardRouter:
             hw = 0.5 * float(seg.get("width_mm") or 0.2)
             rec = (net, x1, y1, x2, y2, hw)
             self.segs[ly].append(rec)
-            if seg.get("locked"):
+            if seg.get("locked") or ly not in self.layers:
                 self._preloaded_seg_ids.add(id(rec))
             elif seg.get("node") is not None:
                 if not self.skip_plane_trunks and math.hypot(x2 - x1, y2 - y1) <= 1.25:
@@ -2102,7 +2105,7 @@ class BoardRouter:
             return True
         if not self._compiled_keepouts:
             return False
-        chk_layers = self.layers if is_via else [layer]
+        chk_layers = self.board_copper_layers if is_via else [layer]
         margin = r_check + 0.02
         for poly, (bx0, by0, bx1, by1), zlayers, dis_t, dis_v in self._compiled_keepouts:
             if is_via and not dis_v:
@@ -2701,7 +2704,7 @@ class BoardRouter:
         for poly, (bx0, by0, bx1, by1), zlayers, _, dis_v in self._compiled_keepouts:
             if not dis_v:
                 continue
-            if zlayers and "*.Cu" not in zlayers and not any(cl in zlayers for cl in self.layers):
+            if zlayers and "*.Cu" not in zlayers and not any(cl in zlayers for cl in self.board_copper_layers):
                 continue
             ix0 = max(0, int(math.floor((bx0 - ko_m - ox) * inv_g)))
             ix1 = min(nx - 1, int(math.ceil((bx1 + ko_m - ox) * inv_g)))
@@ -2964,7 +2967,7 @@ class BoardRouter:
             if d_via < vrad + r_check + clr_v:
                 return False
 
-        chk_layers = self.layers if is_via else [layer]
+        chk_layers = self.board_copper_layers if is_via else [layer]
         for cl in chk_layers:
             for sn, sx1, sy1, sx2, sy2, shw in self._near_segs(cl, x, y, x, y):
                 if sn == net:
@@ -2982,7 +2985,7 @@ class BoardRouter:
         self, is_via, layer, r_check, max_clr, x, y, sg_gx0, sg_gx1, sg_gy0, sg_gy1, nh, net, clr_cache, req_clr,
         pt_in_cy, pfc, bga_box=None, bga_clr=None,
     ):
-        chk_layers = self.layers if is_via else (layer,)
+        chk_layers = self.board_copper_layers if is_via else (layer,)
         q_s = r_check + max_clr - 1.0 + 1e-4
         if q_s < 0.0:
             q_s = 0.0
