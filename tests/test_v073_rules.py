@@ -541,6 +541,47 @@ class TestV073Rules(unittest.TestCase):
             )
             self.assertAlmostEqual(total_len, 4.0, places=3)
 
+    def test_congestion_diagnostics_hotspot_counts_and_actionable_priority(self) -> None:
+        from _pipeline.actionable_fixes import format_actionable_fixes
+        from _pipeline.diagnostics import build_repair_suggestions
+
+        contract = {
+            "board": {"layers": 4},
+            "net_to_class": {f"N_{i}": "LOGIC" for i in range(1, 7)},
+            "components": [
+                {"ref": "U1", "locked": True, "pins": {str(i): f"N_{i}" for i in range(1, 7)}},
+                {"ref": "U_PHY", "locked": True, "pins": {"1": "N_1", "2": "N_2", "3": "N_3"}},
+            ],
+        }
+        conn = {
+            "incomplete_nets": [
+                {"net": f"N_{i}", "islands_count": 2, "min_gap_mm": 4.0, "islands": [{"anchor_mm": [15.0, 15.0]}]}
+                for i in range(1, 7)
+            ],
+            "unfilled_pour_zones": [],
+            "same_layer_shorts": [],
+        }
+        sugs = build_repair_suggestions(
+            deep_validation=None,
+            erc_report={"violations": []},
+            drc_report={"violations": [], "unconnected_items": []},
+            connectivity=conn,
+            diy_errors=[],
+            si_report=None,
+            fab_mode="jlcpcb-4l-highspeed",
+            routing_stage={"astar": {"failed_connections": [], "diff_pairs": []}},
+            contract=contract,
+        )
+        locked = [s for s in sugs if s.get("code") == "PLACEMENT_LOCKED_CONGESTION"]
+        self.assertEqual(len(locked), 1)
+        self.assertIn("U1 (6 pins)", locked[0]["message"])
+        self.assertIn("U_PHY (3 pins)", locked[0]["message"])
+        self.assertIn("6-layer", locked[0]["suggested_action"])
+        self.assertEqual(locked[0]["hotspots"][0], {"ref": "U1", "stalled_pins": 6, "locked": True})
+        lines = format_actionable_fixes({"repair_suggestions": sugs}).splitlines()
+        # Root-cause advisory must appear first ahead of per-net INCOMPLETE_NET lines
+        self.assertTrue(lines[0].startswith("[PLACEMENT_LOCKED_CONGESTION]"), msg=lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

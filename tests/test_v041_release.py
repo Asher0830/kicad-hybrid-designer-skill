@@ -322,6 +322,8 @@ class TestTrackAFpgaMultiUnit(unittest.TestCase):
                     check=False,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 self.assertTrue(
                     erc_json.is_file(),

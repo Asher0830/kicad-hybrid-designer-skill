@@ -7,6 +7,12 @@ from pathlib import Path
 
 _MAX_LINES = 30
 _RANK = {"error": 0, "warning": 1, "info": 2}
+_ROOT_CAUSE_CODES = frozenset({
+    "DRC_CLI_CRASH",
+    "ERC_CLI_CRASH",
+    "PLACEMENT_LOCKED_CONGESTION",
+    "REOPTIMIZE_PLACEMENT",
+})
 
 
 def _one_line(value, limit=180):
@@ -29,12 +35,19 @@ def format_actionable_fixes(report: dict) -> str:
     counts = Counter()
     examples = {}
     for severity, code, target, message, action in _issues(report):
-        key = (_RANK.get(severity, 1), _one_line(code or "CHECK"), _one_line(target, 75), _one_line(action))
+        code_s = _one_line(code or "CHECK")
+        key = (
+            _RANK.get(severity, 1),
+            0 if code_s in _ROOT_CAUSE_CODES else 1,
+            code_s,
+            _one_line(target, 75),
+            _one_line(action, 240),
+        )
         counts[key] += 1
-        examples.setdefault(key, _one_line(message))
+        examples.setdefault(key, _one_line(message, 220))
     lines = []
     for key in sorted(counts):
-        rank, code, target, action = key
+        rank, _rc_pri, code, target, action = key
         label = ("error", "warning", "info")[rank]
         count = f" x{counts[key]}" if counts[key] > 1 else ""
         lines.append(f"[{code}] {label} {target}{count}: {examples[key]} -> {action or 'Inspect reports/'}")

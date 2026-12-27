@@ -282,11 +282,39 @@ def _rank_congested_components(stalled_nets, failed_diff_nets, contract):
     return unlocked_hits, locked_hits
 
 
+def _format_hotspot_summary(hits_list: list[tuple[int, str]], limit: int = 6) -> tuple[list[str], str, int]:
+    ordered = sorted(hits_list, key=lambda x: (-x[0], x[1]))
+    refs = [ref for _, ref in ordered]
+    detail = ", ".join(f"{ref} ({cnt} pins)" for cnt, ref in ordered[:limit])
+    top_hits = ordered[0][0] if ordered else 0
+    return refs, detail, top_hits
+
+
+def _stackup_congestion_hint(contract: dict[str, Any], fab_mode: str, top_hits: int, stalled_count: int) -> str:
+    board = contract.get("board") if isinstance(contract.get("board"), dict) else {}
+    layers = int(board.get("layers") or 0)
+    if layers == 0:
+        layers = len(board.get("copper_layers") or ())
+    if layers == 0:
+        fm = str(fab_mode or "").lower()
+        if "2l" in fm or "single" in fm:
+            layers = 2
+        elif "4l" in fm:
+            layers = 4
+    if 0 < layers <= 4 and (top_hits >= 5 or stalled_count >= 8):
+        return (
+            " On a dense <=4-layer board, also consider upgrading to a 6-layer stackup "
+            "(smaller 0.40/0.20 mm vias + dedicated inner signal layers) or raising routing.astar.max_expansions."
+        )
+    return ""
+
+
 def _build_replacement_advisory_suggestion(
     *,
     connectivity: dict[str, Any],
     routing_stage: dict[str, Any] | None,
     contract: dict[str, Any] | None,
+    fab_mode: str = "",
 ) -> dict[str, Any] | None:
     """Emit structured re-placement diagnostics when >=5 nets stall or diff-pairs fail."""
     if not isinstance(contract, dict) or not (contract.get("components") or ()):
@@ -344,8 +372,16 @@ def _build_replacement_advisory_suggestion(
     if not unlocked_hits and not locked_hits:
         return None
 
-    unlocked_refs = [ref for _, ref in sorted(unlocked_hits, key=lambda x: (-x[0], x[1]))]
-    locked_refs = [ref for _, ref in sorted(locked_hits, key=lambda x: (-x[0], x[1]))]
+    unlocked_refs, unlocked_detail, top_unlocked = _format_hotspot_summary(unlocked_hits)
+    locked_refs, locked_detail, top_locked = _format_hotspot_summary(locked_hits)
+    hotspots = [
+        {"ref": ref, "stalled_pins": cnt, "locked": False}
+        for cnt, ref in sorted(unlocked_hits, key=lambda x: (-x[0], x[1]))[:6]
+    ] + [
+        {"ref": ref, "stalled_pins": cnt, "locked": True}
+        for cnt, ref in sorted(locked_hits, key=lambda x: (-x[0], x[1]))[:6]
+    ]
+    stackup_hint = _stackup_congestion_hint(contract, fab_mode, max(top_unlocked, top_locked), len(stalled_nets))
 
     reasons: list[str] = []
     if len(stalled_nets) >= 5:
@@ -355,21 +391,22 @@ def _build_replacement_advisory_suggestion(
     trigger_summary = " and ".join(reasons)
 
     if unlocked_refs:
-        locked_note = f" (adjacent locked refs: {', '.join(locked_refs[:6])})" if locked_refs else ""
+        locked_note = f" (adjacent locked refs: {locked_detail})" if locked_refs else ""
         return {
             "priority": "high",
             "source": "placement",
             "code": "REOPTIMIZE_PLACEMENT",
             "at_mm": None,
             "target": ", ".join(unlocked_refs[:6]),
+            "hotspots": hotspots,
             "message": (
                 f"Routing stalled with {trigger_summary}; congested unlocked component(s): "
-                f"{', '.join(unlocked_refs[:6])}{locked_note}."
+                f"{unlocked_detail}{locked_note}."
             ),
             "suggested_action": (
                 "Inspect reports/preview_pcb_top.png, adjust IC orientation / placement.groups / component spacing "
                 f"around {', '.join(unlocked_refs[:6])}, and re-run run_pipeline.py with --reoptimize-placement "
-                "(or try a different --seed)."
+                f"(or try a different --seed).{stackup_hint}"
             ),
         }
 
@@ -379,13 +416,14 @@ def _build_replacement_advisory_suggestion(
         "code": "PLACEMENT_LOCKED_CONGESTION",
         "at_mm": None,
         "target": ", ".join(locked_refs[:6]),
+        "hotspots": hotspots,
         "message": (
             f"Routing stalled with {trigger_summary}, and all congested component(s) "
-            f"({', '.join(locked_refs[:6])}) have locked=true."
+            f"({locked_detail}) have locked=true."
         ),
         "suggested_action": (
             "Inspect reports/preview_pcb_top.png, unlock/rotate/reposition those components in design.json, "
-            "enlarge the board outline, or pin-swap swappable GPIOs before re-running run_pipeline.py."
+            f"enlarge the board outline, or pin-swap swappable GPIOs before re-running run_pipeline.py.{stackup_hint}"
         ),
     }
 
@@ -772,6 +810,7 @@ def build_repair_suggestions(
         connectivity=connectivity,
         routing_stage=routing_stage,
         contract=contract,
+        fab_mode=fab_mode,
     )
     if replacement_sug is not None:
         suggestions.append(replacement_sug)
