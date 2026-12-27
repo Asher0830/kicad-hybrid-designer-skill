@@ -1,11 +1,11 @@
 # kicad-hybrid-designer
 
-[![CI](https://img.shields.io/github/actions/workflow/status/Asher0830/kicad-hybrid-designer-skill/ci.yml?branch=main&label=CI)](./.github/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB.svg)](https://www.python.org/)
-[![KiCad 8 | 9 | 10](https://img.shields.io/badge/KiCad-8%20%7C%209%20%7C%2010-314CB0.svg)](https://www.kicad.org/)
-[![Release](https://img.shields.io/badge/version-v0.7.3-green.svg)](./CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-462%20passed%20%7C%201%20skipped-10B981.svg)](./docs/acceptance.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![CI](https://github.com/Asher0830/kicad-hybrid-designer-skill/actions/workflows/ci.yml/badge.svg?branch=main)](./.github/workflows/ci.yml)
+[![Python 3.10+](https://badgen.net/badge/Python/3.10%2B%20(stdlib%20only)/3776AB)](https://www.python.org/)
+[![KiCad 8 | 9 | 10](https://badgen.net/badge/KiCad/8%20%7C%209%20%7C%2010/314CB0)](https://www.kicad.org/)
+[![Release](https://badgen.net/badge/version/v0.7.3/green)](./CHANGELOG.md)
+[![Tests](https://badgen.net/badge/tests/462%20passed%20%7C%201%20skipped/10B981)](./docs/acceptance.md)
+[![License: MIT](https://badgen.net/badge/License/MIT/blue)](./LICENSE)
 
 [English README](./README.md) · [AI Skill](#track-1) · [Maker CLI](#track-2) · [實測基準](#benchmarks) · [適用邊界](#limits) · [驗收基準](./docs/acceptance.md) · [版本紀錄](./CHANGELOG.md) · [開發路線圖](./ROADMAP.md)
 
