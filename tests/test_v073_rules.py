@@ -468,6 +468,42 @@ class TestV073Rules(unittest.TestCase):
             self.assertIn(0.2, widths)
             self.assertIn(0.5, widths)
 
+    def test_route_only_copy_input_project_same_dir_and_spaces_in_path(self) -> None:
+        from _pipeline.route_only import _copy_input_project
+
+        with tempfile.TemporaryDirectory() as td:
+            spaced = Path(td) / "my board v0.7.3 (測試)"
+            spaced.mkdir(parents=True)
+            pcb = spaced / "space board.kicad_pcb"
+            pro = spaced / "space board.kicad_pro"
+            pcb.write_text("(kicad_pcb)\n", encoding="utf-8")
+            pro.write_text("{}\n", encoding="utf-8")
+            # Same directory must NOT raise shutil.SameFileError
+            dst_pcb, dst_pro, _ = _copy_input_project(pcb, spaced)
+            self.assertEqual(dst_pcb.resolve(), pcb.resolve())
+            self.assertEqual(dst_pro.resolve(), pro.resolve())
+            # Separate directory with spaces copies cleanly
+            out_dir = Path(td) / "out dir with spaces"
+            dst2, pro2, _ = _copy_input_project(pcb, out_dir)
+            self.assertTrue(dst2.is_file())
+            self.assertTrue(pro2.is_file())
+
+    def test_silkscreen_optimizer_handles_empty_pcb_safely(self) -> None:
+        from _placement.silkscreen import optimize_silkscreen_labels
+        from _sexp import parse_sexp
+
+        root = parse_sexp('(kicad_pcb (version 20240108) (generator "test"))')
+        rep = optimize_silkscreen_labels(root)
+        self.assertEqual(rep["moved"], 0)
+        self.assertEqual(rep["total_labels"], 0)
+
+    def test_validate_and_normalize_contract_handles_empty_design(self) -> None:
+        from _scaffold.contract import validate_and_normalize_contract
+
+        norm = validate_and_normalize_contract({})
+        self.assertEqual(norm["components"], [])
+        self.assertEqual(norm["board"]["layers"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

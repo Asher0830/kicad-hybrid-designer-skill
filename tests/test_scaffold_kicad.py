@@ -722,6 +722,8 @@ class TestDownstreamInteroperabilityAndKicadCli(unittest.TestCase):
                 [kicad_cli, "sch", "erc", "--format", "json", "--severity-error", "--exit-code-violations", "-o", str(erc_json), str(sch_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(erc_proc.returncode, 0, msg=f"ERC failed: {erc_proc.stderr}\n{erc_proc.stdout}")
@@ -731,6 +733,8 @@ class TestDownstreamInteroperabilityAndKicadCli(unittest.TestCase):
                 [kicad_cli, "sch", "export", "bom", "-o", str(bom_csv), str(sch_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(bom_proc.returncode, 0, msg=f"BOM export failed: {bom_proc.stderr}")
@@ -741,6 +745,8 @@ class TestDownstreamInteroperabilityAndKicadCli(unittest.TestCase):
                 [kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "-o", str(drc_json), str(pcb_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertIn(drc_proc.returncode, (0, 5), msg=f"DRC failed: {drc_proc.stderr}")
@@ -753,6 +759,8 @@ class TestDownstreamInteroperabilityAndKicadCli(unittest.TestCase):
                 [kicad_cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both", "-o", str(pos_csv), str(pcb_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(pos_proc.returncode, 0, msg=f"POS export failed: {pos_proc.stderr}")
@@ -894,6 +902,8 @@ class TestTier5AdversarialScaffold(unittest.TestCase):
                         [kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "-o", str(drc_json), str(pcb_chk)],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
                     self.assertIn(drc_proc.returncode, (0, 5), msg=drc_proc.stderr)
@@ -956,6 +966,8 @@ class TestTier5AdversarialScaffold(unittest.TestCase):
                     [kicad_cli, "pcb", "drc", "--format", "json", "-o", str(drc_json), str(outputs["pcb"])],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertIn(drc_proc.returncode, (0, 5), msg=drc_proc.stderr)

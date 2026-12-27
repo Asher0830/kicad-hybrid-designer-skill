@@ -74,11 +74,13 @@ def _prepare_route_contract(
 def _copy_input_project(pcb_src: Path, work_dir: Path) -> tuple[Path, Path, Path]:
     work_dir.mkdir(parents=True, exist_ok=True)
     dst_pcb = work_dir / pcb_src.name
-    shutil.copy2(pcb_src, dst_pcb)
+    if dst_pcb.resolve() != pcb_src.resolve():
+        shutil.copy2(pcb_src, dst_pcb)
     for ext in (".kicad_pro", ".kicad_dru"):
         src_side = pcb_src.with_suffix(ext)
-        if src_side.is_file():
-            shutil.copy2(src_side, dst_pcb.with_suffix(ext))
+        dst_side = dst_pcb.with_suffix(ext)
+        if src_side.is_file() and dst_side.resolve() != src_side.resolve():
+            shutil.copy2(src_side, dst_side)
     return dst_pcb, dst_pcb.with_suffix(".kicad_pro"), dst_pcb.with_suffix(".kicad_dru")
 
 
