@@ -316,6 +316,53 @@ class TestV073Rules(unittest.TestCase):
             # Far from the In2.Cu segment is legal
             self.assertTrue(router.point_ok("NET_B", "F.Cu", 20.0, 20.0, 0.1, is_via=True))
 
+    def test_parallel_power_via_clusters_by_component_and_places_inline(self) -> None:
+        from scripts._routing.astar import BoardRouter
+        from scripts._routing.common import RoutingRules
+        from scripts._sexp import parse_sexp
+
+        # Two +5V transitions within 2.0 mm on separate F.Cu islands + inline B.Cu trunk
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "+5V") (net 2 "SIG")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (segment (start 10 10) (end 14 10) (width 0.35) (layer "F.Cu") (net 1))\n'
+            '  (segment (start 12 10) (end 12 20) (width 0.35) (layer "B.Cu") (net 1))\n'
+            '  (via (at 12 10) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (segment (start 14 11) (end 18 11) (width 0.35) (layer "F.Cu") (net 1))\n'
+            '  (segment (start 14 11) (end 18 11) (width 0.35) (layer "B.Cu") (net 1))\n'
+            '  (via (at 14 11) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (via (at 14.7 11) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (via (at 15.4 11) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (segment (start 10 9.1) (end 14 9.1) (width 0.2) (layer "F.Cu") (net 2))\n'
+            ')\n'
+        )
+        design = {
+            "fab": {
+                "via_size_mm": 0.35,
+                "via_drill_mm": 0.15,
+                "rail_currents_a": {"+5V": 1.5},
+            },
+            "netclasses": {"POWER": {"nets": ["+5V"], "track_width_mm": 0.35}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pcb_p = Path(td) / "p.kicad_pcb"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            rr = RoutingRules.from_sources(pcb_p, contract=design)
+            rr._explicit_cls_cache["+5V"] = frozenset({"POWER"})
+            router = BoardRouter(parse_sexp(pcb_text), rr, power_widening=True)
+            router.via_size = 0.35
+            router.via_drill = 0.15
+            router.via_radius = 0.175
+            res = router.stitch_parallel_power_vias()
+            # Isolated transition at (12, 10) must NOT be merged with the 3-via cluster at (14, 11)
+            # and must place 2 inline stitching vias along B.Cu (12, 10)->(12, 20) without B.Cu bridges.
+            self.assertEqual(res["added_vias"], 2)
+            self.assertEqual(len(res["skipped_congested"]), 0)
+            # Each inline via sits directly on an existing trace on one layer, needing only 1 bridge instead of 2
+            self.assertEqual(len(router.new_segments), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

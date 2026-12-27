@@ -9472,6 +9472,93 @@ class BoardRouter:
                 self._index_seg(layer, orig_seg)
         return widened
 
+    def _via_layer_components(
+        self, net: str, net_vias: list[tuple[float, float, float]]
+    ) -> tuple[list[tuple[list[tuple[float, float, float]], dict[str, list[tuple[float, float, float, float]]]]], dict[str, list[tuple[float, float, float, float]]]]:
+        """Group power vias by exact copper-component transition (matching PI-001)."""
+        comp_segs: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
+        via_sig: list[tuple[tuple[str, Any], ...]] = []
+        per_layer_comps: dict[str, list[tuple[int, list[tuple[float, float, float, float]]]]] = {}
+        for ly in self.layers:
+            segs = [(sx1, sy1, sx2, sy2) for sn, sx1, sy1, sx2, sy2, _ in self.segs.get(ly, ()) if sn == net]
+            n = len(segs)
+            parent = list(range(n))
+
+            def _find(a: int) -> int:
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                return a
+
+            for i in range(n):
+                x1, y1, x2, y2 = segs[i]
+                for j in range(i + 1, n):
+                    qx1, qy1, qx2, qy2 = segs[j]
+                    if (
+                        min(
+                            point_to_segment_dist((x1, y1), (qx1, qy1), (qx2, qy2)),
+                            point_to_segment_dist((x2, y2), (qx1, qy1), (qx2, qy2)),
+                            point_to_segment_dist((qx1, qy1), (x1, y1), (x2, y2)),
+                            point_to_segment_dist((qx2, qy2), (x1, y1), (x2, y2)),
+                        )
+                        <= 0.12
+                    ):
+                        ri, rj = _find(i), _find(j)
+                        if ri != rj:
+                            parent[ri] = rj
+            groups: dict[int, list[tuple[float, float, float, float]]] = {}
+            for i, s in enumerate(segs):
+                groups.setdefault(_find(i), []).append(s)
+            per_layer_comps[ly] = list(groups.items())
+            for cid, gsegs in groups.items():
+                comp_segs[(ly, cid)] = gsegs
+        tol = self.via_radius + 0.12
+        net_pads = self.net_pads.get(net, ())
+        for vx, vy, _ in net_vias:
+            sig: list[tuple[str, Any]] = []
+            for ly in self.layers:
+                if self._point_in_same_net_pour(net, ly, vx, vy):
+                    sig.append((ly, "POUR"))
+                    continue
+                hit: Any = None
+                for cid, gsegs in per_layer_comps[ly]:
+                    if any(point_to_segment_dist((vx, vy), (a, b), (c, d)) <= tol for a, b, c, d in gsegs):
+                        hit = cid
+                        break
+                if hit is None:
+                    for pad in net_pads:
+                        if _pad_matches_layer(ly, pad) and math.hypot(vx - pad["x"], vy - pad["y"]) <= max(pad["hw"], pad["hh"]) + tol:
+                            hit = ("PAD", id(pad))
+                            break
+                if hit is not None:
+                    sig.append((ly, hit))
+            via_sig.append(tuple(sig))
+        buckets: dict[tuple[tuple[str, Any], ...], list[tuple[float, float, float]]] = {}
+        for item, sig in zip(net_vias, via_sig):
+            if len(sig) < 2:
+                continue
+            buckets.setdefault(sig, []).append(item)
+        out: list[tuple[list[tuple[float, float, float]], dict[str, list[tuple[float, float, float, float]]]]] = []
+        for sig, items in buckets.items():
+            sub_clusters: list[list[tuple[float, float, float]]] = []
+            for it in items:
+                placed = False
+                for sc in sub_clusters:
+                    if any(math.hypot(it[0] - ov[0], it[1] - ov[1]) <= 6.0 for ov in sc):
+                        sc.append(it)
+                        placed = True
+                        break
+                if not placed:
+                    sub_clusters.append([it])
+            c_by_ly = {
+                ly: (list(comp_segs.get((ly, tok), ())) if isinstance(tok, int) else [])
+                for ly, tok in sig
+                if tok != "POUR"
+            }
+            for sc in sub_clusters:
+                out.append((sc, {ly: list(v) for ly, v in c_by_ly.items()}))
+        return out, {}
+
     def _find_parallel_via_spot(
         self,
         net: str,
@@ -9479,28 +9566,60 @@ class BoardRouter:
         vy: float,
         bridge_layers: list[str],
         bw: float,
-    ) -> tuple[float, float] | None:
-        min_via_sep = max(self.via_size + self.base_clearance + 0.05, 0.60)
-        for r in (0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 1.0, 1.1, 1.2, 1.35, 1.5):
+        comp_segs_by_layer: dict[str, list[tuple[float, float, float, float]]] | None = None,
+    ) -> tuple[float, float, list[str]] | None:
+        min_via_sep = max(self.via_size + self.base_clearance + 0.05, 0.55)
+        cands: list[tuple[float, float]] = []
+        if comp_segs_by_layer:
+            for ly in bridge_layers:
+                for sx1, sy1, sx2, sy2 in comp_segs_by_layer.get(ly, ()):
+                    if point_to_segment_dist((vx, vy), (sx1, sy1), (sx2, sy2)) > self.via_radius + 0.12:
+                        continue
+                    slen = math.hypot(sx2 - sx1, sy2 - sy1)
+                    if slen < min_via_sep:
+                        continue
+                    ux, uy = (sx2 - sx1) / slen, (sy2 - sy1) / slen
+                    t0 = ((vx - sx1) * ux + (vy - sy1) * uy)
+                    for sign in (1.0, -1.0):
+                        for d in (0.55, 0.65, 0.75, 0.90, 1.10, 1.35, 1.65, 2.0):
+                            if d + 1e-6 < min_via_sep:
+                                continue
+                            tt = t0 + sign * d
+                            if 0.05 <= tt <= slen - 0.05:
+                                cands.append((_rf(sx1 + tt * ux), _rf(sy1 + tt * uy)))
+        for r in (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 1.0, 1.1, 1.2, 1.35, 1.5, 1.7, 1.9, 2.1):
+            if r + 1e-6 < min_via_sep:
+                continue
             for deg in range(0, 360, 15):
                 ang = math.radians(deg)
-                cx = _rf(vx + r * math.cos(ang))
-                cy = _rf(vy + r * math.sin(ang))
-                if any(math.hypot(cx - ox, cy - oy) < min_via_sep for _, ox, oy, _ in self.vias):
+                cands.append((_rf(vx + r * math.cos(ang)), _rf(vy + r * math.sin(ang))))
+        for cx, cy in cands:
+            if any(math.hypot(cx - ox, cy - oy) < min_via_sep for _, ox, oy, _ in self.vias):
+                continue
+            if not self.point_ok(net, self.layers[0], cx, cy, self.via_radius, is_via=True):
+                continue
+            dx, dy = cx - vx, cy - vy
+            needed_bridges: list[str] = []
+            ok_all = True
+            for ly in bridge_layers:
+                on_existing = bool(
+                    comp_segs_by_layer
+                    and any(
+                        point_to_segment_dist((cx, cy), (a, b), (c, d)) <= 0.04
+                        for a, b, c, d in comp_segs_by_layer.get(ly, ())
+                    )
+                )
+                if on_existing:
                     continue
-                if not self.point_ok(net, self.layers[0], cx, cy, self.via_radius, is_via=True):
-                    continue
-                dx, dy = cx - vx, cy - vy
-                ok_all = True
-                for ly in bridge_layers:
-                    if not self.seg_ok(net, ly, vx, vy, cx, cy, 0.5 * bw):
-                        ok_all = False
-                        break
-                    if not self.angle_ok(net, ly, vx, vy, dx, dy, min_deg=88.0):
-                        ok_all = False
-                        break
-                if ok_all:
-                    return (cx, cy)
+                if not self.seg_ok(net, ly, vx, vy, cx, cy, 0.5 * bw):
+                    ok_all = False
+                    break
+                if not self.angle_ok(net, ly, vx, vy, dx, dy, min_deg=88.0):
+                    ok_all = False
+                    break
+                needed_bridges.append(ly)
+            if ok_all:
+                return (cx, cy, needed_bridges)
         return None
 
     def _isolated_power_via_blocker(self, entry, existing):
@@ -9527,7 +9646,7 @@ class BoardRouter:
         # A same-net zone might be the only connection along the original trace.
         return not any(pour.get("layer") == layer for pour in self.pours_by_net.get(signal, ()))
 
-    def _try_displace_via_blocker(self, entry, existing, net, anchor, bridge_layers, bridge_width):
+    def _try_displace_via_blocker(self, entry, existing, net, anchor, bridge_layers, bridge_width, comp_segs_by_layer=None):
         layer, signal = entry["layer"], entry["net"]
         a, b = entry["start"], entry["end"]
         length = math.dist(a, b)
@@ -9554,7 +9673,7 @@ class BoardRouter:
             for segment in shifted:
                 self.segs[layer].append(segment)
                 self._index_seg(layer, segment)
-            spot = self._find_parallel_via_spot(net, *anchor, bridge_layers, bridge_width)
+            spot = self._find_parallel_via_spot(net, *anchor, bridge_layers, bridge_width, comp_segs_by_layer)
             if spot:
                 self.new_segments.remove(entry)
                 self.new_segments.extend({**entry, "start": p, "end": q} for p, q in legs)
@@ -9568,7 +9687,7 @@ class BoardRouter:
         self._rebuild_node_vecs_for_net(signal)
         return None
 
-    def _make_room_for_power_via(self, net, anchor, bridge_layers, bridge_width):
+    def _make_room_for_power_via(self, net, anchor, bridge_layers, bridge_width, comp_segs_by_layer=None):
         # Only displace one generated, unlocked slow signal segment, with fixed endpoints.
         # Edits stay provisional until the via and every bridge clear the board rules.
         eligible = []
@@ -9589,7 +9708,7 @@ class BoardRouter:
             coords = (entry["net"], *entry["start"], *entry["end"])
             existing = next((segment for segment in self.segs[layer] if segment[:5] == coords), None)
             if existing and self._isolated_power_via_blocker(entry, existing):
-                spot = self._try_displace_via_blocker(entry, existing, net, anchor, bridge_layers, bridge_width)
+                spot = self._try_displace_via_blocker(entry, existing, net, anchor, bridge_layers, bridge_width, comp_segs_by_layer)
                 if spot:
                     return spot
         return None
@@ -9621,18 +9740,9 @@ class BoardRouter:
             if req_i is None or req_i <= 0.0:
                 continue
             net_vias = [(vx, vy, drill_by_xy.get((net, round(vx * 100), round(vy * 100)), self.via_drill)) for vn, vx, vy, _ in self.vias if vn == net]
-            clusters: list[list[tuple[float, float, float]]] = []
-            for item in net_vias:
-                placed = False
-                for cl in clusters:
-                    if any(math.hypot(item[0] - ov[0], item[1] - ov[1]) <= 2.5 for ov in cl):
-                        cl.append(item)
-                        placed = True
-                        break
-                if not placed:
-                    clusters.append([item])
+            comp_clusters, _ = self._via_layer_components(net, net_vias)
             bw = self.net_track_width(net)
-            for cl in clusters:
+            for cl, comp_segs_by_layer in comp_clusters:
                 cap_a = sum(_via_max_current_a(d, temp_rise) for _, _, d in cl)
                 if cap_a >= 0.96 * req_i:
                     continue
@@ -9645,22 +9755,25 @@ class BoardRouter:
                     continue
                 needed = min(3 - len(cl), max(0, int(math.ceil(req_i / max(1e-6, one_new_cap))) - len(cl)))
                 anchor_x, anchor_y, _ = cl[0]
-                bridge_layers = [
-                    ly for ly in self.layers
-                    if not self._point_in_same_net_pour(net, ly, anchor_x, anchor_y)
-                    and any(
-                        sn == net and (math.hypot(sx1 - anchor_x, sy1 - anchor_y) <= 0.15 or math.hypot(sx2 - anchor_x, sy2 - anchor_y) <= 0.15)
-                        for sn, sx1, sy1, sx2, sy2, _ in self._near_segs(ly, anchor_x - 0.2, anchor_y - 0.2, anchor_x + 0.2, anchor_y + 0.2)
-                    )
-                ]
+                bridge_layers = sorted(comp_segs_by_layer.keys())
                 added_here = 0
+                anchors = [(vx, vy) for vx, vy, _ in cl]
                 for _ in range(needed):
-                    spot = self._find_parallel_via_spot(net, anchor_x, anchor_y, bridge_layers, bw)
-                    if spot is None:
-                        spot = self._make_room_for_power_via(net, (anchor_x, anchor_y), bridge_layers, bw)
-                    if spot is None:
+                    chosen: tuple[float, float, float, float, list[str]] | None = None
+                    for ax, ay in anchors:
+                        spot = self._find_parallel_via_spot(net, ax, ay, bridge_layers, bw, comp_segs_by_layer)
+                        if spot is not None:
+                            chosen = (ax, ay, spot[0], spot[1], spot[2])
+                            break
+                    if chosen is None:
+                        for ax, ay in anchors:
+                            spot = self._make_room_for_power_via(net, (ax, ay), bridge_layers, bw, comp_segs_by_layer)
+                            if spot is not None:
+                                chosen = (ax, ay, spot[0], spot[1], spot[2])
+                                break
+                    if chosen is None:
                         break
-                    cx, cy = spot
+                    ax, ay, cx, cy, needed_bridges = chosen
                     via_layers = list(self._through_via_layers)
                     locked = self._should_lock(net, "power_parallel")
                     self._index_via(net, cx, cy, self.via_radius, layers=via_layers)
@@ -9668,15 +9781,17 @@ class BoardRouter:
                         "net": net, "at": (cx, cy), "size_mm": self.via_size,
                         "drill_mm": self.via_drill, "layers": via_layers, "locked": locked, "role": "power_parallel",
                     })
-                    for ly in bridge_layers:
-                        seg = (net, anchor_x, anchor_y, cx, cy, 0.5 * bw)
+                    for ly in needed_bridges:
+                        seg = (net, ax, ay, cx, cy, 0.5 * bw)
                         self.segs[ly].append(seg)
                         self._index_seg(ly, seg)
+                        comp_segs_by_layer.setdefault(ly, []).append((ax, ay, cx, cy))
                         self.new_segments.append({
-                            "net": net, "layer": ly, "start": (anchor_x, anchor_y), "end": (cx, cy),
+                            "net": net, "layer": ly, "start": (ax, ay), "end": (cx, cy),
                             "width_mm": _rf(bw), "locked": locked, "role": "power_parallel",
                         })
                     self._rebuild_node_vecs_for_net(net)
+                    anchors.append((cx, cy))
                     added_here += 1
                     res["added_vias"] += 1
                     res["by_rail"][net] = int(res["by_rail"].get(net, 0)) + 1
