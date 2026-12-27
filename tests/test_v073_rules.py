@@ -390,6 +390,84 @@ class TestV073Rules(unittest.TestCase):
         self.assertEqual(res["clean"], 2)
         self.assertEqual(res["unresolved"], 0)
 
+    def test_power_escape_falls_back_to_courtyard_neckdown_width(self) -> None:
+        from scripts._routing.astar import BoardRouter
+        from scripts._routing.common import RoutingRules
+        from scripts._sexp import parse_sexp
+
+        dru_text = (
+            '(version 1)\n'
+            '(rule "Power Width"\n'
+            '  (condition "A.NetClass == \'POWER\'")\n'
+            '  (constraint track_width (min 0.50mm) (opt 0.50mm))\n'
+            ')\n'
+            '(rule "Fine-Pitch Power Pad Neckdown"\n'
+            '  (condition "A.NetClass == \'POWER\' && A.intersectsCourtyard(\'*\')")\n'
+            '  (constraint track_width (min 0.20mm))\n'
+            ')\n'
+        )
+        # R1.1 (+5V, 0.85x0.85 pad) is flanked by foreign pads at y=10+-0.72 so a 0.50mm stub
+        # cannot clear both sides (0.25+0.15+0.25=0.65 > 0.72-0.12?), while 0.20mm neckdown fits!
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "+5V") (net 2 "SIG")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "R_0603" (layer "F.Cu") (at 10 10 0)\n'
+            '    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))\n'
+            '    (fp_rect (start -1.8 -1.5) (end 2.4 1.5) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at 0 0) (size 0.85 0.85) (layers "F.Cu") (net 1 "+5V"))\n'
+            '  )\n'
+            '  (footprint "Blocker" (layer "F.Cu") (at 10 10 0)\n'
+            '    (property "Reference" "B1" (at 0 -2 0) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at 0.7 -0.68) (size 0.2 0.6) (layers "F.Cu") (net 2 "SIG"))\n'
+            '    (pad "2" smd rect (at 0.7 0.68) (size 0.2 0.6) (layers "F.Cu") (net 2 "SIG"))\n'
+            '    (pad "3" smd rect (at -1.0 0) (size 0.5 2.0) (layers "F.Cu") (net 2 "SIG"))\n'
+            '    (pad "4" smd rect (at 0 -1.0) (size 1.2 0.5) (layers "F.Cu") (net 2 "SIG"))\n'
+            '    (pad "5" smd rect (at 0 1.0) (size 1.2 0.5) (layers "F.Cu") (net 2 "SIG"))\n'
+            '  )\n'
+            '  (footprint "R_0603" (layer "F.Cu") (at 22 10 0)\n'
+            '    (property "Reference" "R2" (at 0 -2 0) (layer "F.SilkS"))\n'
+            '    (fp_rect (start -1.5 -1.0) (end 1.5 1.0) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at 0 0) (size 0.85 0.85) (layers "F.Cu") (net 1 "+5V"))\n'
+            '  )\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pcb_p = Path(td) / "n.kicad_pcb"
+            dru_p = Path(td) / "n.kicad_dru"
+            pro_p = Path(td) / "n.kicad_pro"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            dru_p.write_text(dru_text, encoding="utf-8")
+            pro_p.write_text(
+                json.dumps({
+                    "net_settings": {
+                        "classes": [
+                            {"name": "Default", "track_width": 0.2, "clearance": 0.15},
+                            {"name": "POWER", "track_width": 0.5, "clearance": 0.15},
+                        ],
+                        "netclass_assignments": {"+5V": ["POWER"]},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            rr = RoutingRules.from_sources(pcb_p, dru_path=dru_p, pro_path=pro_p)
+            router = BoardRouter(parse_sexp(pcb_text), rr, allowed_layers=["F.Cu"], allow_vias=False)
+            p_start = next(p for p in router.pads if p["net"] == "+5V" and abs(p["x"] - 10.0) < 0.1)
+            p_goal = next(p for p in router.pads if p["net"] == "+5V" and abs(p["x"] - 22.0) < 0.1)
+            ok = router.astar_route(
+                "+5V", (p_start["x"], p_start["y"]), (p_goal["x"], p_goal["y"]), 0.5,
+                allowed_layers=["F.Cu"], allow_vias=False,
+                start_layers=["F.Cu"], goal_layers=["F.Cu"],
+                start_pad_dim=0.85, goal_pad_dim=0.85,
+                start_pad=p_start, goal_pad=p_goal,
+            )
+            self.assertTrue(ok)
+            # Must use neckdown stub inside courtyard and widen to 0.5mm outside
+            widths = [round(float(s["width_mm"]), 2) for s in router.new_segments]
+            self.assertIn(0.2, widths)
+            self.assertIn(0.5, widths)
+
 
 if __name__ == "__main__":
     unittest.main()

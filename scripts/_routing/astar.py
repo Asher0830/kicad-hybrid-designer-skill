@@ -6767,30 +6767,39 @@ class BoardRouter:
 
         _fp_via_corridor_penalty = self._via_corridor_scorer(net)
 
-        start_cands, goal_cands = self._escape_candidates(
-            allowed_layers, s_pad_layers, g_pad_layers, eff_allow_vias, start_pad, width, net, sx, sy,
-            _oct_anchor_pts, s_stub_hw, start_esc, hw, _fp_via_corridor_penalty, s_stub_w, dru_min_w,
-            _seg_angle_soft, _bend_soft, _bend_ok, goal_pad, gx, gy, g_stub_hw, goal_esc, g_stub_w,
+        can_pwr_neck = (
+            "POWER" in net_classes_u
+            and self.power_neckdown_width is not None
+            and (s_stub_w > s_floor + 1e-6 or g_stub_w > g_floor + 1e-6)
         )
+        stub_attempts = [(s_stub_w, g_stub_w)]
+        if can_pwr_neck:
+            stub_attempts.append((min(s_stub_w, s_floor), min(g_stub_w, g_floor)))
 
-        if not start_cands or not goal_cands:
-            return False
-
-        search, goal_set, start_meta = self._initialize_search(
-            start_cands, goal_cands, allowed_layers, companion_field, net, role, width, eff_allow_vias, gx, gy,
-            prefer_layer, h_weight, hw,
-        )
-        ny = self.ny
-        found_goal, found_li, found_cidx = self._expand_search_frontier(search, strict_angles, max_expansions, ny)
-        allowed_layers_t, parent_arr = search.allowed_layers_t, search.parent_arr
-        total_cells, ny = search.total_cells, self.ny
-        if found_goal is None:
-            return False
-
-        return self._commit_search_path(
-            found_li, found_cidx, ny, allowed_layers_t, parent_arr, total_cells, start_meta, goal_set, net,
-            s_stub_w, width, dru_min_w, role, g_stub_w, gnd_stitch_on_via,
-        )
+        for cur_sw, cur_gw in stub_attempts:
+            s_stub_w, g_stub_w = cur_sw, cur_gw
+            s_stub_hw, g_stub_hw = 0.5 * s_stub_w, 0.5 * g_stub_w
+            start_cands, goal_cands = self._escape_candidates(
+                allowed_layers, s_pad_layers, g_pad_layers, eff_allow_vias, start_pad, width, net, sx, sy,
+                _oct_anchor_pts, s_stub_hw, start_esc, hw, _fp_via_corridor_penalty, s_stub_w, dru_min_w,
+                _seg_angle_soft, _bend_soft, _bend_ok, goal_pad, gx, gy, g_stub_hw, goal_esc, g_stub_w,
+            )
+            if not start_cands or not goal_cands:
+                continue
+            search, goal_set, start_meta = self._initialize_search(
+                start_cands, goal_cands, allowed_layers, companion_field, net, role, width, eff_allow_vias, gx, gy,
+                prefer_layer, h_weight, hw,
+            )
+            ny = self.ny
+            found_goal, found_li, found_cidx = self._expand_search_frontier(search, strict_angles, max_expansions, ny)
+            if found_goal is not None:
+                return self._commit_search_path(
+                    found_li, found_cidx, ny, search.allowed_layers_t, search.parent_arr, search.total_cells,
+                    start_meta, goal_set, net, s_stub_w, width, dru_min_w, role, g_stub_w, gnd_stitch_on_via,
+                )
+            if search.pq:
+                break
+        return False
 
     def place_gnd_stitch_near(self, vx: float, vy: float) -> tuple[float, float] | None:
         """Place a GND return stitching via within 2.0 mm unless a GND via or PTH GND pad already exists."""
