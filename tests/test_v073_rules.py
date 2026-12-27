@@ -504,6 +504,43 @@ class TestV073Rules(unittest.TestCase):
         self.assertEqual(norm["components"], [])
         self.assertEqual(norm["board"]["layers"], 2)
 
+    def test_widen_inner_power_trunks_splits_partially_congested_segment(self) -> None:
+        from scripts._routing.astar import BoardRouter
+        from scripts._routing.common import RoutingRules
+        from scripts._sexp import parse_sexp
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "+3V3") (net 2 "GND")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (via (at 10.2 10.65) (size 0.35) (drill 0.15) (layers "F.Cu" "B.Cu") (net 2))\n'
+            ')\n'
+        )
+        design = {
+            "fab": {"rail_currents_a": {"+3V3": 1.0}, "inner_copper_oz": 0.5},
+            "netclasses": {"POWER": {"nets": ["+3V3"], "track_width_mm": 0.35}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pcb_p = Path(td) / "subspan.kicad_pcb"
+            pcb_p.write_text(pcb_text, encoding="utf-8")
+            rr = RoutingRules.from_sources(pcb_p, contract=design)
+            rr._explicit_cls_cache["+3V3"] = frozenset({"POWER"})
+            router = BoardRouter(parse_sexp(pcb_text), rr, contract=design, power_widening=True)
+            # 4.0 mm In2.Cu segment blocked only near x=10.2 by a GND via at (10.2, 10.65)
+            router.commit_polyline("+3V3", "In2.Cu", [(10.0, 10.0), (14.0, 10.0)], 0.35, role="power")
+            res = router.widen_inner_power_trunks()
+            self.assertGreaterEqual(res["widened_segments"], 1)
+            widths = sorted(round(float(s["width_mm"]), 2) for s in router.new_segments)
+            # Blocked end remains 0.35mm; unobstructed tail is split and widened >= 1.00mm
+            self.assertIn(0.35, widths)
+            self.assertGreaterEqual(max(widths), 1.0)
+            total_len = sum(
+                abs(s["end"][0] - s["start"][0]) + abs(s["end"][1] - s["start"][1])
+                for s in router.new_segments
+            )
+            self.assertAlmostEqual(total_len, 4.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

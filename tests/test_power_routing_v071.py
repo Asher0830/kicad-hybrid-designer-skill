@@ -140,7 +140,7 @@ class TestPowerRoutingV071(unittest.TestCase):
                 env["XDG_CONFIG_HOME"] = str(kcfg)
                 proc = subprocess.run(
                     [cli, "pcb", "drc", "--format", "json", "-o", str(drc_out), str(pcb_path)],
-                    capture_output=True, text=True, check=False, env=env,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=env,
                 )
                 filtered_stderr = "\n".join(
                     line for line in proc.stderr.splitlines()

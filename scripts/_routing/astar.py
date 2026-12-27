@@ -9363,6 +9363,86 @@ class BoardRouter:
             comp_lens[_find(pos)] += math.hypot(s["end"][0] - s["start"][0], s["end"][1] - s["start"][1])
         return {idxs[pos] for pos in range(len(idxs)) if comp_lens[_find(pos)] > 2.8}
 
+    def _widen_inner_power_subspan(
+        self,
+        net: str,
+        layer: str,
+        ns: dict[str, Any],
+        cur_w: float,
+        tgt_w: float,
+    ) -> bool:
+        """Split a partially congested inner POWER segment and widen unobstructed spans (>= 0.60 mm)."""
+        x1, y1 = float(ns["start"][0]), float(ns["start"][1])
+        x2, y2 = float(ns["end"][0]), float(ns["end"][1])
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        if seg_len < 1.2:
+            return False
+        n = max(6, min(80, int(round(seg_len / 0.20))))
+        for try_w in (round(tgt_w + 0.03, 3), round(tgt_w + 0.005, 3)):
+            hw_try = 0.5 * try_w
+            pts = [
+                (_rf(x1 + (x2 - x1) * (k / n)), _rf(y1 + (y2 - y1) * (k / n)))
+                for k in range(n + 1)
+            ]
+            ok = [
+                self._in_board_margin(pts[k][0], pts[k][1], hw_try)
+                and self._in_board_margin(pts[k + 1][0], pts[k + 1][1], hw_try)
+                and self.seg_ok(net, layer, pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], hw_try)
+                for k in range(n)
+            ]
+            runs: list[tuple[int, int]] = []
+            k = 0
+            while k < n:
+                if not ok[k]:
+                    k += 1
+                    continue
+                k0 = k
+                while k < n and ok[k]:
+                    k += 1
+                if seg_len * ((k - k0) / n) >= 0.60:
+                    sx0, sy0 = pts[k0]
+                    sx1, sy1 = pts[k]
+                    if (
+                        self._in_board_margin(sx0, sy0, hw_try)
+                        and self._in_board_margin(sx1, sy1, hw_try)
+                        and self.seg_ok(net, layer, sx0, sy0, sx1, sy1, hw_try)
+                    ):
+                        runs.append((k0, k))
+            if not runs:
+                continue
+            pieces: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+            cursor = 0
+            for k0, k1 in runs:
+                if k0 > cursor:
+                    pieces.append((pts[cursor], pts[k0], cur_w))
+                pieces.append((pts[k0], pts[k1], try_w))
+                cursor = k1
+            if cursor < n:
+                pieces.append((pts[cursor], pts[n], cur_w))
+            first_p = True
+            for pa, pb, pw in pieces:
+                if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) < 1e-3:
+                    continue
+                seg_t = (net, pa[0], pa[1], pb[0], pb[1], 0.5 * pw)
+                self.segs[layer].append(seg_t)
+                self._index_seg(layer, seg_t)
+                if first_p:
+                    ns["start"] = [pa[0], pa[1]]
+                    ns["end"] = [pb[0], pb[1]]
+                    ns["width_mm"] = _rf(pw)
+                    first_p = False
+                else:
+                    self.new_segments.append({
+                        "net": net,
+                        "layer": layer,
+                        "start": [pa[0], pa[1]],
+                        "end": [pb[0], pb[1]],
+                        "width_mm": _rf(pw),
+                        "role": ns.get("role", "power"),
+                    })
+            return True
+        return False
+
     def widen_inner_power_trunks(self) -> dict[str, Any]:
         """Widen long inner-layer POWER trunks to their IPC-2221 inner target width when DRC-clean."""
         res: dict[str, Any] = {"widened_segments": 0, "skipped_congested": 0, "skipped_bga_or_cy": 0, "by_rail": {}}
@@ -9424,6 +9504,9 @@ class BoardRouter:
                     self.segs[layer].append(new_seg)
                     self._index_seg(layer, new_seg)
                     ns["width_mm"] = _rf(accepted_w)
+                    res["widened_segments"] += 1
+                    res["by_rail"][net] = int(res["by_rail"].get(net, 0)) + 1
+                elif self._widen_inner_power_subspan(net, layer, ns, cur_w, tgt_w):
                     res["widened_segments"] += 1
                     res["by_rail"][net] = int(res["by_rail"].get(net, 0)) + 1
                 else:
