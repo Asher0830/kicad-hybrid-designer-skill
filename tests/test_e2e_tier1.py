@@ -386,7 +386,7 @@ class TestTier1F4NetClassDru(unittest.TestCase):
             )
             shutil.copy(RESOURCES_DIR / "diy_water_wash.kicad_dru", tdir / "diy.kicad_dru")
             drc_diy = tdir / "drc_diy.json"
-            p1 = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "--exit-code-violations", "-o", str(drc_diy), str(diy_pcb)], capture_output=True, text=True)
+            p1 = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "--exit-code-violations", "-o", str(drc_diy), str(diy_pcb)], capture_output=True, text=True, encoding="utf-8", errors="replace")
             self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
             self.assertEqual(json.loads(drc_diy.read_text(encoding="utf-8")).get("violations", []), [])
 
@@ -411,7 +411,7 @@ class TestTier1F4NetClassDru(unittest.TestCase):
             )
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", tdir / "hs.kicad_dru")
             drc_hs = tdir / "drc_hs.json"
-            p2 = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "--exit-code-violations", "-o", str(drc_hs), str(hs_pcb)], capture_output=True, text=True)
+            p2 = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-error", "--exit-code-violations", "-o", str(drc_hs), str(hs_pcb)], capture_output=True, text=True, encoding="utf-8", errors="replace")
             self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
             self.assertEqual(json.loads(drc_hs.read_text(encoding="utf-8")).get("violations", []), [])
 

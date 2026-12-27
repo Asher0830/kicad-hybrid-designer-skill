@@ -267,7 +267,9 @@ def _run_subprocess(
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)  # nosec B603
+        return subprocess.run(  # nosec B603
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, env=env,
+        )
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
             cmd,

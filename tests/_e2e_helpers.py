@@ -81,6 +81,8 @@ def _run_script(
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=merged_env,
         check=False,
     )

@@ -39,7 +39,9 @@ def run_cmd(
     timeout: float | None = DEFAULT_CMD_TIMEOUT_SEC,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)  # nosec B603
+        return subprocess.run(  # nosec B603
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout,
+        )
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
             cmd,

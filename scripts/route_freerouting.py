@@ -160,6 +160,8 @@ def find_java(explicit_java: str | None = None) -> tuple[str | None, int | None,
                 [java_exe, "-version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
                 check=False,
             )
@@ -359,6 +361,8 @@ def run_freerouting_cli(
                 timeout=float(timeout_sec),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 env=sub_env,
             )

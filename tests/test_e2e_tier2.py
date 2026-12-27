@@ -368,7 +368,7 @@ class TestTier2F4DruBoundaries(unittest.TestCase):
             )
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", tdir / "b.kicad_dru")
             drc_out = tdir / "drc.json"
-            proc = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_out), str(tdir / "b.kicad_pcb")], capture_output=True, text=True)
+            proc = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_out), str(tdir / "b.kicad_pcb")], capture_output=True, text=True, encoding="utf-8", errors="replace")
             self.assertEqual(proc.returncode, 5, msg=proc.stdout + proc.stderr)
             descs = " | ".join(v.get("description", "") for v in json.loads(drc_out.read_text(encoding="utf-8")).get("violations", []))
             self.assertIn("3W Crosstalk", descs)
@@ -391,7 +391,7 @@ class TestTier2F4DruBoundaries(unittest.TestCase):
             )
             shutil.copy(RESOURCES_DIR / "diy_water_wash.kicad_dru", tdir / "d.kicad_dru")
             drc_out = tdir / "drc.json"
-            proc = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_out), str(tdir / "d.kicad_pcb")], capture_output=True, text=True)
+            proc = subprocess.run([kicad_cli, "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_out), str(tdir / "d.kicad_pcb")], capture_output=True, text=True, encoding="utf-8", errors="replace")
             self.assertEqual(proc.returncode, 5, msg=proc.stdout + proc.stderr)
             descs = " | ".join(v.get("description", "") for v in json.loads(drc_out.read_text(encoding="utf-8")).get("violations", []))
             self.assertIn("DIY", descs)

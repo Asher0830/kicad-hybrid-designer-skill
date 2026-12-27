@@ -109,6 +109,8 @@ def detect_kicad_version(kicad_cli: str | None = None) -> tuple[int, int, int] |
             [cli, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=15.0,
         )
@@ -172,6 +174,8 @@ def detect_drc_refill_flag(kicad_cli: str) -> str | None:
             [kicad_cli, "pcb", "drc", "--help"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=15.0,
         )

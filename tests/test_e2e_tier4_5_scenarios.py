@@ -231,7 +231,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertEqual(_run_script("audit_si_emc.py", ["--pcb", str(bad_pcb), "--keepout", f"{rf_ox + 75},{rf_oy},{rf_ox + 90},{rf_oy + 20}", "--strict"]).returncode, 1)
             shutil.copy(RESOURCES_DIR / "high_speed_4layer.kicad_dru", proj / "rf_ko_hit.kicad_dru")
             drc_bad = tdir / "drc_ko.json"
-            p_drc = subprocess.run([_find_kicad_cli(), "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_bad), str(bad_pcb)], capture_output=True, text=True)
+            p_drc = subprocess.run([_find_kicad_cli(), "pcb", "drc", "--format", "json", "--exit-code-violations", "-o", str(drc_bad), str(bad_pcb)], capture_output=True, text=True, encoding="utf-8", errors="replace")
             self.assertEqual(p_drc.returncode, 5)
 
     def test_t4_04_24v_bldc_motor_driver_and_bulk_cap_exclusion(self) -> None:

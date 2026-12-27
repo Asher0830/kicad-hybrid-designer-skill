@@ -102,7 +102,7 @@ class TestV030Step3HybridEcoFab(unittest.TestCase):
                 pcb.write_text(base_pcb.format(SEG=seg_sexp), encoding="utf-8")
                 drc_json = tdir / "drc.json"
                 drc_json.unlink(missing_ok=True)
-                proc = subprocess.run([cli, "pcb", "drc", "--format", "json", "-o", str(drc_json), str(pcb)], check=False, capture_output=True, text=True)
+                proc = subprocess.run([cli, "pcb", "drc", "--format", "json", "-o", str(drc_json), str(pcb)], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
                 self.assertTrue(drc_json.is_file(), msg=f"kicad-cli pcb drc failed (exit {proc.returncode}): {proc.stderr or proc.stdout}")
                 data = json.loads(drc_json.read_text(encoding="utf-8"))
                 viols = data.get("violations") or []
