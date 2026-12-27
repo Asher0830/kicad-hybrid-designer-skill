@@ -50,6 +50,7 @@ from .geometry import (
 )
 from .legalizer import legalize_placement
 from .problem import _find_fp_node_fallback, apply_placement_to_ast, extract_placement_problem
+from .silkscreen import optimize_silkscreen_labels
 from .solvers import (
     adaptive_solver_budget,
     run_force_directed,
@@ -75,6 +76,7 @@ __all__ = [
     "extract_placement_problem",
     "legalize_placement",
     "local_to_board_xy",
+    "optimize_silkscreen_labels",
     "pad_world_xy",
     "point_in_outlines",
     "run_force_directed",

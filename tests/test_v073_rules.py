@@ -363,6 +363,33 @@ class TestV073Rules(unittest.TestCase):
             # Each inline via sits directly on an existing trace on one layer, needing only 1 bridge instead of 2
             self.assertEqual(len(router.new_segments), 2)
 
+    def test_silkscreen_label_optimizer_avoids_pads_and_overlap(self) -> None:
+        from _placement.silkscreen import optimize_silkscreen_labels
+        from _sexp import parse_sexp
+
+        pcb_text = (
+            '(kicad_pcb (version 20240108) (generator "test")\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user))\n'
+            '  (gr_rect (start 100 100) (end 130 130) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "R_0402" (layer "F.Cu") (at 110 110 90)\n'
+            '    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "R_0402" (layer "F.Cu") (at 111.2 110 90)\n'
+            '    (property "Reference" "R2" (at 0 0 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n'
+        )
+        root = parse_sexp(pcb_text)
+        res = optimize_silkscreen_labels(root)
+        self.assertEqual(res["total_labels"], 2)
+        self.assertEqual(res["moved"], 2)
+        self.assertEqual(res["clean"], 2)
+        self.assertEqual(res["unresolved"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

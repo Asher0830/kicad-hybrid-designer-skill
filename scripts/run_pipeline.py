@@ -50,6 +50,7 @@ if __package__ == "scripts":
         save_stage_snapshot,
         try_restore_stage_snapshot,
     )
+    from ._placement.silkscreen import optimize_silkscreen_labels
     from ._routing.astar import detect_exposed_pad, route_pcb_astar
     from ._routing.auto_island import generate_auto_islands
     from ._routing.common import RoutingRules, extract_routing_context, is_item_locked
@@ -92,6 +93,7 @@ else:
         save_stage_snapshot,
         try_restore_stage_snapshot,
     )
+    from _placement.silkscreen import optimize_silkscreen_labels
     from _routing.astar import detect_exposed_pad, route_pcb_astar
     from _routing.auto_island import generate_auto_islands
     from _routing.common import RoutingRules, extract_routing_context, is_item_locked
@@ -1023,6 +1025,44 @@ def _prepare_incremental_reroute(
     return kept_root, inc_target_nets
 
 
+def _run_post_route_passes(
+    *,
+    pcb_path: Path,
+    rules: Any,
+    eff_contract: dict[str, Any],
+    routing_stage: dict[str, Any],
+    polish_enabled: bool,
+    chamfer_mm: float,
+    is_existing_pcb: bool,
+) -> None:
+    """Run optional post-route polish, DDR length tuning, and silkscreen label placement."""
+    if polish_enabled and (routing_stage["astar"] is None or routing_stage["freerouting"] is not None):
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True, rules=rules)
+        if (
+            polish_summary["splits_performed"] > 0
+            or polish_summary["bends_chamfered"] > 0
+            or polish_summary["segments_after"] != polish_summary["segments_before"]
+        ):
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["polish"] = polish_summary
+
+    if eff_contract.get("length_groups"):
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        ddr_res = tune_length_groups_on_pcb(pcb_root, rules, eff_contract)
+        if ddr_res.get("segments_modified", 0) > 0:
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["ddr_tuning"] = ddr_res
+
+    place_cfg = eff_contract.get("placement") if isinstance(eff_contract.get("placement"), dict) else {}
+    if not is_existing_pcb and place_cfg.get("optimize_silkscreen", True):
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        silk_res = optimize_silkscreen_labels(pcb_root)
+        if silk_res.get("moved", 0) > 0:
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["silkscreen"] = silk_res
+
+
 def _stage_route(
     *,
     spec_path: Path,
@@ -1115,23 +1155,15 @@ def _stage_route(
             power_widening=power_widening,
         )
 
-    if polish_enabled and (routing_stage["astar"] is None or routing_stage["freerouting"] is not None):
-        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-        polish_summary = polish_pcb_ast(pcb_root, chamfer_mm=chamfer_mm, respect_locked=True, split_junctions=True, rules=rules)
-        if (
-            polish_summary["splits_performed"] > 0
-            or polish_summary["bends_chamfered"] > 0
-            or polish_summary["segments_after"] != polish_summary["segments_before"]
-        ):
-            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-        routing_stage["polish"] = polish_summary
-
-    if eff_contract.get("length_groups"):
-        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
-        ddr_res = tune_length_groups_on_pcb(pcb_root, rules, eff_contract)
-        if ddr_res.get("segments_modified", 0) > 0:
-            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-        routing_stage["ddr_tuning"] = ddr_res
+    _run_post_route_passes(
+        pcb_path=pcb_path,
+        rules=rules,
+        eff_contract=eff_contract,
+        routing_stage=routing_stage,
+        polish_enabled=polish_enabled,
+        chamfer_mm=chamfer_mm,
+        is_existing_pcb=is_existing_pcb,
+    )
 
     cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
     routing_stage["status"] = "failed" if cor_errs else "passed"
