@@ -220,7 +220,19 @@ def _covered_by_local_openings(a: Point, b: Point, width: float, openings) -> bo
     return False
 
 
-def _crossings(path, islands, openings, launches=()):
+def _within_own_pth_antipad(
+    a: Point, b: Point, width: float, before, after, own_pth: list[tuple[Point, float]]
+) -> bool:
+    """Exempt a pad-launch gap inside the net's own thru_hole pad antipad (corner/drill radius + 0.45 mm)."""
+    if not own_pth or bool(before) == bool(after):
+        return False
+    for pos, r_eff in own_pth:
+        if max(math.dist(a, pos), math.dist(b, pos)) <= r_eff + EPS and width <= 2.0 * r_eff + EPS:
+            return True
+    return False
+
+
+def _crossings(path, islands, openings, launches=(), own_pth=()):
     runs = list(_runs(path, islands))
     for idx, (net, a, b, width) in enumerate(runs):
         before = runs[idx - 1][0] if idx else None
@@ -230,6 +242,8 @@ def _crossings(path, islands, openings, launches=()):
         elif not net:
             transition = before and after and before != after
             if _adjoins_own_launch(a, b, width, before, after, launches):
+                continue
+            if not transition and _within_own_pth_antipad(a, b, width, before, after, own_pth):
                 continue
             if not transition and width <= GAP_LIMIT_MM + EPS:
                 continue
@@ -355,19 +369,27 @@ def analyze_return_paths(data, *, classes, pairs, supply, groups, sample_arc, de
         return [], [], coverage
     openings = {ly: list(_small_openings(data, ly)) for ly in set(refs.values())}
     launches = defaultdict(list)
+    own_pth_openings = defaultdict(list)
     for via in data.get("vias", ()):
         launches[via["net"]].append((via["at"], via.get("size", 0.0) / 2))
     for fp in data.get("footprints", ()):
         for pad in fp.get("pads", ()):
             if pad.get("net"):
                 launches[pad["net"]].append((pad["at"], min(pad.get("size", (0.0, 0.0))) / 2))
+                if pad.get("type") == "thru_hole":
+                    pw, ph = pad.get("size", (0.0, 0.0))
+                    pad_r = math.hypot(float(pw), float(ph)) / 2.0
+                    drill_r = float(pad.get("drill", 0.0) or 0.0) / 2.0
+                    own_pth_openings[pad["net"]].append((pad["at"], max(pad_r, drill_r) + 0.45))
     gaps = []
     for (net, layer), tracks in paths.items():
         if layer not in refs:
             continue
         ref = refs[layer]
         for path in _paths(tracks, sample_arc):
-            for at, width, before, after in _crossings(path, planes[ref], openings[ref], launches[net]):
+            for at, width, before, after in _crossings(
+                path, planes[ref], openings[ref], launches[net], own_pth_openings[net]
+            ):
                 gaps.append({"net": net, "layer": layer, "reference_layer": ref, "at_mm": _coords(at),
                              "gap_mm": round(width, 4), "limit_mm": GAP_LIMIT_MM,
                              "before_net": before, "after_net": after, "severity": severity[net]})

@@ -138,6 +138,18 @@ The paired `demo/compare_acceptance.py` run against `v0.7.1` (`142.156 s`) measu
 - **Built-in subcircuit blocks (`resources/blocks/`)**: All **11** blocks (including `usb_c_power_esd`, `ldo_1v8_1v0`, and `can_rs485_transceiver`) pass contract expansion, deep validation, and live KiCad 10 scaffold/ERC smoke checks (`tests/test_blocks_v072.py`).
 - **Full regression suite (Windows / Python 3.14.6 / KiCad 10.0.8)**: `Ran 446 tests in 447.444s` — **`445` passed, `1` skipped (`FREEROUTING_JAR` not set), `0` failed, `0` errors** (including `test_power_routing_v071` with isolated `APPDATA`/`LOCALAPPDATA`/`KICAD_CONFIG_HOME`/`XDG_CONFIG_HOME`).
 
+## v0.7.3 acceptance measurements
+
+- **Full regression suite (Windows / Python 3.14.6 / KiCad 10.0.8)**: `python -m unittest discover -s tests` -> **`Ran 463 tests in 456.707s` — `462` passed, `1` skipped (`FREEROUTING_JAR` not set), `0` failed, `0` errors** (`compileall` exit `0`, `AST > 120: 0 []`).
+- **Exam B (`1226 demo/2`, 4L `65 × 45 mm` STM32H7, 98 components)**:
+  - `run_pipeline.py --spec design.json --validate-only`: immediately emits **`VAL-ROUTE-002`** warning (`98 components, 3 fine-pitch ICs, 401 pins in 29.2 cm^2; 3.35 comps/cm^2, 13.7 pins/cm^2`) with 3-option remediation (`allow_in2_short_routing=true`, enlarge outline, or upgrade to 6L).
+  - `audit_si_emc.py --pcb stm32h7_comms_board.kicad_pcb --pro stm32h7_comms_board.kicad_pro`: `SI-007` **`split_plane_crossings` dropped `3` -> `0`** (`errors`: `4` -> `1`, only real `USB_D` skew remains).
+- **New v0.7.3 test suites**:
+  - `tests/test_v073_rules.py` (7.3A: own-PTH exemption vs foreign PTH/split-plane, `0.20mm` courtyard `POWER` neckdown DRU + outer widening).
+  - `tests/test_si002_cmc_and_pi_branch.py` (7.3D: 4-pin CMC `DLW21SN900SQ2` bridging + USB `1.0 mm` limit inheritance, `PI-001` leaf micro-load downgrade & trunk preservation).
+  - `tests/test_v073_density_and_speed.py` (7.3B: `VAL-ROUTE-002`, `allow_in2_short_routing` `<= 8 mm` non-GND escape, `ZONE_FILLER` timeout guard, targeted incremental reroute).
+  - `tests/test_route_only_and_skills.py` (7.3C: `--route-only` non-destructive routing + `skills/{design,audit,route}/SKILL.md` line limits and `.claude-plugin/` v0.7.3 manifests).
+
 ## 4. Honest Failure Modes & `--lock` / Manual Intervention Cases
 
 Automated scripts cannot solve every physical layout constraint silently. Below are **3 real failure modes** where `--lock` or manual intervention is required:

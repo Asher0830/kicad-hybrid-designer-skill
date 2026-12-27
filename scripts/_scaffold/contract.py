@@ -320,6 +320,9 @@ def _normalize_astar_cfg(raw_astar: Any) -> dict[str, Any]:
         raw_astar.get("skip_plane_trunks", True), True, "routing.astar.skip_plane_trunks"
     )
     enable_vip = _normalize_bool(raw_astar.get("enable_vip", False), False, "routing.astar.enable_vip")
+    allow_in2_short_routing = _normalize_bool(
+        raw_astar.get("allow_in2_short_routing", False), False, "routing.astar.allow_in2_short_routing"
+    )
     raw_max_exp = raw_astar.get("max_expansions")
     max_expansions: int | None = None
     if raw_max_exp is not None:
@@ -334,6 +337,7 @@ def _normalize_astar_cfg(raw_astar: Any) -> dict[str, Any]:
         "skip_plane_trunks": skip_plane_trunks,
         "max_expansions": max_expansions,
         "enable_vip": enable_vip,
+        "allow_in2_short_routing": allow_in2_short_routing,
     }
 
 

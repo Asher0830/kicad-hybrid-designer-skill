@@ -92,6 +92,7 @@ def run_deep_validation(
         world_pads_by_ref=schema_res.get("world_pads_by_ref"),
         world_courtyards_by_ref=schema_res.get("world_courtyards_by_ref"),
         raw_infos=raw_infos,
+        min_smd_pitch_by_ref=schema_res.get("min_smd_pitch_by_ref"),
     )
     validate_circuits(
         contract,

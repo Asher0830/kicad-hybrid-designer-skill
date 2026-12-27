@@ -13,6 +13,14 @@ A single-spec (`design.json` / Contract v2) closed-loop PCB workflow combining *
 
 > All `python ./scripts/...` commands below assume your working directory is the root of this `kicad-hybrid-designer` skill folder (or prefix with `<SKILL_DIR>/scripts/...`).
 
+## Modular Sub-Skills (v0.7.3 — Load Only What Matches Your Starting Point)
+
+| Starting Point | Sub-Skill | CLI Entry |
+| :--- | :--- | :--- |
+| **From scratch (`design.json` -> fab pack)** | [`skills/design/SKILL.md`](./skills/design/SKILL.md) | `python scripts/run_pipeline.py --spec design.json --out-dir build` |
+| **Review an existing / production `.kicad_pcb`** | [`skills/audit/SKILL.md`](./skills/audit/SKILL.md) | `python scripts/run_pipeline.py --audit-only board.kicad_pcb` |
+| **Route an existing already-placed `.kicad_pcb`** | [`skills/route/SKILL.md`](./skills/route/SKILL.md) | `python scripts/run_pipeline.py --route-only board.kicad_pcb --out build` |
+
 ## When NOT to Use (Scope Guardrails)
 
 - **Circuit simulation / SPICE analysis** (transient waveforms, Bode plots, analog bias design) — use a circuit simulator or analog design skill first.

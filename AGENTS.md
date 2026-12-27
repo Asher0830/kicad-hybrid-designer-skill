@@ -27,7 +27,7 @@ design.json (Contract v2)  [選配入口: import_schematic.py / import_pkg_pinou
 | --- | --- | --- |
 | 12 個 Canonical NetClass 定義 / 阻抗目標 / skew 上限 | `scripts/_scaffold/netclasses.py`（SSOT） | `tests/test_netclasses_v070.py` |
 | 疊構阻抗（microstrip / CBCPWG / diff）、DRU / PRO 規則產生 | `scripts/calc_impedance.py`、`resources/*.kicad_dru` | `tests/test_calc_impedance_and_dru.py` |
-| Contract v2 正規化、schema、深層預檢（`VAL-CKT`/`VAL-POUR`） | `scripts/_scaffold/contract.py`、`deep_validate.py`、`_validate_*.py`、`resources/contract.schema.json` | `tests/test_v060_preflight.py` |
+| Contract v2 正規化、schema、深層預檢（`VAL-CKT`/`VAL-POUR`/`VAL-ROUTE-002`） | `scripts/_scaffold/contract.py`、`deep_validate.py`、`_validate_*.py`、`resources/contract.schema.json` | `tests/test_v060_preflight.py`、`tests/test_v073_density_and_speed.py` |
 | 原理圖 / PCB / 專案檔產生、符號與封裝解析 | `scripts/_scaffold/generators.py`、`symbols.py`、`footprints.py` | `tests/test_scaffold_kicad.py` |
 | 布局最佳化（FD / SA / GA）、評估器與合法化 | `scripts/_placement/solvers.py`、`evaluator.py`、`legalizer.py`、`problem.py` | `tests/test_optimize_placement.py` |
 | BGA dog-bone / 內環逃逸 / via-in-pad fanout | `scripts/_routing/bga_fanout.py` | `tests/test_bga_fanout.py` |
@@ -37,12 +37,13 @@ design.json (Contract v2)  [選配入口: import_schematic.py / import_pkg_pinou
 | `auto_island` 內層電源分割島（Voronoi + flood-fill） | `scripts/_routing/auto_island.py` | `tests/test_auto_island.py` |
 | 實驗性 DDR3 byte-lane `length_groups` 等長調諧 | `scripts/_routing/ddr_tuning.py`、`resources/contract.schema.json` | `tests/test_ddr_tuning.py` |
 | `PI-001` 電流密度 / 銅皮頸縮 / 過孔載流 / DC 溫升與層感知電源佈線 | `scripts/_pipeline/power_integrity.py`、`scripts/calc_impedance.py`、`scripts/_routing/astar.py` | `tests/test_power_integrity.py`、`tests/test_power_routing_v071.py` |
-| 靜態 SI / EMC 稽核規則（含 `SI-002` 跨串聯 AC 耦合電容） | `scripts/audit_si_emc.py` | `tests/test_audit_si_emc.py`、`tests/test_si002_ac_coupling.py` |
+| 靜態 SI / EMC 稽核規則（含 `SI-002` 跨串聯 AC 耦合電容 / 4-pin CMC、`SI-007` 自家 PTH 豁免） | `scripts/audit_si_emc.py`、`scripts/_pipeline/return_path.py` | `tests/test_audit_si_emc.py`、`tests/test_si002_ac_coupling.py`、`tests/test_si002_cmc_and_pi_branch.py`、`tests/test_v073_rules.py` |
 | 離線 / 選配線上 BOM/LCSC 稽核（`BOM-001`/`BOM-002`） | `scripts/_pipeline/bom_audit.py` | `tests/test_bom_cpl_check.py` |
 | JLCPCB 旋轉表 SSOT、`CPL-001` 與 `cpl_orientation_check.svg` | `resources/jlcpcb_rot_table.json`、`scripts/_pipeline/cpl_orientation.py`、`fab_pack.py` | `tests/test_bom_cpl_check.py` |
 | ERC/DRC 解析、4 Iron Laws、AI 修復建議、銅箔連通等價檢查 | `scripts/kicad_gate.py`、`scripts/_pipeline/diagnostics.py`、`connectivity.py` | `tests/test_sexp_and_gate.py` |
 | Gerber (RS-274X) 與 Excellon 鑽孔六點驗證 | `scripts/validate_gerbers.py` | `tests/test_validate_gerbers.py` |
-| SHA-256 布局快取與階段快照斷點續跑 | `scripts/_pipeline/cache.py` | `tests/test_pipeline_cache.py` |
+| 既有已布局 `.kicad_pcb` 直接繞線（`--route-only`）與 3 合 1 子 Skill | `scripts/_pipeline/route_only.py`、`skills/{design,audit,route}/SKILL.md` | `tests/test_route_only_and_skills.py` |
+| SHA-256 布局快取、增量重繞目標篩選與階段快照斷點續跑 | `scripts/_pipeline/cache.py` | `tests/test_pipeline_cache.py`、`tests/test_v073_density_and_speed.py` |
 | JLCPCB BOM/CPL/ZIP、DIY 跳線清單、`review_bundle.json` | `scripts/_pipeline/fab_pack.py`、`review_bundle.py` | `tests/test_v040_release.py` |
 | 雙向 ECO 同步、既有 `.kicad_sch` / Xilinx `*pkg.txt` 匯入 | `scripts/sync_eco.py`、`scripts/_eco/`、`import_schematic.py`、`import_pkg_pinout.py` | `tests/test_v030_step3_hybrid_eco_fab.py` |
 
@@ -98,10 +99,11 @@ design.json (Contract v2)  [選配入口: import_schematic.py / import_pkg_pinou
 ### `scripts/_pipeline/`（管線診斷、PI、BOM/CPL、快取與輸出包）
 - `bom_audit.py`：離線 `BOM-001` 與選配線上 `BOM-002`（24h TTL 快取）LCSC 料號稽核。
 - `cpl_orientation.py`：JLCPCB 旋轉表 SSOT 解析、`CPL-001` 稽核與 `cpl_orientation_check.svg` 生成。
-- `cache.py`：確定性 SHA-256 布局快取與階段快照斷點續跑。
+- `cache.py`：確定性 SHA-256 布局快取、增量重繞目標篩選與階段快照斷點續跑。
+- `route_only.py`：既有已布局 `.kicad_pcb` 獨立繞線入口（`--route-only`），不覆寫原檔。
 - `connectivity.py`：純 Python 實體銅箔連通等價檢查器。
 - `diagnostics.py`：結構化 ERC/DRC 解析、4 Iron Laws 評估與 AI 修復建議。
-- `power_integrity.py`：電源走線頸縮、銅皮橋接、過孔載流與 DC 電流密度（`PI-001`）。
+- `power_integrity.py`：電源走線頸縮、葉端微負載支路啟發式（`branch_load_heuristic`）、銅皮橋接、過孔載流與 DC 電流密度（`PI-001`）。
 - `fab_pack.py`：JLCPCB（ZIP/BOM/CPL/SVG）與 DIY 水洗製程輸出包生成器。
 - `review_bundle.py`：設計審查總包 `reports/review_bundle.json` 建構器。
 

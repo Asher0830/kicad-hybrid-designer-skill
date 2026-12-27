@@ -828,6 +828,73 @@ def check_courtyard_collisions_and_bounds(
                     break
 
 
+_FINE_PITCH_FP_TOKENS = ("LQFP", "TQFP", "QFN", "VQFN", "TSSOP", "MSOP", "BGA", "WLCSP")
+
+
+def check_routing_density(
+    contract: dict[str, Any],
+    raw_warnings: list[dict[str, Any]],
+    *,
+    min_smd_pitch_by_ref: dict[str, float] | None = None,
+) -> None:
+    """Warn on overcrowded 4-layer boards with only 2 signal layers before placement/routing (VAL-ROUTE-002)."""
+    board = contract.get("board") or {}
+    layers = int(board.get("layers") or 2)
+    if layers != 4:
+        return
+    astar_cfg = ((contract.get("routing") or {}).get("astar") or {}) if isinstance(contract.get("routing"), dict) else {}
+    if bool(astar_cfg.get("allow_in2_short_routing", False)):
+        return
+    area_cm2 = max(1e-3, float(board.get("width_mm") or 0.0) * float(board.get("height_mm") or 0.0) / 100.0)
+    comps = [c for c in (contract.get("components") or ()) if not c.get("dnp")]
+    comp_count = len(comps)
+    total_pins = sum(len(c.get("pins") or {}) + len(c.get("nc") or ()) for c in comps)
+    inner_plane_layers = {
+        str(p.get("layer") or "")
+        for p in (contract.get("pours") or ())
+        if isinstance(p, dict) and str(p.get("layer") or "").startswith("In")
+    }
+    if not inner_plane_layers:
+        inner_plane_layers = {"In1.Cu", "In2.Cu"}
+    signal_layers = max(1, layers - len(inner_plane_layers))
+    if signal_layers > 2:
+        return
+
+    fp_pitch = min_smd_pitch_by_ref or {}
+    fine_pitch_count = 0
+    for comp in comps:
+        ref = str(comp.get("ref") or "")
+        fp_up = str(comp.get("footprint") or "").upper()
+        pin_cnt = len(comp.get("pins") or {}) + len(comp.get("nc") or ())
+        pitch = fp_pitch.get(ref)
+        if (pitch is not None and pitch <= 0.55 + 1e-6) or (
+            pin_cnt >= 16 and any(tok in fp_up for tok in _FINE_PITCH_FP_TOKENS)
+        ):
+            fine_pitch_count += 1
+
+    comp_per_cm2 = comp_count / area_cm2
+    pins_per_cm2 = total_pins / area_cm2
+    if (comp_per_cm2 >= 2.5 and fine_pitch_count >= 3) or comp_per_cm2 >= 3.0 or (
+        pins_per_cm2 >= 10.0 and fine_pitch_count >= 2
+    ):
+        raw_warnings.append(
+            {
+                "rule_id": "VAL-ROUTE-002",
+                "severity": "warning",
+                "target": f"4L:{comp_count}comps",
+                "message": (
+                    f"High-density 4-layer board ({comp_count} components, {fine_pitch_count} fine-pitch ICs, "
+                    f"{total_pins} pins in {area_cm2:.1f} cm^2; {comp_per_cm2:.2f} comps/cm^2, "
+                    f"{pins_per_cm2:.1f} pins/cm^2) has only {signal_layers} signal layers."
+                ),
+                "suggested_action": (
+                    "Choose one: (1) set routing.astar.allow_in2_short_routing=true to allow <=8 mm non-HS "
+                    "escape traces on In2.Cu, (2) enlarge the board outline, or (3) upgrade to 6 layers."
+                ),
+            }
+        )
+
+
 def validate_geometry(
     contract: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -836,8 +903,9 @@ def validate_geometry(
     world_pads_by_ref: dict[str, list[dict[str, Any]]] | None = None,
     world_courtyards_by_ref: dict[str, dict[str, Any]] | None = None,
     raw_infos: list[dict[str, Any]] | None = None,
+    min_smd_pitch_by_ref: dict[str, float] | None = None,
 ) -> None:
-    """Run all geometric boundary, keepout, route, pour, and courtyard checks."""
+    """Run all geometric boundary, keepout, route, pour, courtyard, and density checks."""
     check_route_bounds(contract, errors)
     check_mounting_hole_clearance(contract, errors)
     check_keepout_overlaps(contract, raw_warnings)
@@ -846,3 +914,4 @@ def validate_geometry(
         contract, errors, raw_warnings, world_pads_by_ref=world_pads_by_ref, raw_infos=raw_infos
     )
     check_courtyard_collisions_and_bounds(contract, errors, raw_warnings, world_courtyards_by_ref=world_courtyards_by_ref)
+    check_routing_density(contract, raw_warnings, min_smd_pitch_by_ref=min_smd_pitch_by_ref)

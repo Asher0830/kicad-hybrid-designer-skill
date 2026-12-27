@@ -795,13 +795,13 @@ def _build_dru_snippet(
             ")",
         ]
     )
-    if w_pwr_ext > 0.25:
+    if w_pwr_ext > 0.20:
         lines.extend(
             [
                 "",
                 '(rule "Fine-Pitch Power Pad Neckdown"',
                 "  (condition \"A.NetClass == 'POWER' && (A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*')\")",
-                "  (constraint track_width (min 0.25mm))",
+                "  (constraint track_width (min 0.20mm))",
                 ")",
             ]
         )

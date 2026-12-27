@@ -410,9 +410,135 @@ def try_restore_stage_snapshot(
     return True, "restored", info
 
 
+def _extract_fp_pad_boxes_and_nets(pcb_path: Path) -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float, float]], dict[str, set[str]]]:
+    """Extract footprint poses, approximate pad AABBs, and connected nets."""
+    root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    poses: dict[str, tuple[float, float, float]] = {}
+    bboxes: dict[str, tuple[float, float, float, float]] = {}
+    fp_nets: dict[str, set[str]] = {}
+    for item in root:
+        if not isinstance(item, list) or not item or item[0] != "footprint":
+            continue
+        ref = _fp_ref(item)
+        pose = _parse_at_pose(find_sub(item, "at"))
+        if not ref or pose is None:
+            continue
+        fx, fy, frot = pose
+        poses[ref] = (fx, fy, frot % 360.0)
+        xs: list[float] = [fx]
+        ys: list[float] = [fy]
+        nets: set[str] = set()
+        for pad in find_all_sub(item, "pad"):
+            if not isinstance(pad, list):
+                continue
+            pat = _parse_at_pose(find_sub(pad, "at"))
+            if pat is not None:
+                import math
+                rad = -math.radians(frot)
+                ca, sa = math.cos(rad), math.sin(rad)
+                px = fx + pat[0] * ca - pat[1] * sa
+                py = fy + pat[0] * sa + pat[1] * ca
+                xs.extend((px - 0.8, px + 0.8))
+                ys.extend((py - 0.8, py + 0.8))
+            pnet = find_sub(pad, "net")
+            if pnet and len(pnet) >= 3 and str(pnet[2]).strip():
+                nets.add(str(pnet[2]).strip())
+        bboxes[ref] = (min(xs), min(ys), max(xs), max(ys))
+        fp_nets[ref] = nets
+    return poses, bboxes, fp_nets
+
+
+def compute_incremental_reroute_targets(
+    prev_pcb_path: Path,
+    cur_pcb_path: Path,
+    *,
+    margin_mm: float = 1.0,
+) -> dict[str, Any]:
+    """Identify nets impacted by small component moves or incomplete connectivity for targeted reroute."""
+    from .connectivity import check_pcb_connectivity
+
+    prev_poses, prev_boxes, prev_nets = _extract_fp_pad_boxes_and_nets(prev_pcb_path)
+    cur_poses, cur_boxes, cur_nets = _extract_fp_pad_boxes_and_nets(cur_pcb_path)
+    moved_refs: list[str] = []
+    changed_refs: list[str] = []
+    for ref in sorted(set(prev_poses) | set(cur_poses)):
+        if ref not in prev_poses or ref not in cur_poses:
+            changed_refs.append(ref)
+            continue
+        p0, p1 = prev_poses[ref], cur_poses[ref]
+        d_rot = abs((p1[2] - p0[2] + 180.0) % 360.0 - 180.0)
+        if abs(p1[0] - p0[0]) > 0.01 or abs(p1[1] - p0[1]) > 0.01 or d_rot > 0.1:
+            moved_refs.append(ref)
+
+    dirty_boxes: list[tuple[float, float, float, float]] = []
+    affected_nets: set[str] = set()
+    for ref in moved_refs + changed_refs:
+        for box in (prev_boxes.get(ref), cur_boxes.get(ref)):
+            if box is not None:
+                dirty_boxes.append((box[0] - margin_mm, box[1] - margin_mm, box[2] + margin_mm, box[3] + margin_mm))
+        affected_nets.update(prev_nets.get(ref, ()))
+        affected_nets.update(cur_nets.get(ref, ()))
+
+    cur_root = parse_sexp(cur_pcb_path.read_text(encoding="utf-8-sig"))
+    id_to_net: dict[int, str] = {}
+    routed_nets: set[str] = set()
+    for item in cur_root:
+        if not isinstance(item, list) or not item:
+            continue
+        if item[0] == "net" and len(item) >= 3:
+            try:
+                id_to_net[int(item[1])] = str(item[2])
+            except (TypeError, ValueError):
+                pass
+        elif item[0] in ("segment", "via"):
+            nsub = find_sub(item, "net")
+            net_name = ""
+            if nsub and len(nsub) >= 2:
+                try:
+                    net_name = id_to_net.get(int(nsub[1]), str(nsub[1]))
+                except (TypeError, ValueError):
+                    net_name = str(nsub[1])
+            if not net_name:
+                continue
+            routed_nets.add(net_name)
+            if dirty_boxes:
+                pts = []
+                if item[0] == "segment":
+                    for key in ("start", "end"):
+                        p = _parse_at_pose(find_sub(item, key))
+                        if p is not None:
+                            pts.append((p[0], p[1]))
+                else:
+                    p = _parse_at_pose(find_sub(item, "at"))
+                    if p is not None:
+                        pts.append((p[0], p[1]))
+                for px, py in pts:
+                    if any(x0 <= px <= x1 and y0 <= py <= y1 for x0, y0, x1, y1 in dirty_boxes):
+                        affected_nets.add(net_name)
+                        break
+
+    conn = check_pcb_connectivity(cur_root)
+    for inc in conn.get("incomplete_nets") or ():
+        if inc.get("net"):
+            affected_nets.add(str(inc["net"]))
+    affected_nets.discard("")
+    preserved_nets = sorted(routed_nets - affected_nets)
+    max_target = max(12, int(0.4 * max(1, len(routed_nets))))
+    eligible = bool(affected_nets) and bool(preserved_nets) and len(affected_nets) <= max_target
+    return {
+        "eligible": eligible,
+        "moved_refs": moved_refs,
+        "added_or_removed_refs": changed_refs,
+        "affected_nets": sorted(affected_nets),
+        "preserved_nets": preserved_nets,
+        "routed_net_count": len(routed_nets),
+    }
+
+
 __all__ = [
     "VALID_RESUME_STAGES",
     "apply_cached_poses_to_pcb",
+    "compute_incremental_reroute_targets",
     "compute_pipeline_hashes",
     "extract_pcb_poses",
     "load_placement_cache",

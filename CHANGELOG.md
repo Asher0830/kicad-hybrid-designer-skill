@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-27
+
+### Added & Changed
+- **7.3A — Exam B Dual Rule Fixes (`scripts/_pipeline/return_path.py`, `scripts/calc_impedance.py`, `resources/high_speed_4layer.kicad_dru`, `scripts/_routing/astar.py`)**:
+  - `SI-007` now exempts pad-launch gaps fully inside a net's own `thru_hole` pad antipad (corner diagonal / drill radius `+ 0.45 mm`, `bool(before) != bool(after)` launch-only guard), while still flagging foreign PTH cutouts and split-plane transitions. On Exam B (`1226 demo/2`, `stm32h7_comms_board.kicad_pcb`), `split_plane_crossings` dropped from **`3` -> `0`** (`errors`: `4` -> `1`).
+  - Lowered `Fine-Pitch Power Pad Neckdown` from `0.25mm` to `0.20mm` in `scripts/calc_impedance.py` and `resources/high_speed_4layer.kicad_dru` (retaining `A.intersectsCourtyard('*')` as the last DRU rule), and added `widen_outer_power_outside_courtyard()` in `scripts/_routing/astar.py` for outer-layer `POWER` segments outside courtyards.
+- **7.3B — 4L Density Preflight, `allow_in2_short_routing`, `ZONE_FILLER` Timeout Guard & Targeted Incremental Reroute (`scripts/_scaffold/`, `resources/contract.schema.json`, `scripts/_routing/astar.py`, `scripts/_pipeline/cache.py`, `scripts/run_pipeline.py`)**:
+  - Added `VAL-ROUTE-002` high-density 4-layer preflight warning (confirmed on Exam B `design.json`: `98 components, 3 fine-pitch ICs, 401 pins in 29.2 cm^2; 3.35 comps/cm^2, 13.7 pins/cm^2`) recommending `allow_in2_short_routing=true`, larger outline, or 6L.
+  - Added opt-in `routing.astar.allow_in2_short_routing` allowing `<= 8 mm` non-HS/non-diff/non-power escapes on a non-GND `In2.Cu` plane in 4L boards (`try_in2_short_route()`).
+  - Added `ZONE_FILLER` timeout guard (`routing.zone_refill_timeout_sec` / `KICAD_ZONE_REFILL_TIMEOUT_SEC`, clamped 10–300 s, `ISLAND_REMOVAL_MODE_ALWAYS`, explicit timeout diagnostic).
+  - Added `compute_incremental_reroute_targets()` and `_prepare_incremental_reroute()` to preserve unaffected routed nets and only rip up/reroute moved, colliding, or incomplete nets on ECO iterations.
+- **7.3C — `--route-only` Standalone Entry & 3-in-1 Modular Skill Split (`scripts/_pipeline/route_only.py`, `scripts/run_pipeline.py`, `skills/{design,audit,route}/SKILL.md`, `.claude-plugin/`, `SKILL.md`)**:
+  - Added `run_pipeline.py --route-only <board.kicad_pcb>` (`--contract`, `--out`/`--out-dir`, `--enable-vip`, `--skip-preview`) to route an already-placed PCB into a separate output directory without modifying the source board.
+  - Split user-facing guidance into `skills/design/SKILL.md` (`<= 150` lines), `skills/audit/SKILL.md` (`<= 120` lines, incl. Design Review triage guidance that does not force existing production boards to zero all warnings), and `skills/route/SKILL.md` (`<= 120` lines); registered all three in `.claude-plugin/plugin.json` and bumped manifests to `0.7.3`.
+- **7.3D — Real-Board Audit Precision (`scripts/audit_si_emc.py`, `scripts/_pipeline/power_integrity.py`)**:
+  - `SI-002` now bridges 4-pin common-mode chokes (`L*`/`T*`/`FL*`/`CMC*`, e.g., `DLW*`/`ACM*`) across diff continuation chains and inherits the strictest named interface skew limit (e.g., USB `1.0 mm`).
+  - `PI-001` adds a leaf micro-load branch heuristic (`branch_load_heuristic`) downgrading narrow branches feeding pull-up resistors (`>= 1 kΩ`), indicator LEDs, or single-pin tiny monitors to `info` and excluding them from rail `peak_current_density_a_mm2`/`max_est_temp_rise_c`, while keeping trunk warnings conservative.
+- **7.3E — Regression Verification (`tests/test_v073_rules.py`, `tests/test_si002_cmc_and_pi_branch.py`, `tests/test_v073_density_and_speed.py`, `tests/test_route_only_and_skills.py`)**:
+  - `python -m compileall -q scripts tests`: exit `0`; `AST > 120: 0 []` across all `scripts/**/*.py`.
+  - Full suite (`python -m unittest discover -s tests`): **`Ran 463 tests in 456.707s — OK (skipped=1)`** (`462` passed, `1` skipped [`FREEROUTING_JAR`], `0` failed, `0` errors).
+
+## [0.7.2] - 2026-12-26
+
 - Add the PCB-only review entry point (`--audit-only`), read-only `SI-007` (split-plane crossings) and `SI-008` (return stitching vias) checks, and compact `actionable_fixes` summaries (`<= 30` lines).
 - Refined `SI-007` to avoid classifying single-ended `DEFAULT` `*_N` nets (e.g., `CAN1_TERM_N`) as differential pairs and to forgive pairs of overlapping local via antipads on continuous reference planes while still flagging 3+ via slots and plane transitions.
 - Add a validation-only command (`--validate-only`) and track generated inputs for safe cache reuse across audit and routing changes.

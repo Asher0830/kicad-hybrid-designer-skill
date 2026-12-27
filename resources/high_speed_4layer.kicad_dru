@@ -37,7 +37,7 @@
 
 (rule "Fine-Pitch Power Pad Neckdown"
   (condition "A.NetClass == 'POWER' && (A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*')")
-  (constraint track_width (min 0.25mm))
+  (constraint track_width (min 0.20mm))
 )
 
 

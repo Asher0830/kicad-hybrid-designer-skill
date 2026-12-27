@@ -1070,6 +1070,143 @@ def _group_narrow_runs(
     return comps
 
 
+_RESISTANCE_RKM_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)([rRkKmM])(\d+)(?![A-Za-z0-9.])")
+_RESISTANCE_SI_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d*)?|\.\d+)\s*([rRkKmM]?)(?:ohm|Ω)?(?![A-Za-z0-9.])", re.IGNORECASE)
+_PWR_DISALLOW_LEAF_RE = re.compile(r"^(?:J|P|CN|CON|L|F|FB|Q|VR|REG|PS|MOD)(?:\d+|_|$)", re.IGNORECASE)
+_LED_TOKEN_RE = re.compile(r"(?<![A-Z0-9])LED(?![A-Z0-9])", re.IGNORECASE)
+
+
+def _parse_resistance_ohm(value: str | None) -> float | None:
+    """Parse common resistor value strings (e.g., 10k, 4k7, 4.7k, 1M, 100R) into ohms."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    scales = {"r": 1.0, "k": 1e3, "m": 1e6, "": 1.0}
+    m_rkm = _RESISTANCE_RKM_RE.search(text)
+    if m_rkm:
+        whole, unit, frac = m_rkm.groups()
+        return float(f"{whole}.{frac}") * scales.get(unit.lower(), 1.0)
+    m_si = _RESISTANCE_SI_RE.search(text)
+    if m_si:
+        num, unit = m_si.groups()
+        return float(num) * scales.get(unit.lower(), 1.0)
+    return None
+
+
+def _is_microload_footprint(ref: str, net: str, fp: dict[str, Any] | None) -> bool:
+    """Return True if a footprint is unambiguously a leaf micro-load (pull-up, LED, tiny monitor)."""
+    if not fp or _PWR_DISALLOW_LEAF_RE.match(ref):
+        return False
+    val = str(fp.get("value") or "")
+    fp_name = str(fp.get("footprint") or "")
+    if re.search(r"(?:MCU|CPU|FPGA|SOC|BUCK|LDO|REG|DRV|AMP|PHY|PMIC)", f"{ref} {val}", re.IGNORECASE):
+        return False
+    if re.match(r"^R(?:\d+|_|$)", ref, re.IGNORECASE):
+        ohm = _parse_resistance_ohm(val)
+        return ohm is not None and ohm >= 1000.0
+    if _LED_TOKEN_RE.search(ref) or _LED_TOKEN_RE.search(val) or _LED_TOKEN_RE.search(fp_name):
+        return True
+    pads = [p for p in (fp.get("pads") or ()) if str(p.get("type") or "").lower() != "np_thru_hole"]
+    if re.match(r"^C(?:\d+|_|$)", ref, re.IGNORECASE):
+        return False
+    pwr_hits = sum(1 for p in pads if str(p.get("net") or "") == net)
+    return pwr_hits == 1 and len(pads) <= 8
+
+
+def _is_leaf_microload_branch(
+    net: str,
+    comp_items: list[tuple[tuple[float, float], tuple[float, float], float, float]],
+    layer: str,
+    layer_pads_with_ref: list[tuple[str, dict[str, Any]]],
+    footprints_by_ref: dict[str, dict[str, Any]] | None,
+    pour_polys: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]],
+    net_vias: list[dict[str, Any]],
+    wider_items: list[tuple[tuple[float, float], tuple[float, float], float, float]],
+    copper_layers: list[str],
+) -> tuple[bool, list[str]]:
+    """Return (True, leaf_refs) if a narrow run feeds only a leaf micro-load from a single trunk side."""
+    if not footprints_by_ref or not layer_pads_with_ref:
+        return False, []
+    endpoints: list[tuple[float, float]] = [ep for it in comp_items for ep in (it[0], it[1])]
+    # Identify unique graph degree-1 endpoints (tolerance 0.05 mm).
+    deg1: list[tuple[float, float]] = []
+    for i, ep in enumerate(endpoints):
+        hits = sum(1 for j, other in enumerate(endpoints) if i != j and math.hypot(ep[0] - other[0], ep[1] - other[1]) <= 0.05)
+        if hits == 0:
+            deg1.append(ep)
+    if len(deg1) < 2:
+        return False, []
+
+    def _is_trunk_pt(pt: tuple[float, float]) -> bool:
+        if pour_polys and any(
+            x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1 and _point_in_poly(pt, poly)
+            for poly, (x0, y0, x1, y1) in pour_polys
+        ):
+            return True
+        if any(
+            _via_reaches_layer(v, layer, copper_layers)
+            and math.hypot(pt[0] - float(v["at"][0]), pt[1] - float(v["at"][1])) <= 0.5 * float(v.get("size") or 0.6) + 0.15
+            for v in net_vias
+        ):
+            return True
+        return any(
+            math.hypot(pt[0] - wp[0], pt[1] - wp[1]) <= 0.15
+            for wit in wider_items for wp in (wit[0], wit[1])
+        )
+
+    trunk_ends = [pt for pt in deg1 if _is_trunk_pt(pt)]
+    leaf_ends = [pt for pt in deg1 if pt not in trunk_ends]
+    if len(trunk_ends) > 1 or not leaf_ends:
+        return False, []
+
+    leaf_refs: list[str] = []
+    for pt in leaf_ends:
+        touched = [
+            ref for ref, p in layer_pads_with_ref
+            if math.hypot(pt[0] - p["at"][0], pt[1] - p["at"][1]) <= 0.5 * math.hypot(*p.get("size", (0.5, 0.5))) + 0.20
+        ]
+        if not touched:
+            return False, []
+        for ref in touched:
+            if not _is_microload_footprint(ref, net, footprints_by_ref.get(ref)):
+                return False, []
+            if ref not in leaf_refs:
+                leaf_refs.append(ref)
+    return bool(leaf_refs), sorted(leaf_refs)
+
+
+def _build_trace_neck_finding(
+    net: str, layer: str, at_pt: list[float], min_w: float, req_w: float,
+    run_len: float, layer_oz: float, is_internal: bool, cur_a: float | None,
+    temp_rise: float, sev: str, is_leaf: bool, leaf_refs: list[str],
+) -> dict[str, Any]:
+    j_val = dc_current_density_a_mm2(cur_a, min_w, layer_oz) if cur_a is not None else None
+    r_mohm = dc_resistance_mohm(run_len, min_w, layer_oz)
+    msg = (
+        f"Power trace '{net}' on {layer} narrows to {min_w:.3f} mm for {run_len:.2f} mm "
+        f"(required >= {req_w:.3f} mm at {layer_oz:g} oz"
+        + (f", J={j_val:.1f} A/mm^2)" if j_val is not None else ")")
+    )
+    if is_leaf:
+        msg += f" [branch_load_heuristic: leaf {', '.join(leaf_refs)}]"
+    item_dict: dict[str, Any] = {
+        "kind": "trace_neck", "net": net, "layer": layer, "at_mm": at_pt,
+        "min_width_mm": round(min_w, 3), "required_width_mm": round(req_w, 3),
+        "neck_length_mm": round(run_len, 2), "copper_oz": round(layer_oz, 3),
+        "assumed_current_a": round(cur_a, 3) if cur_a is not None else None,
+        "current_density_a_mm2": round(j_val, 1) if j_val is not None else None,
+        "max_current_a": round(ipc2221_max_current_a(min_w, temp_rise, layer_oz, internal=is_internal), 3),
+        "est_temp_rise_c": round(ipc2221_temp_rise_c(cur_a, min_w, layer_oz, internal=is_internal), 1) if cur_a is not None else None,
+        "est_resistance_mohm": round(r_mohm, 2),
+        "est_ir_drop_mv": round(cur_a * r_mohm, 2) if cur_a is not None else None,
+        "severity": sev, "message": msg,
+    }
+    if is_leaf:
+        item_dict["branch_load_heuristic"] = True
+        item_dict["branch_leaf_refs"] = leaf_refs
+    return item_dict
+
+
 def _check_trace_necks(
     net: str,
     segs_by_layer: dict[str, list[dict[str, Any]]],
@@ -1080,8 +1217,10 @@ def _check_trace_necks(
     *,
     zones: list[dict[str, Any]] | None = None,
     net_vias: list[dict[str, Any]] | None = None,
+    pads_with_ref: list[tuple[str, dict[str, Any]]] | None = None,
+    footprints_by_ref: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, float | None, float | None]:
-    """Detect narrow power trace runs while exempting submerged traces and short pad escapes."""
+    """Detect narrow power trace runs while exempting submerged traces, short escapes, and leaf micro-loads."""
     findings: list[dict[str, Any]] = []
     global_min_w: float | None = None
     peak_j: float | None = None
@@ -1120,65 +1259,56 @@ def _check_trace_necks(
             items.append((a["start"], a["end"], w, ln))
             global_min_w = w if global_min_w is None else min(global_min_w, w)
 
-        if cur_a is not None and items:
-            w_any = min(it[2] for it in items)
-            peak_j = max(peak_j or 0.0, dc_current_density_a_mm2(cur_a, w_any, layer_oz))
-            max_dt = max(max_dt or 0.0, ipc2221_temp_rise_c(cur_a, w_any, layer_oz, internal=is_internal))
-
         narrow = [it for it in items if it[2] < thresh_w]
-        if not narrow:
-            continue
-        layer_pads = [p for p in net_pads if _pad_on_layer(p, layer)]
-        esc_vias = _escape_vias_for_layer(via_list, net_pads, layer, copper_layers) if is_internal else []
-        for comp in _group_narrow_runs(narrow):
-            run_len = sum(narrow[k][3] for k in comp)
-            min_it = min((narrow[k] for k in comp), key=lambda x: x[2])
-            min_w = min_it[2]
-            at_pt = [round(0.5 * (min_it[0][0] + min_it[1][0]), 2), round(0.5 * (min_it[0][1] + min_it[1][1]), 2)]
-            touches_pad = any(
-                math.hypot(ep[0] - p["at"][0], ep[1] - p["at"][1]) <= 0.5 * math.hypot(*p.get("size", (0.5, 0.5))) + 0.20
-                for k in comp for ep in (narrow[k][0], narrow[k][1]) for p in layer_pads
-            )
-            touches_escape = touches_pad or (is_internal and any(
-                math.hypot(ep[0] - v["at"][0], ep[1] - v["at"][1]) <= 0.5 * float(v.get("size") or 0.6) + 0.15
-                for k in comp for ep in (narrow[k][0], narrow[k][1]) for v in esc_vias
-            ))
-            j_val = dc_current_density_a_mm2(cur_a, min_w, layer_oz) if cur_a is not None else None
-            if touches_escape and run_len <= max_neck_len:
-                if cur_a is not None and cur_a >= 2.0 and min_w < 0.5 * req_w and (j_val or 0.0) > 150.0:
+        wider_items = [it for it in items if it[2] >= thresh_w]
+        leaf_indices: set[int] = set()
+        if narrow:
+            layer_pads = [p for p in net_pads if _pad_on_layer(p, layer)]
+            layer_pads_ref = [(r, p) for r, p in (pads_with_ref or ()) if _pad_on_layer(p, layer)]
+            esc_vias = _escape_vias_for_layer(via_list, net_pads, layer, copper_layers) if is_internal else []
+            for comp in _group_narrow_runs(narrow):
+                comp_items = [narrow[k] for k in comp]
+                run_len = sum(it[3] for it in comp_items)
+                min_it = min(comp_items, key=lambda x: x[2])
+                min_w = min_it[2]
+                at_pt = [round(0.5 * (min_it[0][0] + min_it[1][0]), 2), round(0.5 * (min_it[0][1] + min_it[1][1]), 2)]
+                touches_pad = any(
+                    math.hypot(ep[0] - p["at"][0], ep[1] - p["at"][1]) <= 0.5 * math.hypot(*p.get("size", (0.5, 0.5))) + 0.20
+                    for it in comp_items for ep in (it[0], it[1]) for p in layer_pads
+                )
+                touches_escape = touches_pad or (is_internal and any(
+                    math.hypot(ep[0] - v["at"][0], ep[1] - v["at"][1]) <= 0.5 * float(v.get("size") or 0.6) + 0.15
+                    for it in comp_items for ep in (it[0], it[1]) for v in esc_vias
+                ))
+                j_val = dc_current_density_a_mm2(cur_a, min_w, layer_oz) if cur_a is not None else None
+                is_leaf, leaf_refs = False, []
+                if touches_escape and run_len <= max_neck_len:
+                    if cur_a is not None and cur_a >= 2.0 and min_w < 0.5 * req_w and (j_val or 0.0) > 150.0:
+                        sev = "info"
+                    else:
+                        continue
+                elif mode == "geometry":
                     sev = "info"
+                elif mode == "pro_inferred":
+                    sev = "warning" if min_w < 0.60 * req_w else "info"
                 else:
-                    continue
-            elif mode == "geometry":
-                sev = "info"
-            elif mode == "pro_inferred":
-                sev = "warning" if min_w < 0.60 * req_w else "info"
-            else:
-                sev = "warning"
+                    is_leaf, leaf_refs = _is_leaf_microload_branch(
+                        net, comp_items, layer, layer_pads_ref, footprints_by_ref, pour_polys, via_list, wider_items, copper_layers
+                    )
+                    sev = "info" if is_leaf else "warning"
+                    if is_leaf:
+                        leaf_indices.update(comp)
+                findings.append(_build_trace_neck_finding(
+                    net, layer, at_pt, min_w, req_w, run_len, layer_oz, is_internal, cur_a, temp_rise, sev, is_leaf, leaf_refs
+                ))
 
-            r_mohm = dc_resistance_mohm(run_len, min_w, layer_oz)
-            findings.append({
-                "kind": "trace_neck",
-                "net": net,
-                "layer": layer,
-                "at_mm": at_pt,
-                "min_width_mm": round(min_w, 3),
-                "required_width_mm": round(req_w, 3),
-                "neck_length_mm": round(run_len, 2),
-                "copper_oz": round(layer_oz, 3),
-                "assumed_current_a": round(cur_a, 3) if cur_a is not None else None,
-                "current_density_a_mm2": round(j_val, 1) if j_val is not None else None,
-                "max_current_a": round(ipc2221_max_current_a(min_w, temp_rise, layer_oz, internal=is_internal), 3),
-                "est_temp_rise_c": round(ipc2221_temp_rise_c(cur_a, min_w, layer_oz, internal=is_internal), 1) if cur_a is not None else None,
-                "est_resistance_mohm": round(r_mohm, 2),
-                "est_ir_drop_mv": round(cur_a * r_mohm, 2) if cur_a is not None else None,
-                "severity": sev,
-                "message": (
-                    f"Power trace '{net}' on {layer} narrows to {min_w:.3f} mm for {run_len:.2f} mm "
-                    f"(required >= {req_w:.3f} mm at {layer_oz:g} oz"
-                    + (f", J={j_val:.1f} A/mm^2)" if j_val is not None else ")")
-                ),
-            })
+        if cur_a is not None and items:
+            leaf_obj_ids = {id(narrow[k]) for k in leaf_indices}
+            trunk_items = [it for it in items if id(it) not in leaf_obj_ids]
+            if trunk_items:
+                w_any = min(it[2] for it in trunk_items)
+                peak_j = max(peak_j or 0.0, dc_current_density_a_mm2(cur_a, w_any, layer_oz))
+                max_dt = max(max_dt or 0.0, ipc2221_temp_rise_c(cur_a, w_any, layer_oz, internal=is_internal))
     return findings, global_min_w, peak_j, max_dt
 
 
@@ -1597,10 +1727,13 @@ def check_power_copper_necking(
     for z in all_zones:
         if z.get("net"):
             zones_by_net[z["net"]].append(z)
+    footprints_by_ref: dict[str, dict[str, Any]] = {}
     for fp in board_data.get("footprints") or ():
         if fp.get("dnp"):
             continue
         ref = str(fp.get("ref") or "")
+        if ref:
+            footprints_by_ref[ref] = fp
         for p in fp.get("pads") or ():
             if p.get("net"):
                 pads_by_net[p["net"]].append((ref, p))
@@ -1619,6 +1752,7 @@ def check_power_copper_necking(
         f_tr, min_tw, j_tr, dt_tr = _check_trace_necks(
             net, segs_net_ly.get(net, {}), arcs_net_ly.get(net, {}), net_pad_dicts, copper_layers, eff_params,
             zones=zones_by_net.get(net, ()), net_vias=vias_by_net.get(net, ()),
+            pads_with_ref=pads_by_net.get(net, ()), footprints_by_ref=footprints_by_ref,
         )
         f_pr, min_pn, j_pr, dt_pr = _check_pour_necks(
             net, zones_by_net.get(net, ()), all_zones, board_data, copper_layers, eff_params,

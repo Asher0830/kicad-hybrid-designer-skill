@@ -1133,12 +1133,20 @@ class BoardRouter:
         allow_vias: bool | None = None,
         hparams: RoutingHyperParams | None = None,
         power_widening: bool = True,
+        allow_in2_short_routing: bool | None = None,
     ) -> None:
         self.pcb_root = pcb_root
         self.rules = rules
         self.contract = contract or {}
         self.hparams = hparams if hparams is not None else RoutingHyperParams()
         self.power_widening = bool(power_widening)
+        _astar_cfg = (self.contract.get("routing") or {}).get("astar") if isinstance(self.contract.get("routing"), dict) else {}
+        self.allow_in2_short_routing = (
+            bool(allow_in2_short_routing)
+            if allow_in2_short_routing is not None
+            else bool((_astar_cfg or {}).get("allow_in2_short_routing", False))
+        )
+        self.in2_short_routed_nets: list[str] = []
         self.bga_bboxes: list[tuple[float, float, float, float]] = []
         self.lock_mode = lock_mode if lock_mode in ("none", "critical", "all") else "none"
         self.forbid_diff_vias = bool(forbid_diff_vias)
@@ -8059,6 +8067,61 @@ class BoardRouter:
                     ) and len(_aug_islands()) <= 1
         return ok
 
+    def try_in2_short_route(
+        self,
+        net: str,
+        width: float,
+        sig_layers: list[str],
+        default_layer: str,
+        *,
+        max_in2_mm: float = 8.0,
+    ) -> bool:
+        """Attempt <= max_in2_mm non-HS escape routing on 4L non-GND In2.Cu power plane."""
+        if not self.allow_in2_short_routing or not self.allow_vias:
+            return False
+        if len(self.board_copper_layers) != 4 or "In2.Cu" not in self.plane_layers:
+            return False
+        if any(
+            is_gnd_name(str(pr.get("net") or ""))
+            for pr_list in self.pours_by_net.values()
+            for pr in pr_list
+            if pr.get("layer") == "In2.Cu"
+        ):
+            return False
+        classes = {c.upper() for c in self.rules.net_classes(net)}
+        if (
+            is_gnd_name(net)
+            or net in self.hs_nets
+            or net in self.diff_net_to_pair
+            or bool(classes & {"POWER", "RF_50", "HS_CLK"})
+        ):
+            return False
+        in2_layers = [*sig_layers, "In2.Cu"] if "In2.Cu" not in sig_layers else list(sig_layers)
+        snap = self._snapshot_router_state()
+        self._rip_up_net(net)
+        self.failed_connections = [fc for fc in self.failed_connections if fc.get("net") != net]
+        self.route_net_mst(
+            net,
+            width=width,
+            layers=in2_layers,
+            allow_vias=True,
+            prefer_layer=default_layer,
+            gnd_stitch=False,
+            fallback_vias=True,
+            role="signal",
+        )
+        still_failed = any(fc.get("net") == net for fc in self.failed_connections)
+        in2_len = sum(
+            math.hypot(float(s["end"][0]) - float(s["start"][0]), float(s["end"][1]) - float(s["start"][1]))
+            for s in self.new_segments
+            if s.get("net") == net and s.get("layer") == "In2.Cu"
+        )
+        if (not still_failed) and 0.0 < in2_len <= max_in2_mm + 1e-6:
+            self.in2_short_routed_nets.append(net)
+            return True
+        self._restore_router_state(snap)
+        return False
+
     def route_residual_2via_escape(
         self,
         net: str,
@@ -9283,6 +9346,55 @@ class BoardRouter:
                     res["skipped_congested"] += 1
         return res
 
+    def widen_outer_power_outside_courtyard(self) -> int:
+        """Widen outer-layer POWER segments outside footprint courtyards to meet DRU min width."""
+        if not self.power_widening:
+            return 0
+        widened = 0
+        for ns in self.new_segments:
+            net = str(ns.get("net") or "")
+            layer = str(ns.get("layer") or "")
+            if not net or layer not in ("F.Cu", "B.Cu"):
+                continue
+            if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
+                continue
+            cur_w = float(ns["width_mm"])
+            tgt_w = float(self.net_track_width(net))
+            if tgt_w <= cur_w + 1e-4:
+                continue
+            x1, y1 = float(ns["start"][0]), float(ns["start"][1])
+            x2, y2 = float(ns["end"][0]), float(ns["end"][1])
+            if self._seg_in_bga_or_courtyard(layer, x1, y1, x2, y2):
+                continue
+            orig_seg = None
+            orig_pos = -1
+            for pos, s in enumerate(self.segs[layer]):
+                if s[0] == net and (
+                    (math.hypot(s[1] - x1, s[2] - y1) < 1e-3 and math.hypot(s[3] - x2, s[4] - y2) < 1e-3)
+                    or (math.hypot(s[3] - x1, s[4] - y1) < 1e-3 and math.hypot(s[1] - x2, s[2] - y2) < 1e-3)
+                ):
+                    orig_seg, orig_pos = s, pos
+                    break
+            if orig_seg is None:
+                continue
+            self.segs[layer].pop(orig_pos)
+            self._remove_seg_from_grid(layer, orig_seg)
+            hw_try = 0.5 * tgt_w
+            if (
+                self._in_board_margin(x1, y1, hw_try)
+                and self._in_board_margin(x2, y2, hw_try)
+                and self.seg_ok(net, layer, x1, y1, x2, y2, hw_try)
+            ):
+                new_seg = (net, orig_seg[1], orig_seg[2], orig_seg[3], orig_seg[4], hw_try)
+                self.segs[layer].append(new_seg)
+                self._index_seg(layer, new_seg)
+                ns["width_mm"] = _rf(tgt_w)
+                widened += 1
+            else:
+                self.segs[layer].append(orig_seg)
+                self._index_seg(layer, orig_seg)
+        return widened
+
     def _find_parallel_via_spot(
         self,
         net: str,
@@ -10321,6 +10433,17 @@ def _escape_residual_nets(critical_only, router, default_layer, diff_nets_set, n
                 rrole = str(rcfg.get("role") or ("hs" if rn in router.hs_nets else "signal"))
                 if router.route_residual_2via_escape(rn, rw, alt_layer=alt_escape_layer, gnd_stitch=True, role=rrole):
                     residual_2via_escaped_nets.append(rn)
+        if router.allow_in2_short_routing and router.failed_connections:
+            rem_nets = sorted(
+                {str(fc.get("net") or "") for fc in router.failed_connections}
+                - diff_nets_set
+                - router.plane_nets_via_only
+                - {""}
+            )
+            for rn in rem_nets:
+                rcfg = net_route_cfg.get(rn) or {}
+                rw = float(rcfg.get("width") or router.net_track_width(rn))
+                router.try_in2_short_route(rn, rw, list(router.signal_layers), default_layer)
     return residual_2via_escaped_nets
 
 
@@ -10376,6 +10499,9 @@ def _finish_copper_and_emit(
     power_parallel_vias_report: dict[str, Any] = {"added_vias": 0, "skipped_bga": [], "skipped_congested": [], "by_rail": {}}
     if router.power_widening and not critical_only:
         power_widening_report = router.widen_inner_power_trunks()
+        outer_widened = router.widen_outer_power_outside_courtyard()
+        if outer_widened:
+            power_widening_report["outer_widened_segments"] = outer_widened
         if router.allow_vias:
             power_parallel_vias_report = router.stitch_parallel_power_vias()
     seg_added, via_added = router.emit_to_pcb_ast()
@@ -10471,6 +10597,7 @@ def _finish_routing_tiers(
         "diff_priority_retry_accepted": diff_priority_retry_accepted,
         "released_diff_pairs": released_diff_pairs,
         "residual_2via_escaped_nets": residual_2via_escaped_nets,
+        "in2_short_routed_nets": sorted(set(router.in2_short_routed_nets)),
         "bga_fanout": bga_report,
         "diff_bundles": tier_res.get("diff_bundles", []),
         "power_widening": power_widening_report,
@@ -10497,6 +10624,7 @@ def route_pcb_astar(
     lock_classes: tuple[str, ...] | list[str] | set[str] | None = None,
     hparams: RoutingHyperParams | None = None,
     power_widening: bool = True,
+    allow_in2_short_routing: bool | None = None,
 ) -> dict[str, Any]:
     """Run the full data-driven 3-tuple A* routing pipeline on a KiCad PCB AST."""
     router = BoardRouter(
@@ -10512,6 +10640,7 @@ def route_pcb_astar(
         allow_vias=allow_vias,
         hparams=hparams,
         power_widening=power_widening,
+        allow_in2_short_routing=allow_in2_short_routing,
     )
 
     raw_lock_cls = _DEFAULT_HYBRID_LOCK_CLASSES if lock_classes is None else lock_classes

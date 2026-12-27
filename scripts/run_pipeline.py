@@ -26,7 +26,11 @@ if __package__ == "scripts":
     from . import audit_si_emc, calc_impedance, kicad_gate, optimize_placement, route_freerouting, validate_gerbers
     from ._eco import run_forward_eco, write_utf8_no_bom
     from ._kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
-    from ._pipeline.cache import cached_project_stage, generated_project_fingerprints
+    from ._pipeline.cache import (
+        cached_project_stage,
+        compute_incremental_reroute_targets,
+        generated_project_fingerprints,
+    )
     from ._pipeline.actionable_fixes import format_actionable_fixes, write_actionable_fixes
     from ._scaffold.frontier import frontier_report
     from ._pipeline import (
@@ -64,7 +68,11 @@ else:
     import validate_gerbers
     from _eco import run_forward_eco, write_utf8_no_bom
     from _kicad_env import detect_drc_refill_flag, find_kicad_python, respect_offline_mode
-    from _pipeline.cache import cached_project_stage, generated_project_fingerprints
+    from _pipeline.cache import (
+        cached_project_stage,
+        compute_incremental_reroute_targets,
+        generated_project_fingerprints,
+    )
     from _pipeline.actionable_fixes import format_actionable_fixes, write_actionable_fixes
     from _scaffold.frontier import frontier_report
     from _pipeline import (
@@ -325,8 +333,16 @@ def _stage_refill_zones(
     kicad_cli: str | None,
     skip_kicad_cli: bool,
     force: bool = False,
+    timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
-    """Stage 3.5: Headless copper zone refill before AST connectivity and DRC."""
+    """Stage 3.5: Headless copper zone refill with island cleanup and timeout guard."""
+    env_t = os.environ.get("KICAD_ZONE_REFILL_TIMEOUT_SEC")
+    if env_t:
+        try:
+            timeout_sec = float(env_t)
+        except ValueError:
+            pass
+    eff_timeout = max(10.0, min(300.0, float(timeout_sec)))
     total_zones, unfilled_before = _has_unfilled_copper_zones(pcb_path)
     if total_zones == 0 or (unfilled_before == 0 and not force):
         return {
@@ -351,21 +367,27 @@ def _stage_refill_zones(
     pcbnew_error = ""
     if kicad_py:
         fill_script = (
-            "import sys\n"
+            "import sys, time\n"
+            "t0 = time.monotonic()\n"
             "try:\n"
             "    import wx; wx.Log.EnableLogging(False)\n"
             "except Exception:\n"
             "    pass\n"
             "import pcbnew\n"
             "b = pcbnew.LoadBoard(sys.argv[1])\n"
+            "if hasattr(pcbnew, 'ISLAND_REMOVAL_MODE_ALWAYS'):\n"
+            "    for z in b.Zones():\n"
+            "        if not z.GetIsRuleArea():\n"
+            "            z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)\n"
             "pcbnew.ZONE_FILLER(b).Fill(b.Zones())\n"
             "b.Save(sys.argv[1])\n"
+            "print(f'ZONE_FILL_ELAPSED={time.monotonic()-t0:.2f}s')\n"
         )
         with tempfile.TemporaryDirectory(prefix="kicad_refill_cfg_") as tmp_cfg:
             sub_env = dict(os.environ)
             for var in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "KICAD_CONFIG_HOME", "KICAD10_CONFIG_HOME", "HOME"):
                 sub_env[var] = tmp_cfg
-            proc = _run_subprocess([kicad_py, "-c", fill_script, str(pcb_path)], timeout=60.0, env=sub_env)
+            proc = _run_subprocess([kicad_py, "-c", fill_script, str(pcb_path)], timeout=eff_timeout, env=sub_env)
         _, unfilled_after = _has_unfilled_copper_zones(pcb_path)
         if proc.returncode == 0 and unfilled_after == 0:
             return {
@@ -376,8 +398,29 @@ def _stage_refill_zones(
                 "unfilled_after": 0,
                 "drc_refill_flag": None,
                 "ast_unfilled_zones_skipped": False,
+                "timeout_sec": eff_timeout,
             }
+        timed_out = proc.returncode == 124
         pcbnew_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        if timed_out:
+            diag = (
+                f"ZONE_FILLER timed out after {eff_timeout:.0f}s with {unfilled_after}/{total_zones} "
+                f"unfilled zone(s). Simplify dense split pours or increase routing.zone_refill_timeout_sec."
+            )
+            print(f"[WARN] {diag}", file=sys.stderr)
+            drc_flag = detect_drc_refill_flag(kicad_cli) if kicad_cli else None
+            return {
+                "status": "timeout",
+                "timed_out": True,
+                "timeout_sec": eff_timeout,
+                "diagnostic": diag,
+                "method": "kicad_cli_drc" if drc_flag else None,
+                "unfilled_before": unfilled_before,
+                "unfilled_after": unfilled_after,
+                "drc_refill_flag": drc_flag,
+                "ast_unfilled_zones_skipped": True,
+                "pcbnew_error": pcbnew_error,
+            }
 
     drc_flag = detect_drc_refill_flag(kicad_cli) if kicad_cli else None
     return {
@@ -939,6 +982,45 @@ def _execute_hybrid_fallback(
     }
 
 
+def _prepare_incremental_reroute(
+    pcb_root: list,
+    pcb_path: Path,
+    cache_dir: Path | None,
+    routing_cfg: dict[str, Any],
+    routing_stage: dict[str, Any],
+) -> tuple[list, set[str] | None]:
+    """Strip unlocked copper for affected nets when a small incremental reroute is eligible."""
+    prev_routed = (cache_dir / "stage_routing.kicad_pcb") if cache_dir is not None else None
+    if prev_routed is None or not prev_routed.is_file() or not bool(routing_cfg.get("incremental_reroute", True)):
+        return pcb_root, None
+    inc_plan = compute_incremental_reroute_targets(prev_routed, pcb_path)
+    routing_stage["incremental_reroute"] = inc_plan
+    if not inc_plan.get("eligible"):
+        return pcb_root, None
+    inc_target_nets = set(inc_plan["affected_nets"])
+    id_to_net: dict[int, str] = {}
+    for it in pcb_root:
+        if isinstance(it, list) and len(it) >= 3 and it[0] == "net":
+            try:
+                id_to_net[int(it[1])] = str(it[2])
+            except (TypeError, ValueError):
+                pass
+    kept_root = []
+    for it in pcb_root:
+        if isinstance(it, list) and it and it[0] in ("segment", "via") and not is_item_locked(it):
+            nsub = find_sub(it, "net")
+            nname = ""
+            if nsub and len(nsub) >= 2:
+                try:
+                    nname = id_to_net.get(int(nsub[1]), str(nsub[1]))
+                except (TypeError, ValueError):
+                    nname = str(nsub[1])
+            if nname in inc_target_nets:
+                continue
+        kept_root.append(it)
+    return kept_root, inc_target_nets
+
+
 def _stage_route(
     *,
     spec_path: Path,
@@ -954,6 +1036,7 @@ def _stage_route(
     jar_path: str | None,
     forbid_diff_vias: bool = False,
     power_widening: bool = True,
+    cache_dir: Path | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Stage 3: Hybrid routing (Built-in A* / Corridor / FreeRouting / Auto) + 45-deg polish."""
     routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
@@ -994,14 +1077,22 @@ def _stage_route(
     is_diy_single = fab_mode == "diy-water-wash" or rules.is_single_sided_bcu()
     if eff_strategy in ("astar", "hybrid") or (eff_strategy == "auto" and not check_pcb_connectivity(pcb_root)["all_connected"]):
         is_hybrid = eff_strategy == "hybrid"
+        inc_target_nets: set[str] | None = None
+        if is_existing_pcb and not is_hybrid:
+            pcb_root, inc_target_nets = _prepare_incremental_reroute(
+                pcb_root, pcb_path, cache_dir, routing_cfg, routing_stage
+            )
         astar_report = route_pcb_astar(
             pcb_root, rules, contract=eff_contract, grid_mm=astar_cfg.get("grid_mm"),
             lock_mode="all" if is_hybrid else str(astar_cfg.get("lock_mode") or "none"),
             forbid_diff_vias=eff_forbid_diff_vias, skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
             max_expansions=astar_cfg.get("max_expansions"), allowed_layers=["B.Cu"] if is_diy_single else None,
-            allow_vias=False if is_diy_single else None, critical_only=is_hybrid,
+            allow_vias=False if is_diy_single else None,
+            target_nets=inc_target_nets,
+            critical_only=is_hybrid,
             lock_classes=hybrid_cfg.get("lock_classes") if is_hybrid else None,
             power_widening=power_widening,
+            allow_in2_short_routing=bool(astar_cfg.get("allow_in2_short_routing", False)),
         )
         write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["astar"] = astar_report
@@ -1101,7 +1192,8 @@ def _stage_refill_and_recover(
         if ai_res.get("islands"):
             write_utf8_no_bom(pcb_path, dump_sexp(pcb_root_ai) + "\n")
         routing_stage["auto_island"] = ai_res
-    refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli)
+    refill_timeout = float(((eff_contract.get("routing") or {}).get("zone_refill_timeout_sec")) or 90.0)
+    refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, timeout_sec=refill_timeout)
     if ai_res is not None:
         refill_stage["auto_island"] = ai_res
     astar_res = routing_stage.get("astar")
@@ -1514,6 +1606,7 @@ def _execute_build_stages(
             spec_path=spec_path, pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
             eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=is_existing_pcb, routing_strategy=routing_strategy,
             java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
+            cache_dir=cache_dir,
         )
         save_stage_snapshot(cache_dir, "routing", pcb_path, hashes)
     timings["routing"] = round(time.monotonic() - t_s, 3)
@@ -1817,11 +1910,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="One-command closed-loop KiCad design pipeline (Contract v2 -> Place -> Route -> 4 Iron Laws -> Fab Pack).",
     )
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--spec", "--contract", dest="spec", help="Path to design.json / Hardware Contract")
-    source.add_argument("--audit-only", type=Path, metavar="PCB", help="Audit an existing PCB without modifying it")
+    parser.add_argument("--spec", "--contract", dest="spec", default=None, help="Path to design.json / Hardware Contract")
+    parser.add_argument("--audit-only", type=Path, metavar="PCB", default=None, help="Audit an existing PCB without modifying it")
+    parser.add_argument("--route-only", type=Path, metavar="PCB", default=None, help="Route an existing placed .kicad_pcb (optional --contract)")
+    parser.add_argument("--enable-vip", action="store_true", help="Enable 6L+ BGA via-in-pad fanout in --route-only mode")
     parser.add_argument("--validate-only", action="store_true", help="Validate the design without creating or routing a board")
-    parser.add_argument("--out-dir", help="Output KiCad project & reports directory")
+    parser.add_argument("--out-dir", "--out", dest="out_dir", help="Output KiCad project & reports directory")
     parser.add_argument("--bom", type=Path, help="Optional assembly BOM for --audit-only")
     parser.add_argument("--cpl", type=Path, help="Optional placement CSV for --audit-only")
     parser.add_argument("--rail-currents", type=Path, help="Optional JSON mapping of rail names to amperes for --audit-only")
@@ -1928,9 +2022,62 @@ def _audit_cli(args: argparse.Namespace) -> int:
     return report["exit_code"]
 
 
+def _route_only_cli(args: argparse.Namespace) -> int:
+    if __package__ == "scripts":
+        from ._pipeline.route_only import run_route_only
+    else:
+        from _pipeline.route_only import run_route_only
+    try:
+        report = run_route_only(
+            args.route_only,
+            contract_path=args.spec,
+            out_dir=args.out_dir,
+            enable_vip=bool(args.enable_vip),
+            skip_preview=bool(args.skip_preview),
+            skip_kicad_cli=bool(args.skip_kicad_cli),
+            si_strict=bool(args.si_strict),
+            forbid_diff_vias=bool(args.forbid_diff_vias),
+            power_widening=not bool(args.no_power_widening),
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] Route-only error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        laws = report["iron_laws"]
+        tag = "[PASS]" if report["exit_code"] == 0 else "[FAIL]"
+        print(
+            f"{tag} Route-only status={laws['status']} | out={report['out_dir']} | "
+            f"Unconn(DRC={laws['routed_100_percent']['drc_unconnected_count']}, "
+            f"AST={laws['routed_100_percent']['ast_incomplete_nets']}) | "
+            f"DRC_err={laws['drc_zero_errors']['error_count']} | "
+            f"{report['elapsed_sec']}s"
+        )
+        fixes_file = Path(report["files"]["actionable_fixes"])
+        if fixes_file.is_file():
+            print(fixes_file.read_text(encoding="utf8").rstrip())
+    return int(report["exit_code"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+
+    modes_set = sum(bool(x) for x in (args.audit_only, args.route_only))
+    if modes_set > 1:
+        parser.error("Choose at most one of --audit-only or --route-only")
+    if args.audit_only and args.spec:
+        parser.error("--audit-only cannot be combined with --spec/--contract")
+    if not (args.audit_only or args.route_only or args.spec):
+        parser.error("One of --spec/--contract, --audit-only, or --route-only is required")
+
+    if args.route_only:
+        if args.validate_only:
+            parser.error("--validate-only requires --spec")
+        if args.bom or args.cpl or args.rail_currents:
+            parser.error("--bom, --cpl and --rail-currents require --audit-only")
+        return _route_only_cli(args)
 
     if args.audit_only:
         if args.validate_only:

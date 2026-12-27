@@ -429,6 +429,7 @@ def _extract_copper_zone(item: list, nets: dict[int, str]) -> dict | None:
 
 
 def _collect_footprint(item, nets, footprints):
+    fp_name = str(item[1]) if len(item) >= 2 and not isinstance(item[1], list) else ""
     at_sub = find_sub(item, "at")
     at = parse_xy(at_sub)
     rot = 0.0
@@ -495,6 +496,7 @@ def _collect_footprint(item, nets, footprints):
         if at and pat is not None:
             pads.append(
                 {
+                    "num": str(pad[1]) if len(pad) >= 2 else "",
                     "at": local_to_board_xy(pat[0], pat[1], at[0], at[1], rot),
                     "net": net_name,
                     "type": pad_type,
@@ -508,6 +510,7 @@ def _collect_footprint(item, nets, footprints):
         footprints.append(
             {
                 "ref": ref,
+                "footprint": fp_name,
                 "at": at,
                 "rot": rot,
                 "layer": layer,
@@ -1280,6 +1283,123 @@ def _are_diff_pair_mates(n1: str, n2: str, pair_mates: dict[str, str] | None = N
     return False
 
 
+_CMC_REF_RE = re.compile(r"^(?:L|T|FL|CMC)(?:\d+|_|$)", re.IGNORECASE)
+_CMC_TOKEN_RE = re.compile(
+    r"(?:DLW|ACM|ACT|CMC|COMMON[_-]?MODE|CHOKE|WCM|SRF|B8279|74423|EMI)",
+    re.IGNORECASE,
+)
+
+
+def _extract_cmc_edges(
+    fp: dict,
+    elec_pads: list[dict],
+    pair_mates: dict[str, str] | None,
+    pro_netclasses: dict[str, set[str]] | None,
+    pro_patterns: list[tuple[str, str]] | None,
+) -> list[tuple[str, str, str, str, str]]:
+    """Identify 4-pin common-mode chokes and return two winding-bridge edges."""
+    ref = str(fp.get("ref") or "").strip()
+    if not _CMC_REF_RE.match(ref):
+        return []
+    val = str(fp.get("value") or "").strip()
+    fp_name = str(fp.get("footprint") or "").strip()
+    sig_pads = [
+        p for p in elec_pads
+        if str(p.get("net") or "").strip()
+        and not _is_power_or_gnd_net(str(p.get("net") or "").strip(), pro_netclasses, pro_patterns)
+    ]
+    if len(sig_pads) != 4:
+        return []
+    nets = [str(p["net"]).strip() for p in sig_pads]
+    if len(set(nets)) != 4:
+        return []
+
+    mate_pairs: list[tuple[dict, dict]] = []
+    used: set[int] = set()
+    for i in range(4):
+        if i in used:
+            continue
+        for j in range(i + 1, 4):
+            if j not in used and _are_diff_pair_mates(nets[i], nets[j], pair_mates):
+                mate_pairs.append((sig_pads[i], sig_pads[j]))
+                used.update((i, j))
+                break
+
+    is_cmc_hint = bool(_CMC_TOKEN_RE.search(val) or _CMC_TOKEN_RE.search(fp_name))
+    if not is_cmc_hint and len(mate_pairs) < 2:
+        return []
+
+    # Pair windings using matched P/N polarity when both sides are known diff pairs.
+    if len(mate_pairs) == 2:
+        (a0, a1), (b0, b1) = mate_pairs
+        pa0, pa1 = _diff_base_and_pol(a0["net"]), _diff_base_and_pol(a1["net"])
+        pb0, pb1 = _diff_base_and_pol(b0["net"]), _diff_base_and_pol(b1["net"])
+        if pa0 and pa1 and pb0 and pb1 and pa0[1] != pa1[1] and pb0[1] != pb1[1]:
+            ap, an = (a0, a1) if pa0[1] == "P" else (a1, a0)
+            bp, bn = (b0, b1) if pb0[1] == "P" else (b1, b0)
+            return [
+                (ap["net"], bp["net"], ref, val, "cmc"),
+                (an["net"], bn["net"], ref, val, "cmc"),
+            ]
+        side_a, side_b = (a0, a1), (b0, b1)
+    else:
+        # Split the 4-pad rectangle along its longer axis into two sides (input vs output).
+        xs = [float(p["at"][0]) for p in sig_pads]
+        ys = [float(p["at"][1]) for p in sig_pads]
+        axis = 0 if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else 1
+        ordered = sorted(sig_pads, key=lambda p: (float(p["at"][axis]), float(p["at"][1 - axis])))
+        side_a = (ordered[0], ordered[1])
+        side_b = (ordered[2], ordered[3])
+
+    other = 1 if abs(float(side_a[0]["at"][0]) - float(side_b[0]["at"][0])) >= abs(float(side_a[0]["at"][1]) - float(side_b[0]["at"][1])) else 0
+    sa_ord = sorted(side_a, key=lambda p: float(p["at"][other]))
+    sb_ord = sorted(side_b, key=lambda p: float(p["at"][other]))
+    return [
+        (sa_ord[0]["net"], sb_ord[0]["net"], ref, val, "cmc"),
+        (sa_ord[1]["net"], sb_ord[1]["net"], ref, val, "cmc"),
+    ]
+
+
+def _resolve_chain_skew_limit_mm(
+    base: str,
+    p_chain: list[str],
+    n_chain: list[str],
+    pro_netclasses: dict[str, set[str]] | None,
+    pro_patterns: list[tuple[str, str]] | None,
+) -> float:
+    """Resolve strictest named interface or NetClass skew limit across bridged chains."""
+    chain_nets = list(p_chain) + list(n_chain)
+    named_limits: list[float] = []
+    generic_hit = False
+    for net in chain_nets:
+        for cls in _resolve_net_classes(net, pro_netclasses, pro_patterns):
+            cu = cls.upper()
+            if cu in ("TMDS_DIFF", "LVDS", "USB_DIFF", "CAN_DIFF", "ETH_DIFF"):
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS[cu])
+            elif cu == "DIFF_PAIR":
+                generic_hit = True
+    candidates = [base, *chain_nets]
+    for raw in candidates:
+        up = str(raw).upper()
+        leaf = up.rsplit("/", 1)[-1]
+        for tok in (leaf, up):
+            if "TMDS" in tok:
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS["TMDS_DIFF"])
+            elif "LVDS" in tok:
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS["LVDS"])
+            elif "USB" in tok:
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS["USB_DIFF"])
+            elif "CAN" in tok:
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS["CAN_DIFF"])
+            elif "ETH" in tok or "RGMII" in tok or "MDI" in tok:
+                named_limits.append(DIFF_SKEW_DEFAULT_BY_NETCLASS["ETH_DIFF"])
+    if named_limits:
+        return min(named_limits)
+    if generic_hit:
+        return DIFF_SKEW_DEFAULT_BY_NETCLASS["DIFF_PAIR"]
+    return _resolve_diff_skew_limit_mm(base, {"P": p_chain[0], "N": n_chain[0]}, pro_netclasses, pro_patterns)
+
+
 def _build_series_passive_graph(
     footprints: list[dict] | None,
     pro_netclasses: dict[str, set[str]] | None = None,
@@ -1287,7 +1407,7 @@ def _build_series_passive_graph(
     *,
     pair_mates: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[tuple[str, str, str, str]]], dict[str, int]]:
-    """Build adjacency map of 2-pin C* and 0-ohm R* series couplers and count active pads per net."""
+    """Build adjacency map of 2-pin C*, 0-ohm R*, and 4-pin CMC series couplers."""
     passive_adj: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
     active_pad_counts: dict[str, int] = defaultdict(int)
     for fp in footprints or ():
@@ -1319,6 +1439,14 @@ def _build_series_passive_graph(
                 ):
                     passive_adj[n1].append((n2, ref, val, kind))
                     passive_adj[n2].append((n1, ref, val, kind))
+            continue
+
+        cmc_edges = _extract_cmc_edges(fp, elec_pads, pair_mates, pro_netclasses, pro_patterns)
+        if cmc_edges:
+            for n1, n2, cref, cval, ckind in cmc_edges:
+                if not _are_diff_pair_mates(n1, n2, pair_mates):
+                    passive_adj[n1].append((n2, cref, cval, ckind))
+                    passive_adj[n2].append((n1, cref, cval, ckind))
             continue
 
         if not m_pas:
@@ -1485,8 +1613,8 @@ def analyze_diff_pair_skews(
         else:
             len_p, len_n = raw_p, raw_n
             segs_p, segs_n = segs_p_r, segs_n_r
-        limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_diff_skew_limit_mm(
-            base, sides, pro_netclasses, pro_patterns
+        limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_chain_skew_limit_mm(
+            base, p_chain, n_chain, pro_netclasses, pro_patterns
         )
         skew = abs(len_p - len_n)
         metric = {
