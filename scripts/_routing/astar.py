@@ -10895,7 +10895,7 @@ def _classify_routing_tiers(target_nets, router, rules):
     )
     low_speed_nets.sort(
         key=lambda n: (
-            0 if _is_fcu_b2b(n) else (1 if _is_bga2bga(n) else (2 if _is_bga_local(n) else 3)),
+            0 if _is_fcu_b2b(n) else (1 if _is_bga_local(n) else (2 if _is_bga2bga(n) else 3)),
             round(abs(_dense_bga_y(n) - bga_cy), 2) if _is_bga2bga(n) else 0.0,
             round(_dense_bga_y(n), 2) if _is_bga2bga(n) else 0.0,
             _net_hpwl(router.net_pads[n]),

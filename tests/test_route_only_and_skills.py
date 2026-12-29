@@ -66,8 +66,8 @@ class TestRouteOnlyAndSkills(unittest.TestCase):
     def test_modular_skills_and_plugin_manifest(self) -> None:
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "0.7.3")
-        self.assertEqual(market["plugins"][0]["version"], "0.7.3")
+        self.assertEqual(plugin["version"], "0.7.5")
+        self.assertEqual(market["plugins"][0]["version"], "0.7.5")
         for rel in ("./", "./skills/design", "./skills/audit", "./skills/route"):
             self.assertIn(rel, plugin["skills"])
 

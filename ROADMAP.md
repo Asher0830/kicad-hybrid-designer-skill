@@ -1,7 +1,7 @@
 # KiCad Hybrid Designer Skill — Roadmap
 
 > 專案：`Asher0830/kicad-hybrid-designer-skill`
-> 現況：v0.7.3（2026-12-28）
+> 現況：v0.7.5（2026-12-29）
 > 已完成版本紀錄與基準測試數據請見 [CHANGELOG.md](./CHANGELOG.md) 與 [docs/acceptance.md](./docs/acceptance.md)。
 
 ## 未來三個目標

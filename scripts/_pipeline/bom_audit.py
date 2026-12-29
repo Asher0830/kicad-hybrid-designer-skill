@@ -327,7 +327,7 @@ def check_lcsc_online(
         if not url.startswith("https://"):
             results[raw_id] = {"lcsc": raw_id, "status": "skipped", "online_check_skipped": True, "reason": "non-https url"}
             continue
-        req = urllib.request.Request(url, headers={"User-Agent": "kicad-hybrid-designer/0.7.3", "Accept": "application/json"})
+        req = urllib.request.Request(url, headers={"User-Agent": "kicad-hybrid-designer/0.7.5", "Accept": "application/json"})
         try:
             with open_fn(req, timeout=float(timeout_s)) as resp:  # nosec B310
                 parsed = _parse_lcsc_api_payload(resp.read(), raw_id)

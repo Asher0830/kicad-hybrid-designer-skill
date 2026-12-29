@@ -3,7 +3,7 @@
 [![CI](https://github.com/Asher0830/kicad-hybrid-designer-skill/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Asher0830/kicad-hybrid-designer-skill/actions/workflows/ci.yml)
 [![Python 3.10+](https://badgen.net/badge/Python/3.10%2B%20%28stdlib%20only%29/3776AB)](https://www.python.org/)
 [![KiCad 8 | 9 | 10](https://badgen.net/badge/KiCad/8%20%7C%209%20%7C%2010/314CB0)](https://www.kicad.org/)
-[![Release](https://badgen.net/badge/version/v0.7.3/green)](./CHANGELOG.md)
+[![Release](https://badgen.net/badge/version/v0.7.5/green)](./CHANGELOG.md)
 [![License: MIT](https://badgen.net/badge/License/MIT/blue)](./LICENSE)
 
 [繁體中文版](./README.zh-TW.md) · [Quickstart](#quickstart) · [Demos](#benchmarks) · [How It Works](#how-it-works) · [Advanced](#advanced) · [CLI & CI](#cli) · [Limits](#limits) · [Acceptance](./docs/acceptance.md) · [Changelog](./CHANGELOG.md) · [Roadmap](./ROADMAP.md)
@@ -12,7 +12,7 @@
 >
 > *Start with safe defaults, or lock down every KiCad parameter — backed by pure-Python checks.*
 
-![KiCad Hybrid Designer v0.7.3 — Architecture & Closed-Loop Demo](./docs/images/architecture_demo.gif)
+![KiCad Hybrid Designer v0.7.5 — Architecture & Closed-Loop Demo](./docs/images/architecture_demo.gif)
 
 This tool generates, routes, and checks native **KiCad 8 / 9 / 10** boards (schematic, PCB, clean silkscreen, and ready-to-order JLCPCB or single-sided DIY files). Everything runs on **Python 3.10+ stdlib only** — no `pip install`, no Java required, and no MCP server.
 
@@ -56,7 +56,7 @@ This creates a sample KiCad project and check reports under `./_usb_spi` without
 
 <a id="benchmarks"></a>
 
-## Real Hardware Previews & Benchmarks (`v0.7.3`)
+## Real Hardware Previews & Benchmarks (`v0.7.5`)
 
 KiCad renders (`reports/preview_pcb_*.png`) produced directly from [demo/](./demo/) after passing all 4 Iron Laws:
 
@@ -64,6 +64,11 @@ KiCad renders (`reports/preview_pcb_*.png`) produced directly from [demo/](./dem
 | :---: | :---: | :---: |
 | ![Demo 1 DIY PWM B.Cu](./docs/images/demo1_diy_bottom.png) | ![Demo 2 4L STM32 Logger F.Cu](./docs/images/demo2_4l_logger_top.png) | ![Demo 3 6L Artix-7 FPGA F.Cu](./docs/images/demo3_6l_fpga_top.png) |
 | `80×60 mm`, `21` parts, `0` vias ([spec](./demo/demo1_diy_pwm_driver/design.json)) | `95×70 mm`, `63` parts, USB-C/CAN/RS-485 ([spec](./demo/demo2_stm32_data_logger/design.json)) | `90×70 mm`, `102` parts, `0` handwritten routes ([spec](./demo/demo3_artix7_fpga_carrier/design.json)) |
+
+| Demo 6 · 6L Spartan-7 + Full 16-bit DDR3L (`F.Cu`) | Demo 6 · 6L Spartan-7 + Full 16-bit DDR3L (`B.Cu`) |
+| :---: | :---: |
+| ![Demo 6 6L Spartan-7 DDR3L F.Cu](./docs/images/demo6_boss_6l_ddr3l_top.png) | ![Demo 6 6L Spartan-7 DDR3L B.Cu](./docs/images/demo6_boss_6l_ddr3l_bottom.png) |
+| `115×85 mm`, `94` parts (`98` footprints), `124` nets, `0` handwritten routes ([spec](./demo/demo6_spartan7_ddr3l_devboard/design.json) · [README](./demo/demo6_spartan7_ddr3l_devboard/README.md)) | Dual 0.8 mm BGAs (`XC7S25` + `MT41K256M16LY`), both byte lanes matched `<= 0.25 mm` (`0.1238` / `0.0860 mm`) |
 
 ### Flagship Suite (Live KiCad 10, `--no-cache`, Zero Java / MCP)
 
@@ -73,8 +78,9 @@ KiCad renders (`reports/preview_pcb_*.png`) produced directly from [demo/](./dem
 | [Demo 2](./demo/demo2_stm32_data_logger/design.json) | 4L `jlc-4l-3313` (`95×70 mm`) | `63 / 45` | `48.3 s` | **`0 / 0 / 0 / (0, 0)`** | `4` diff pairs (`skew = 0`), `PI-001 = 0`, `SI-007 = 0` |
 | [Demo 3](./demo/demo3_artix7_fpga_carrier/design.json) | 6L `jlc-6l-3313` (`90×70 mm`) | `102 / 51` | **`50.7 s`** | **`0 / 0 / 0 / (0, 2*)`** | **`-64.3%`** vs `v0.7.1`, `PI-001 = 2` (down from `15`), native VIP + `auto_island` |
 | [Demo 4](./demo/demo4_fpga_ddr3l_carrier/design.json) | 6L VIPPO (`100×75 mm`) | `39 / 54` | **`32.5 s`** | **`0 / 0 / 0 / (0, 0)`** | `DDR3L_BYTE0` `11/11` `0.0846 mm` skew (`<= 0.25 mm`), `PI-001 = 0`, BOM/CPL/Gerber passed |
+| [Demo 6](./demo/demo6_spartan7_ddr3l_devboard/design.json) | 6L VIPPO (`115×85 mm`) | `94 / 124` | **`79.0 s`** | **`0 / 0 / 0 / (0, 0)`** | Dual 0.8 mm BGAs, 16-bit DDR3L (`BYTE0` `0.1238 mm`, `BYTE1` `0.0860 mm`), `0` waivers, `PI-001 = 0`, `SI-007 = 0` ([notes](./demo/demo6_spartan7_ddr3l_devboard/README.md)) |
 
-*\*Demo 3's `2*` are 2 congested `+5V` `F.Cu<->B.Cu` single-via `PI-001` warnings (`0` errors; all 4 Iron Laws pass). Demo 5 ([frontier fixture](./demo/demo5_fpga_sfp_frontier/design.json), `484`-ball + SFP+) exits `1` in preflight reporting out-of-scope limits. Full methodology and scaling data live in [docs/acceptance.md](./docs/acceptance.md).*
+*\*Demo 3's `2*` are 2 congested `+5V` `F.Cu<->B.Cu` single-via `PI-001` warnings (`0` errors; all 4 Iron Laws pass; latest KiCad 10.0.9 re-run reached `PI-001 = 1` in `35.0 s`). Demo 5 ([frontier fixture](./demo/demo5_fpga_sfp_frontier/design.json), `484`-ball + SFP+) exits `1` in preflight reporting out-of-scope limits. Full methodology and scaling data live in [docs/acceptance.md](./docs/acceptance.md).*
 
 <a id="how-it-works"></a>
 
@@ -126,7 +132,7 @@ Illustrative output when checks catch issues (format produced by [actionable_fix
 <details>
 <summary>Static SI / EMC / PI / Manufacturing rule breakdown & post-route helpers</summary>
 
-| Rule ID | Check | What It Catches (`v0.7.3`) |
+| Rule ID | Check | What It Catches (`v0.7.5`) |
 | :--- | :--- | :--- |
 | `SI-001` | Acute / 90° bend | Corners `<= 90°` affecting RF or high-speed impedance |
 | `SI-002` | Diff-pair skew & via | Unmatched `+`/`-` pairs (bridges AC caps, `0 Ω` jumpers, 4-pin CMCs `L*`/`T*`/`FL*`/`CMC*`; inherits strictest named limit, e.g., USB `1.0 mm`) |
@@ -137,7 +143,7 @@ Illustrative output when checks catch issues (format produced by [actionable_fix
 | `PI-001` | Power integrity | Copper necks, under-capacity vias, and DC current density (`branch_load_heuristic` downgrades leaf micro-loads `>= 1 kΩ` / LEDs to `info`; outer power neckdown to `0.20 mm`) |
 | `BOM-001/002` & `CPL-001` | Assembly audit | Offline/online LCSC BOM checks + CPL rotations vs [jlcpcb_rot_table.json](./resources/jlcpcb_rot_table.json) |
 
-`v0.7.3` post-route helpers: collision-free silkscreen Reference label placement ([silkscreen.py](./scripts/_placement/silkscreen.py)), partial sub-span widening of congested inner power trunks (`>= 0.60 mm`), parallel power via clustering matched to actual copper transitions, and courtyard neckdown fallback when a power pad escape is blocked.
+`v0.7.5` post-route helpers: collision-free silkscreen Reference label placement ([silkscreen.py](./scripts/_placement/silkscreen.py)), partial sub-span widening of congested inner power trunks (`>= 0.60 mm`), parallel power via clustering matched to actual copper transitions, and courtyard neckdown fallback when a power pad escape is blocked.
 
 </details>
 
@@ -231,8 +237,9 @@ python ./scripts/sync_eco.py --direction reverse --spec ./_scb/design.json --pcb
 # < 1 s preflight check (VAL-ROUTE-001/002 4L density, VAL-POUR-002, VAL-MECH-002)
 python ./scripts/run_pipeline.py --spec ./demo/demo2_stm32_data_logger/design.json --validate-only
 
-# Demo 4 acceptance run (6L VIPPO FPGA + DDR3L byte-lane tuning)
+# Demo 4 & Demo 6 acceptance runs (6L VIPPO FPGA + DDR3L byte-lane tuning)
 python ./demo/run_acceptance.py demo4
+python ./demo/run_acceptance.py demo6
 ```
 
 - **Supported stackup modes (`--mode`)**: `diy-water-wash` (single-sided `B.Cu` + 1:1 mirrored etch PDF), `jlcpcb-2l`, `jlcpcb-4l-highspeed`, `jlcpcb-6l-highspeed` (VIPPO + `auto_island`), `power-motor-emc`.
@@ -264,7 +271,7 @@ python ./demo/run_acceptance.py demo4
 
 ## Testing, CI, Contributing & License
 
-- **Test suite**: **`475` tests** via `python -m unittest discover -s tests -p "test_*.py" -v` (`1` skipped without `FREEROUTING_JAR`). `scripts/**/*.py` enforces `AST <= 120` lines per function.
+- **Test suite**: **`502` tests** via `python -m unittest discover -s tests -p "test_*.py" -v` (`1` skipped without `FREEROUTING_JAR`). `scripts/**/*.py` enforces `AST <= 120` lines per function.
 - **CI matrix**: Ubuntu / macOS / Windows (`Python 3.10–3.13`), Bandit and CodeQL scans, and live **KiCad `8.0` / `9.0` / `10.0`** end-to-end and board acceptance runs.
 - **Contributing & sign-off**: This is my first public open-source hardware release — bug reports, Issues, and PRs are welcome. Automated gates do not replace human engineering sign-off before mass production ([docs/acceptance.md](./docs/acceptance.md)).
 - **License & credits**: Code ([MIT](./LICENSE)) · Rules & references ([CC-BY-SA-4.0](https://creativecommons.org/licenses/by-sa/4.0/)). Built with **Antigravity / Gemini**, inspired by **KiCad**, **FreeRouting**, and **JLCPCB**.

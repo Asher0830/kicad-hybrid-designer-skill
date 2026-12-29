@@ -3,7 +3,7 @@
 [![CI](https://github.com/Asher0830/kicad-hybrid-designer-skill/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Asher0830/kicad-hybrid-designer-skill/actions/workflows/ci.yml)
 [![Python 3.10+](https://badgen.net/badge/Python/3.10%2B%20%28stdlib%20only%29/3776AB)](https://www.python.org/)
 [![KiCad 8 | 9 | 10](https://badgen.net/badge/KiCad/8%20%7C%209%20%7C%2010/314CB0)](https://www.kicad.org/)
-[![Release](https://badgen.net/badge/version/v0.7.3/green)](./CHANGELOG.md)
+[![Release](https://badgen.net/badge/version/v0.7.5/green)](./CHANGELOG.md)
 [![License: MIT](https://badgen.net/badge/License/MIT/blue)](./LICENSE)
 
 [English README](./README.md) · [快速上手](#quickstart) · [實板範例](#benchmarks) · [內部原理](#how-it-works) · [進階控制](#advanced) · [CLI 與 CI](#cli) · [適用邊界](#limits) · [驗收基準](./docs/acceptance.md) · [版本紀錄](./CHANGELOG.md) · [開發路線圖](./ROADMAP.md)
@@ -12,7 +12,7 @@
 >
 > *不懂細節走預設就能出板，想自己掌舵也能控到每一條線寬與規則。*
 
-![KiCad Hybrid Designer v0.7.3 — 系統架構與閉環資料流動畫](./docs/images/architecture_demo.gif)
+![KiCad Hybrid Designer v0.7.5 — 系統架構與閉環資料流動畫](./docs/images/architecture_demo.gif)
 
 這個工具用來產生、佈線與檢查原生的 **KiCad 8 / 9 / 10** 板子（原理圖、PCB、整理過的絲印，以及可直接下單的 JLCPCB 或單面 DIY 檔案）。全程只用 **Python 3.10+ 標準函式庫** — 不用 `pip install`，不用裝 Java，也不用架 MCP server。
 
@@ -56,7 +56,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 
 <a id="benchmarks"></a>
 
-## 實板預覽與實測基準（`v0.7.3`）
+## 實板預覽與實測基準（`v0.7.5`）
 
 以下皆為 [demo/](./demo/) 通過 4 大鐵律後由 KiCad 渲染的成品圖（`reports/preview_pcb_*.png`）：
 
@@ -64,6 +64,11 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 | :---: | :---: | :---: |
 | ![Demo 1 DIY PWM B.Cu](./docs/images/demo1_diy_bottom.png) | ![Demo 2 4L STM32 Logger F.Cu](./docs/images/demo2_4l_logger_top.png) | ![Demo 3 6L Artix-7 FPGA F.Cu](./docs/images/demo3_6l_fpga_top.png) |
 | `80×60 mm`、`21` 元件、`0` 過孔（[規格](./demo/demo1_diy_pwm_driver/design.json)） | `95×70 mm`、`63` 元件、USB-C/CAN/RS-485（[規格](./demo/demo2_stm32_data_logger/design.json)） | `90×70 mm`、`102` 元件、`0` 手寫路徑（[規格](./demo/demo3_artix7_fpga_carrier/design.json)） |
+
+| Demo 6 · 6 層 Spartan-7 + 完整 16-bit DDR3L（`F.Cu`） | Demo 6 · 6 層 Spartan-7 + 完整 16-bit DDR3L（`B.Cu`） |
+| :---: | :---: |
+| ![Demo 6 6L Spartan-7 DDR3L F.Cu](./docs/images/demo6_boss_6l_ddr3l_top.png) | ![Demo 6 6L Spartan-7 DDR3L B.Cu](./docs/images/demo6_boss_6l_ddr3l_bottom.png) |
+| `115×85 mm`、`94` 元件（`98` 封裝）、`124` 網路、`0` 手寫路徑（[規格](./demo/demo6_spartan7_ddr3l_devboard/design.json) · [說明](./demo/demo6_spartan7_ddr3l_devboard/README.md)） | 雙 0.8 mm BGA（`XC7S25` + `MT41K256M16LY`）、雙 byte lane 等長 `<= 0.25 mm`（`0.1238` / `0.0860 mm`） |
 
 ### 旗艦範例實測（KiCad 10 實機、`--no-cache`、零 Java / MCP）
 
@@ -73,8 +78,9 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 | [Demo 2](./demo/demo2_stm32_data_logger/design.json) | 4L `jlc-4l-3313`（`95×70 mm`） | `63 / 45` | `48.3 s` | **`0 / 0 / 0 / (0, 0)`** | `4` 組差動對（`skew = 0`）、`PI-001 = 0`、`SI-007 = 0` |
 | [Demo 3](./demo/demo3_artix7_fpga_carrier/design.json) | 6L `jlc-6l-3313`（`90×70 mm`） | `102 / 51` | **`50.7 s`** | **`0 / 0 / 0 / (0, 2*)`** | 較 `v0.7.1` 快 `64.3%`、`PI-001 = 2`（自 `15` 下降）、原生 VIP + `auto_island` |
 | [Demo 4](./demo/demo4_fpga_ddr3l_carrier/design.json) | 6L VIPPO（`100×75 mm`） | `39 / 54` | **`32.5 s`** | **`0 / 0 / 0 / (0, 0)`** | `DDR3L_BYTE0` `11/11` 等長至 `0.0846 mm`（`<= 0.25 mm`）、`PI-001 = 0`、BOM/CPL/Gerber 全過 |
+| [Demo 6](./demo/demo6_spartan7_ddr3l_devboard/design.json) | 6L VIPPO（`115×85 mm`） | `94 / 124` | **`79.0 s`** | **`0 / 0 / 0 / (0, 0)`** | 雙 0.8 mm BGA、完整 16-bit DDR3L（`BYTE0` `0.1238 mm`、`BYTE1` `0.0860 mm`）、零豁免、`PI-001 = 0`、`SI-007 = 0`（[說明](./demo/demo6_spartan7_ddr3l_devboard/README.md)） |
 
-*\*Demo 3 的 `2*` 是兩處擁擠的 `+5V` `F.Cu<->B.Cu` 單孔 `PI-001` warning（`0` error，4 大鐵律仍全過）。Demo 5（[邊界測試檔](./demo/demo5_fpga_sfp_frontier/design.json)，`484`-ball + SFP+）會在前置檢查安全退出 `1` 並回報超出範圍。完整測試方法與數據見 [docs/acceptance.md](./docs/acceptance.md)。*
+*\*Demo 3 的 `2*` 是兩處擁擠的 `+5V` `F.Cu<->B.Cu` 單孔 `PI-001` warning（`0` error，4 大鐵律仍全過；最新 KiCad 10.0.9 回歸實跑降至 `PI-001 = 1`、耗時 `35.0 s`）。Demo 5（[邊界測試檔](./demo/demo5_fpga_sfp_frontier/design.json)，`484`-ball + SFP+）會在前置檢查安全退出 `1` 並回報超出範圍。完整測試方法與數據見 [docs/acceptance.md](./docs/acceptance.md)。*
 
 <a id="how-it-works"></a>
 
@@ -126,7 +132,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 <details>
 <summary>靜態 SI / EMC / PI / 製造稽核規則明細與佈線後處理</summary>
 
-| 規則 ID | 檢查項目 | 攔截重點（`v0.7.3`） |
+| 規則 ID | 檢查項目 | 攔截重點（`v0.7.5`） |
 | :--- | :--- | :--- |
 | `SI-001` | 銳角／90° 轉角 | 夾角 `<= 90°`、影響高頻阻抗連續性的轉折 |
 | `SI-002` | 差動對偏斜／過孔 | `+`/`-` 線長偏斜（可跨 AC 耦合電容、`0 Ω` 跳線與 4 腳 CMC `L*`/`T*`/`FL*`/`CMC*` 計算；繼承具名介面最嚴上限如 USB `1.0 mm`） |
@@ -137,7 +143,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 | `PI-001` | 電源完整性 | 銅線頸縮、單孔載流與電流密度（`branch_load_heuristic` 將 `>= 1 kΩ` 上拉／LED 微負載降為 `info`；外層細間距電源頸縮下修至 `0.20 mm`） |
 | `BOM-001/002` & `CPL-001` | 組裝資料稽核 | 離線／線上 LCSC BOM 檢核 + CPL 旋轉方向對照 [jlcpcb_rot_table.json](./resources/jlcpcb_rot_table.json) |
 
-`v0.7.3` 內建佈線後處理：無碰撞絲印 Reference 標號重排（[silkscreen.py](./scripts/_placement/silkscreen.py)）、壅塞內層電源主幹的局部區段加寬（`>= 0.60 mm`）、依實際銅箔連通關係分群的並聯電源過孔，以及電源焊盤逃逸受阻時的 courtyard neckdown 回退。
+`v0.7.5` 內建佈線後處理：無碰撞絲印 Reference 標號重排（[silkscreen.py](./scripts/_placement/silkscreen.py)）、壅塞內層電源主幹的局部區段加寬（`>= 0.60 mm`）、依實際銅箔連通關係分群的並聯電源過孔，以及電源焊盤逃逸受阻時的 courtyard neckdown 回退。
 
 </details>
 
@@ -231,8 +237,9 @@ python ./scripts/sync_eco.py --direction reverse --spec ./_scb/design.json --pcb
 # < 1 秒前置檢查（VAL-ROUTE-001/002 四層高密度預警、VAL-POUR-002、VAL-MECH-002）
 python ./scripts/run_pipeline.py --spec ./demo/demo2_stm32_data_logger/design.json --validate-only
 
-# Demo 4 驗收實跑（6 層 VIPPO FPGA + DDR3L byte-lane 等長基準）
+# Demo 4 與 Demo 6 驗收實跑（6 層 VIPPO FPGA + DDR3L byte-lane 等長基準）
 python ./demo/run_acceptance.py demo4
+python ./demo/run_acceptance.py demo6
 ```
 
 - **支援層別（`--mode`）**：`diy-water-wash`（單面 `B.Cu` + 1:1 鏡像蝕刻 PDF）、`jlcpcb-2l`、`jlcpcb-4l-highspeed`、`jlcpcb-6l-highspeed`（VIPPO + `auto_island`）、`power-motor-emc`。
@@ -264,7 +271,7 @@ python ./demo/run_acceptance.py demo4
 
 ## 測試、CI、參與貢獻與授權
 
-- **測試套件**：**`475` 項測試**，指令 `python -m unittest discover -s tests -p "test_*.py" -v`（未設定 `FREEROUTING_JAR` 時略過 `1` 項）；`scripts/**/*.py` 強制維持單一函式 `AST <= 120` 行。
+- **測試套件**：**`502` 項測試**，指令 `python -m unittest discover -s tests -p "test_*.py" -v`（未設定 `FREEROUTING_JAR` 時略過 `1` 項）；`scripts/**/*.py` 強制維持單一函式 `AST <= 120` 行。
 - **CI 矩陣**：Ubuntu / macOS / Windows（`Python 3.10–3.13`）、Bandit 與 CodeQL 掃描，以及官方 **KiCad `8.0` / `9.0` / `10.0`** 端到端與板卡驗收測試。
 - **參與與免責**：這是我第一次公開發布開源硬體專案，歡迎開 Issue、回報 Bug 或發 PR（請各位大佬鞭小力點 🙏）。通過腳本閘門不代表板子能直接量產，量產前仍請由工程師覆核（[docs/acceptance.md](./docs/acceptance.md)）。
 - **授權與致謝**：程式碼（[MIT](./LICENSE)）· 規則與參考文件（[CC-BY-SA-4.0](https://creativecommons.org/licenses/by-sa/4.0/)）。由 **Antigravity / Gemini** 協助開發，致敬 **KiCad**、**FreeRouting** 與 **JLCPCB**。

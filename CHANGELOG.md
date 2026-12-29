@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-29
+
+### Added & Changed
+- **Boss Demo 6 (`demo/demo6_spartan7_ddr3l_devboard/`)**:
+  - Added a 6-layer `115 × 85 mm` (`jlcpcb-6l-highspeed` / `jlc-6l-3313`) Spartan-7 `XC7S25-1CSGA225C` + `MT41K256M16LY-107:N` dual 0.8 mm BGA devboard (`94` components / `98` footprints with 4 M3 mounting holes, `124` nets, `0` handwritten routes, `0` waivers).
+  - Full 16-bit DDR3L interface (49 signals plus `DDR_ZQ`, `DDR_VREFCA`, `DDR_VREFDQ`) with both `DDR3L_BYTE0` (`0.1238 mm`, `48.4586`–`48.5824 mm`) and `DDR3L_BYTE1` (`0.0860 mm`, `48.9277`–`49.0137 mm`) length-matched `<= 0.25 mm`, HDMI-A TX + AC coupling caps (`C10`–`C17`), USB-C + `USBLC6-2SC6` + `ACM2012` CMC + `CP2102N` QFN-24, 4-rail `TLV62569` buck tree + `In3.Cu` `auto_island` (`+1V0`, `+1V35` over `+3V3` background), `W25Q64` QSPI flash, `100 MHz` oscillator, JTAG, and RGMII header.
+  - Live KiCad 10.0.9 acceptance (`--no-cache`): single-page `PASS` in `79.038 s` (`1,872` segs, `377` vias, `0` rip-up rounds) and 4-sheet multi-page `PASS` in `74.448 s`, with `ERC=0/0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI=(0, 0, info=0, waived=0)`, `PI-001=0`, `SI-007=0`, `BOM-001` (`87/94` valid LCSC, `0` err/`0` warn), `CPL-001` (`0` err/`0` warn), and `gerber_validation` (`411` drill hits, `min_diam_mm=0.15`, `oob=0`, `duplicates=0`).
+- **Dual-BGA Routing, DDR3L Tuning & Power/Silkscreen Refinements**:
+  - `scripts/_routing/bga_fanout.py`: inner-ring-first sorting, tightened diff-edge proximity guard (`1.15 * pitch`), and partner-BGA-only `F.Cu` preference on `ring_idx == 1` VIP balls so local passives (`DDR_ZQ`/`DDR_VREFCA`) escape cleanly via inner layers.
+  - `scripts/_routing/astar.py`: tier priority `F.Cu B2B -> bga_local -> b2b -> other`, length-group channel spacing penalty with `turn_pen_45 <= 0.05`, split/widened unobstructed inner power trunk sub-spans, parallel power via clustering, and courtyard neckdown fallback.
+  - `scripts/_routing/ddr_tuning.py`: skip unconnected multi-island nets (`_connected_group_lengths`), `orig_seg` 3W clearance guard, and tighter target tolerances (`0.50 * tol` / `0.60 * tol`).
+  - `scripts/calc_impedance.py`: 6-layer `LOGIC` track width set to `0.15 mm`.
+  - `scripts/_placement/silkscreen.py` & `scripts/_pipeline/actionable_fixes.py`: collision-free Reference label placement and root-cause-first diagnostics with hotspot pin counts and 4L-to-6L guidance.
+- **Acceptance, Docs & Tests**:
+  - Wired `demo6` / `demo6-multipage` and `demo6_acceptance_issues` into `demo/run_acceptance.py`, added `tests/test_demo6_boss.py` and `demo/demo6_spartan7_ddr3l_devboard/README.md`, and restructured `README.md` / `README.zh-TW.md` with default-to-advanced flow and Demo 6 renders (`docs/images/demo6_boss_6l_ddr3l_{top,bottom}.png`).
+  - Non-regression under KiCad 10.0.9: `demo4` `PASS` (`25.837 s`, `DDR3L_BYTE0` `0.0702 mm`, `PI-001=0`, `SI-007=0`); `demo3` `PASS` (`35.015 s`, `PI-001=1`, `SI-007=0`).
+  - Full regression suite: `502` tests (`501` passed, `1` skipped [`FREEROUTING_JAR`], `0` failed, `0` errors; `compileall` exit `0`, `AST > 120: 0 []`).
+
 ## [0.7.3] - 2026-12-27
 
 ### Added & Changed

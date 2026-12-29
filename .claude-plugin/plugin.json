@@ -1,6 +1,6 @@
 {
   "name": "kicad-hybrid-designer",
-  "version": "0.7.3",
+  "version": "0.7.5",
   "description": "Zero-dependency Pure Python (stdlib only) closed-loop PCB engineering engine and Agent Skill for KiCad 8/9/10 — hard automated ERC/DRC/SI/EMC/PI gates, BOM/CPL audits, native A*/BGA routing, and JLCPCB/DIY fab packs.",
   "license": "MIT",
   "repository": "https://github.com/Asher0830/kicad-hybrid-designer-skill",

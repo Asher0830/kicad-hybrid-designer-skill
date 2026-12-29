@@ -668,6 +668,7 @@ class TestBgaFanout(unittest.TestCase):
             router.bga_escape_anchors["INNER_NET"] = [("In2.Cu", 144.0, 95.5), ("In2.Cu", 120.0, 95.5)]
             router.bga_escape_anchors["OUTER_BOT"] = [("In2.Cu", 144.0, 99.0), ("In2.Cu", 120.0, 99.0)]
             router.bga_escape_anchors["FCU_B2B"] = [("F.Cu", 145.0, 99.5), ("F.Cu", 118.0, 99.5)]
+            router.bga_escape_anchors["BGA_LOCAL"] = [("In2.Cu", 118.0, 99.0)]
             router.net_pads["INNER_NET"] = [
                 {"x": 144.0, "y": 95.5, "layers": ["In2.Cu"]},
                 {"x": 120.0, "y": 95.5, "layers": ["In2.Cu"]},
@@ -680,6 +681,10 @@ class TestBgaFanout(unittest.TestCase):
                 {"x": 145.0, "y": 99.5, "layers": ["F.Cu"]},
                 {"x": 118.0, "y": 99.5, "layers": ["F.Cu"]},
             ]
+            router.net_pads["BGA_LOCAL"] = [
+                {"x": 118.0, "y": 99.0, "layers": ["In2.Cu"]},
+                {"x": 124.0, "y": 105.0, "layers": ["F.Cu"]},
+            ]
             router.contract = {"length_groups": [{"name": "G", "reference_net": "DDR_DQ7", "members": ["DDR_DQ6"]}]}
             # DQ7 has higher U1 y (96.8 > 96.4) even though DQ6 has higher U2 y (98.8 > 98.0) -> DQ7 first!
             router.bga_escape_anchors["DDR_DQ7"] = [("In2.Cu", 144.6, 96.8), ("In2.Cu", 118.6, 98.0)]
@@ -687,9 +692,9 @@ class TestBgaFanout(unittest.TestCase):
             router.net_pads["DDR_DQ7"] = [{"x": 144.6, "y": 96.8}, {"x": 118.6, "y": 98.0}]
             router.net_pads["DDR_DQ6"] = [{"x": 144.2, "y": 96.4}, {"x": 118.6, "y": 98.8}]
             _, spi, low_speed, _, _, _, _ = _classify_routing_tiers(
-                ["INNER_NET", "OUTER_BOT", "FCU_B2B", "DDR_DQ6", "DDR_DQ7"], router, router.rules
+                ["INNER_NET", "OUTER_BOT", "FCU_B2B", "BGA_LOCAL", "DDR_DQ6", "DDR_DQ7"], router, router.rules
             )
-            self.assertEqual(low_speed, ["FCU_B2B", "INNER_NET", "OUTER_BOT"])
+            self.assertEqual(low_speed, ["FCU_B2B", "BGA_LOCAL", "INNER_NET", "OUTER_BOT"])
             self.assertEqual(spi, ["DDR_DQ7", "DDR_DQ6"])
 
     def test_ring1_prefers_partner_pad_layer(self) -> None:
@@ -731,7 +736,8 @@ class TestBgaFanout(unittest.TestCase):
             ):
                 bga_fanout._fanout_single_bga_signals(router, pkg, True, stats, ["In2.Cu", "B.Cu"], set(), [])
             self.assertEqual(seen["SIG_MATCH"][0], "F.Cu")
-            self.assertEqual(seen["SIG_LOCAL"][0], "F.Cu")
+            self.assertEqual(seen["SIG_LOCAL"][-1], "F.Cu")
+            self.assertNotEqual(seen["SIG_LOCAL"][0], "F.Cu")
             self.assertEqual(seen["SIG_FB"][-1], "F.Cu")
             self.assertNotEqual(seen["SIG_FB"][0], "F.Cu")
 

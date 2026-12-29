@@ -150,6 +150,16 @@ The paired `demo/compare_acceptance.py` run against `v0.7.1` (`142.156 s`) measu
   - `tests/test_v073_density_and_speed.py` (7.3B: `VAL-ROUTE-002`, `allow_in2_short_routing` `<= 8 mm` non-GND escape, `ZONE_FILLER` timeout guard, targeted incremental reroute).
   - `tests/test_route_only_and_skills.py` (7.3C: `--route-only` non-destructive routing + `skills/{design,audit,route}/SKILL.md` line limits and `.claude-plugin/` v0.7.3 manifests).
 
+## v0.7.5 acceptance measurements
+
+- **Boss Demo 6 (`demo/demo6_spartan7_ddr3l_devboard/design.json`, Ubuntu 24.04 / Python 3.12 / KiCad 10.0.9, `--no-cache`)**:
+  - **Single-page (`demo/run_acceptance.py demo6`)**: `PASS` in **`79.038 s`** (`routing: 57.972 s`, `verification: 8.997 s`, `zone_refill: 6.571 s`, `export: 4.836 s`, `preview: 0.0 s`, `0` PathFinder rip-up rounds; `1,872` segs, `377` vias, `94` components / `98` footprints, `124` nets, `0` handwritten routes). All 4 Iron Laws passed with zero waivers (`ERC=0/0`, `Unconn(DRC=0, AST=0)`, `DRC=0`, `SI(err=0, warn=0, info=0, waived=0)`, `SI-007=0`, `PI-001=0`).
+  - **Dual DDR3L byte-lane tuning**: `DDR3L_BYTE0` **11/11** matched to **`0.1238 mm`** (`48.4586`–`48.5824 mm`, `within_limit=true`); `DDR3L_BYTE1` **11/11** matched to **`0.0860 mm`** (`48.9277`–`49.0137 mm`, `within_limit=true`), both `<= 0.25 mm`.
+  - **Auto-island & fab pack**: `In3.Cu` generated `2` islands (`+1V0`, `+1V35`, max `30` vertices, `0` `VAL-POUR-002` errors). `BOM-001` passed (`87/94` valid LCSC, `0` err/`0` warn), `CPL-001` passed (`0` err/`0` warn, `cpl_orientation_check.svg` generated), and `gerber_validation` passed (`411` drill hits, `min_diam_mm=0.15`, `oob=0`, `duplicates=0`).
+  - **Multi-page (`demo6-multipage`, `--sch-multipage --skip-preview`)**: `PASS` in **`74.448 s`** across `4` hierarchical `.kicad_sch` sheets (`routing: 54.436 s`, `verification: 9.060 s`, `zone_refill: 6.568 s`), `ERC=0/0`, `DRC=0`, `Unconn=0`, `SI=(0, 0, info=0, waived=0)`, `PI-001=0`, `SI-007=0`, `DDR3L_BYTE0` `0.1238 mm`, `DDR3L_BYTE1` `0.0860 mm`, Gerber `passed=true`.
+  - **Non-regression (KiCad 10.0.9, `demo/run_acceptance.py`)**: `demo4` `PASS` in **`25.837 s`** (`routing: 10.526 s`, `zone_refill: 7.378 s`, `verification: 3.871 s`; `583` segs, `189` vias, `SI=(0, 0, info=0, waived=0)`, `PI-001=0`, `SI-007=0`, `DDR3L_BYTE0` **`0.0702 mm`**, `44.8924`–`44.9626 mm`, `219` drill hits); `demo3` `PASS` in **`35.015 s`** (`zone_refill: 14.370 s`, `routing: 9.142 s`, `verification: 6.339 s`; `847` segs, `297` vias, **`PI-001=1`** down from `2`, `SI-007=0`, `317` drill hits).
+  - **Full regression suite (Ubuntu 24.04 / Python 3.12 / KiCad 10.0.9)**: `python3 -m unittest discover -s tests -p "test_*.py"` -> **`Ran 502 tests in 184.249s` — `501` passed, `1` skipped (`FREEROUTING_JAR` not set), `0` failed, `0` errors** (`compileall` exit `0`, `OVER_120: 0 []`).
+
 ## 4. Honest Failure Modes & `--lock` / Manual Intervention Cases
 
 Automated scripts cannot solve every physical layout constraint silently. Below are **3 real failure modes** where `--lock` or manual intervention is required:

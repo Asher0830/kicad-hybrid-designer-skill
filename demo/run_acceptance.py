@@ -6,7 +6,9 @@ import subprocess
 import sys
 
 DEMO3 = "demo/demo3_artix7_fpga_carrier/design.json"
+DEMO6 = "demo/demo6_spartan7_ddr3l_devboard/design.json"
 DEMO4_BYTE_NETS = {"DDR_DQS0_P", "DDR_DQS0_N", "DDR_DM0"} | {f"DDR_DQ{i}" for i in range(8)}
+DEMO6_BYTE1_NETS = {"DDR_DQS1_P", "DDR_DQS1_N", "DDR_DM1"} | {f"DDR_DQ{i}" for i in range(8, 16)}
 CASES = {
     "demo1": ("demo/demo1_diy_pwm_driver/design.json", []),
     "demo2": ("demo/demo2_stm32_data_logger/design.json", []),
@@ -14,6 +16,8 @@ CASES = {
     "demo3": (DEMO3, []),
     "demo3-multipage": (DEMO3, ["--sch-multipage", "--skip-preview"]),
     "demo4": ("demo/demo4_fpga_ddr3l_carrier/design.json", []),
+    "demo6": (DEMO6, []),
+    "demo6-multipage": (DEMO6, ["--sch-multipage", "--skip-preview"]),
 }
 
 
@@ -38,6 +42,45 @@ def demo4_acceptance_issues(si_report: dict, pack: dict) -> list[str]:
         skew = group.get("skew_mm")
         if not group.get("within_limit") or not isinstance(skew, (int, float)) or not 0 <= skew <= 0.25:
             issues.append(f"{group.get('name', 'DDR3L')} skew is {skew} mm (maximum 0.25 mm)")
+    bom = (pack.get("bom_audit") or {}).get("summary") or {}
+    if bom.get("error_count") != 0 or bom.get("warning_count") != 0:
+        issues.append("BOM audit is missing or reports an error or warning")
+    cpl = pack.get("cpl_audit") or {}
+    findings = cpl.get("findings")
+    orientation = pack.get("cpl_orientation_svg")
+    if (not orientation or not Path(orientation).is_file() or not isinstance(findings, list)
+            or any(f.get("severity") in ("warning", "error") for f in findings)):
+        issues.append("CPL audit or SVG is missing, or orientation checks flagged an error or warning")
+    return issues
+
+
+def demo6_acceptance_issues(si_report: dict, pack: dict) -> list[str]:
+    """Check the stricter zero-warning dual-byte-lane limits for Demo 6."""
+    issues: list[str] = []
+    summary = si_report.get("summary") or {}
+    for key, label in (
+        ("split_plane_crossings", "SI-007 crossings"),
+        ("power_copper_necking", "PI-001 findings"),
+        ("error_count", "SI/EMC errors"),
+        ("warning_count", "SI/EMC warnings"),
+        ("waived_count", "SI/EMC waivers"),
+    ):
+        if summary.get(key) != 0:
+            issues.append(f"Expected zero {label}, got {summary.get(key)}")
+    groups = (si_report.get("length_groups") or {}).get("groups") or []
+    by_name = {g.get("name"): g for g in groups if isinstance(g, dict)}
+    for gname, expected_nets in (("DDR3L_BYTE0", DEMO4_BYTE_NETS), ("DDR3L_BYTE1", DEMO6_BYTE1_NETS)):
+        group = by_name.get(gname) or {}
+        lengths = group.get("lengths_mm") or {}
+        if not expected_nets <= lengths.keys() or any(
+            not isinstance(length, (int, float)) or not math.isfinite(length) or length <= 0
+            for length in lengths.values()
+        ):
+            issues.append(f"{gname} measurements are missing or incomplete")
+            continue
+        skew = group.get("skew_mm")
+        if group.get("within_limit") is not True or not isinstance(skew, (int, float)) or not 0 <= skew <= 0.25:
+            issues.append(f"{gname} skew is {skew} mm (maximum 0.25 mm)")
     bom = (pack.get("bom_audit") or {}).get("summary") or {}
     if bom.get("error_count") != 0 or bom.get("warning_count") != 0:
         issues.append("BOM audit is missing or reports an error or warning")
@@ -89,9 +132,10 @@ def main(name):
     export = d.get("exports") or {}
     print("Slowest stages", sorted(d["stage_timings_s"].items(), key=lambda row: -row[1])[:3])
     direct_ok = check_direct_audit(name, d, out)
-    if name == "demo4":
+    if name in {"demo4", "demo6", "demo6-multipage"}:
         pack = export.get("fab_pack") or {}
-        issues = demo4_acceptance_issues(d.get("diagnostics", {}).get("si_emc") or {}, pack)
+        checker = demo4_acceptance_issues if name == "demo4" else demo6_acceptance_issues
+        issues = checker(d.get("diagnostics", {}).get("si_emc") or {}, pack)
         if issues:
             for issue in issues:
                 print(f"[FAIL] {issue}")

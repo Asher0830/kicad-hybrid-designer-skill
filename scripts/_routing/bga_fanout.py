@@ -960,16 +960,8 @@ def _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edg
         w_esc = min(w_sig, 0.12) if defer_stubs else w_sig
         try_layers = list(ordered_esc_layers)
         if ball["ring_idx"] == 1 and pad_layer not in try_layers:
-            net_n = ball["net"]
-            p_ancs = router.bga_escape_anchors.get(net_n) or ()
-            peer_pads = [p for p in (router.net_pads.get(net_n) or ()) if p.get("ref") != ref]
-            local_smd = (not p_ancs) and bool(peer_pads) and all(
-                p.get("ptype") == "smd"
-                and pad_layer in (p.get("layers") or ())
-                and (router.fp_info.get(str(p.get("ref") or "")) or {}).get("pad_count", 0) < 16
-                for p in peer_pads
-            )
-            if local_smd or any(ly == pad_layer for ly, _, _ in p_ancs):
+            p_ancs = router.bga_escape_anchors.get(ball["net"]) or ()
+            if any(ly == pad_layer for ly, _, _ in p_ancs):
                 try_layers.insert(0, pad_layer)
             else:
                 try_layers.append(pad_layer)
