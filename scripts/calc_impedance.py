@@ -1074,12 +1074,12 @@ def _resolve_fab_defaults(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fab_netclass_settings(is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr):
+def _fab_netclass_settings(is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr, *, is_6l_hs: bool = False):
     # Lock .kicad_pro NetClass baseline clearance to the fab floor so KiCad 10
     # max(DRU, PRO) never overrides fine-pitch (priority 10) fanout exceptions in .kicad_dru.
     netclass_settings: dict[str, dict[str, float]] = {
         "DEFAULT": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
-        "LOGIC": {"track_width": 0.8 if is_diy else 0.2, "clearance": base_clearance},
+        "LOGIC": {"track_width": 0.8 if is_diy else (0.15 if is_6l_hs else 0.2), "clearance": base_clearance},
         "POWER": {
             "track_width": round(max(pwr["external_width_mm"], 1.8 if is_diy else 0.35), 4),
             "clearance": base_clearance,
@@ -1183,7 +1183,10 @@ def compute_fab_rules(contract: dict[str, Any]) -> dict[str, Any]:
     can_dp = {**can_dp_raw, "width_mm": can_w}
     pwr = summary["ipc2221_power"]
 
-    netclass_settings = _fab_netclass_settings(is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr)
+    netclass_settings = _fab_netclass_settings(
+        is_diy, base_clearance, se, dp, eth_dp, can_dp, pwr,
+        is_6l_hs=(fab_mode == "jlcpcb-6l-highspeed"),
+    )
 
     netclasses_map = contract.get("netclasses") or {}
     include_usb_eth = bool("USB_DIFF" in netclasses_map or "ETH_DIFF" in netclasses_map)

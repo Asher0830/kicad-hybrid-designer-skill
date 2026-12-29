@@ -87,6 +87,7 @@ def _passes_3w_foreign_clearance(
     meander_pts: list[tuple[float, float]],
     hw: float,
     clearance_3w_factor: float,
+    orig_seg: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> bool:
     """Enforce `>= clearance_3w_factor * width` edge-to-edge clearance against foreign traces on `layer`."""
     if clearance_3w_factor <= 0.0:
@@ -107,9 +108,28 @@ def _passes_3w_foreign_clearance(
         if sn == net:
             continue
         need_c2c = hw + shw + clearance_3w_factor * width
-        for a, b in segs:
-            if segment_to_segment_dist(a, b, (sx1, sy1), (sx2, sy2)) < need_c2c - 1e-6:
-                return False
+        f0, f1 = (sx1, sy1), (sx2, sy2)
+        orig_d = (
+            segment_to_segment_dist(orig_seg[0], orig_seg[1], f0, f1)
+            if orig_seg is not None
+            else need_c2c
+        )
+        if orig_d >= need_c2c - 1e-6:
+            for a, b in segs:
+                if segment_to_segment_dist(a, b, f0, f1) < need_c2c - 1e-6:
+                    return False
+        else:
+            for a, b in segs:
+                d = segment_to_segment_dist(a, b, f0, f1)
+                if d < orig_d - 1e-4:
+                    return False
+                if (
+                    orig_seg is not None
+                    and segment_to_segment_dist(a, a, orig_seg[0], orig_seg[1]) > 0.05
+                    and segment_to_segment_dist(b, b, orig_seg[0], orig_seg[1]) > 0.05
+                    and d < need_c2c - 1e-6
+                ):
+                    return False
     return True
 
 
@@ -256,7 +276,7 @@ def _tune_single_net(
             new_chain = [(x1, y1), *pts, (x2, y2)]
             _replace_router_segment(router, net, ly, (x1, y1), (x2, y2), new_chain, width)
             new_len = router.net_elec_length(net)[2]
-            max_overshoot = min(0.08, tolerance_mm * 0.45)
+            max_overshoot = min(0.03, tolerance_mm * 0.15)
             if new_len <= cur_len + 1e-4 or new_len > goal_len + max_overshoot:
                 router._restore_router_state(snap)
                 router._unlocked_preloaded_seg_nodes = snap_unlocked
@@ -313,7 +333,9 @@ def apply_byte_lane_trombones(
     ) -> bool:
         if not orig_check(short_net, layer, x1, y1, x2, y2, meander_pts, hw):
             return False
-        return _passes_3w_foreign_clearance(router, short_net, layer, meander_pts, hw, eff_factor)
+        return _passes_3w_foreign_clearance(
+            router, short_net, layer, meander_pts, hw, eff_factor, orig_seg=((x1, y1), (x2, y2)),
+        )
 
     results: dict[str, dict[str, Any]] = {}
     total_mods = 0
@@ -374,6 +396,18 @@ def apply_byte_lane_trombones(
     }
 
 
+def _connected_group_lengths(router: BoardRouter, group: dict[str, Any]) -> dict[str, float]:
+    """Return measured lengths for nets in `group` whose pads form a single connected copper island."""
+    raw = _measure_group_lengths_from_router(router, group)
+    connected: dict[str, float] = {}
+    for net, length_mm in raw.items():
+        pads = router.net_pads.get(net) or ()
+        if len(pads) >= 2 and len(router._net_connected_islands(net, pads)) > 1:
+            continue
+        connected[net] = length_mm
+    return connected
+
+
 def tune_length_groups_on_pcb(pcb_root: list, rules: RoutingRules, contract: dict[str, Any]) -> dict[str, Any]:
     """Run experimental byte-lane length tuning for all `contract['length_groups']` in place on `pcb_root`."""
     groups = list(contract.get("length_groups") or ())
@@ -392,26 +426,29 @@ def tune_length_groups_on_pcb(pcb_root: list, rules: RoutingRules, contract: dic
         tol = float(group.get("tolerance_mm", DEFAULT_TOLERANCE_MM))
         min_amp = float(group.get("min_amplitude_mm", DEFAULT_MIN_AMPLITUDE_MM))
         before_lengths = _measure_group_lengths_from_router(router, group)
-        targets = compute_tuning_targets(before_lengths, ref_net, tolerance_mm=tol)
+        connected_before = _connected_group_lengths(router, group)
+        tune_tol = round(tol * 0.50, 4)
+        targets = compute_tuning_targets(connected_before, ref_net, tolerance_mm=tune_tol)
         apply_res = apply_byte_lane_trombones(
             router,
             targets,
             min_amplitude_mm=min_amp,
-            tolerance_mm=tol,
+            tolerance_mm=tune_tol,
             clearance_3w_factor=DEFAULT_CLEARANCE_3W_FACTOR,
         )
         merged_nets = dict(apply_res["nets"])
         group_mods = int(apply_res["segments_modified"])
 
-        mid_lengths = _measure_group_lengths_from_router(router, group)
+        mid_lengths = _connected_group_lengths(router, group)
         if mid_lengths and (max(mid_lengths.values()) - min(mid_lengths.values())) > tol + 1e-6:
-            follow_targets = compute_tuning_targets(mid_lengths, ref_net, tolerance_mm=tol)
+            follow_tol = round(tol * 0.60, 4)
+            follow_targets = compute_tuning_targets(mid_lengths, ref_net, tolerance_mm=follow_tol)
             if follow_targets:
                 follow_res = apply_byte_lane_trombones(
                     router,
                     follow_targets,
                     min_amplitude_mm=min_amp,
-                    tolerance_mm=tol,
+                    tolerance_mm=follow_tol,
                     clearance_3w_factor=DEFAULT_CLEARANCE_3W_FACTOR,
                 )
                 group_mods += int(follow_res["segments_modified"])

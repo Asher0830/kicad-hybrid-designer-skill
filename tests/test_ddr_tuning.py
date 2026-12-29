@@ -253,6 +253,128 @@ class TestDdrTuning(unittest.TestCase):
             self.assertEqual(after_segs[0]["start"], before_segs[0]["start"])
             self.assertEqual(after_segs[0]["end"], before_segs[0]["end"])
 
+    def test_meander_bulges_away_from_close_parallel_bus_neighbor_with_3w_on_open_side(self) -> None:
+        width = 0.15
+        net_specs = [
+            ("DDR_SHORT", 20.0, 20.0),
+            ("DDR_DQS0_P", 40.0, 25.0),
+        ]
+        # BUS_ADJ sits 0.40 mm south (< 3W + width = 0.60 mm); GUARD_TOP sits 3.0 mm north (open side).
+        guards = [
+            ("BUS_ADJ", 10.0, 20.40, 30.0, 20.40),
+            ("GUARD_TOP", 10.0, 17.0, 30.0, 17.0),
+        ]
+        group = {
+            "name": "DDR3_BUS_ADJ",
+            "reference_net": "DDR_DQS0_P",
+            "members": ["DDR_SHORT", "DDR_DQS0_P"],
+            "tolerance_mm": 0.25,
+            "min_amplitude_mm": 0.40,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb_path = Path(tmp) / "bus_adj.kicad_pcb"
+            pcb_path.write_text(_make_ddr_byte_lane_pcb(net_specs, width_mm=width, guard_traces=guards), encoding="utf-8")
+            pcb_root = _sexp.parse_sexp(pcb_path.read_text(encoding="utf-8"))
+            contract = validate_and_normalize_contract(_minimal_contract([group]))
+            rules = RoutingRules.from_sources(pcb_path, contract=contract)
+
+            res = tune_length_groups_on_pcb(pcb_root, rules, contract)
+            self.assertGreater(res["segments_modified"], 0)
+            self.assertEqual(res["blocked_nets"], [])
+
+            data = audit_si_emc.extract_board_data(pcb_root)
+            si_lg = audit_si_emc.evaluate_length_groups(data, [group])
+            self.assertTrue(si_lg["all_within_limit"], msg=f"DDR tuning report: {res}")
+            self.assertLessEqual(si_lg["groups"][0]["skew_mm"], 0.25)
+
+            short_segs = [s for s in data["segments"] if s["net"] == "DDR_SHORT"]
+            # Must bulge North (y < 20.0), never closer than 0.40 mm to BUS_ADJ (y = 20.40).
+            self.assertTrue(any(min(s["start"][1], s["end"][1]) < 19.5 for s in short_segs))
+            need_c2c = width + 3.0 * width
+            for s in short_segs:
+                d_adj = segment_to_segment_dist(s["start"], s["end"], (10.0, 20.40), (30.0, 20.40))
+                self.assertGreaterEqual(d_adj, 0.40 - 1e-4)
+                if s["start"][1] < 19.95 and s["end"][1] < 19.95:
+                    self.assertGreaterEqual(d_adj, need_c2c - 1e-4)
+                d_top = segment_to_segment_dist(s["start"], s["end"], (10.0, 17.0), (30.0, 17.0))
+                self.assertGreaterEqual(d_top, need_c2c - 1e-4)
+
+    def test_chamfered_trombone_train_matches_large_delta_in_tight_channel(self) -> None:
+        width = 0.15
+        net_specs = [
+            ("DDR_SHORT", 20.0, 20.0),
+            ("DDR_DQS0_P", 40.0, 27.5),
+        ]
+        # Parallel neighbors at +/- 1.55 mm (with base_clearance=0.20, 3W leaves 0.95 mm) block single-U trombone (~1.3 mm)
+        # while the multi-lobe chamfered trombone train clears 0.886 mm excursion and matches +7.5 mm.
+        guards = [
+            ("GUARD_TOP", 10.0, 18.45, 30.0, 18.45),
+            ("GUARD_BOT", 10.0, 21.55, 30.0, 21.55),
+        ]
+        group = {
+            "name": "DDR3_TRAIN",
+            "reference_net": "DDR_DQS0_P",
+            "members": ["DDR_SHORT", "DDR_DQS0_P"],
+            "tolerance_mm": 0.25,
+            "min_amplitude_mm": 0.40,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb_path = Path(tmp) / "train.kicad_pcb"
+            pcb_path.write_text(_make_ddr_byte_lane_pcb(net_specs, width_mm=width, guard_traces=guards), encoding="utf-8")
+            pcb_root = _sexp.parse_sexp(pcb_path.read_text(encoding="utf-8"))
+            contract = validate_and_normalize_contract(_minimal_contract([group]))
+            rules = RoutingRules.from_sources(pcb_path, contract=contract)
+
+            res = tune_length_groups_on_pcb(pcb_root, rules, contract)
+            self.assertEqual(res["blocked_nets"], [], msg=res)
+            data = audit_si_emc.extract_board_data(pcb_root)
+            si_lg = audit_si_emc.evaluate_length_groups(data, [group])
+            self.assertTrue(si_lg["all_within_limit"], msg=f"DDR tuning report: {res}")
+            self.assertLessEqual(si_lg["groups"][0]["skew_mm"], 0.25)
+
+            acute = audit_si_emc.check_acute_bends(
+                data["segments"], data.get("arcs"), pro_netclasses={"DDR_SHORT": {"HS_CLK"}, "DDR_DQS0_P": {"HS_CLK"}},
+            )
+            self.assertEqual(acute, [], msg=acute)
+            need_c2c = width + 3.0 * width
+            for s in data["segments"]:
+                if s["net"] == "DDR_SHORT":
+                    self.assertGreaterEqual(segment_to_segment_dist(s["start"], s["end"], (10.0, 18.45), (30.0, 18.45)), need_c2c - 1e-4)
+                    self.assertGreaterEqual(segment_to_segment_dist(s["start"], s["end"], (10.0, 21.55), (30.0, 21.55)), need_c2c - 1e-4)
+
+    def test_skips_unconnected_multi_island_net(self) -> None:
+        net_specs = [
+            ("DDR_CONN", 20.0, 36.0),
+            ("DDR_OPEN", 26.0, 40.0),
+            ("DDR_DQS0_P", 32.0, 40.0),
+        ]
+        group = {
+            "name": "DDR3_SKIP_OPEN",
+            "reference_net": "DDR_DQS0_P",
+            "members": ["DDR_CONN", "DDR_OPEN", "DDR_DQS0_P"],
+            "tolerance_mm": 0.25,
+            "min_amplitude_mm": 0.40,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb_text = _make_ddr_byte_lane_pcb(net_specs, width_mm=0.15)
+            pcb_text = pcb_text.replace(
+                '(segment (start 10.0 26.000) (end 50.000 26.000)',
+                '(segment (start 10.0 26.000) (end 20.000 26.000)',
+            )
+            pcb_path = Path(tmp) / "skip_open.kicad_pcb"
+            pcb_path.write_text(pcb_text, encoding="utf-8")
+            pcb_root = _sexp.parse_sexp(pcb_path.read_text(encoding="utf-8"))
+            contract = validate_and_normalize_contract(_minimal_contract([group]))
+            rules = RoutingRules.from_sources(pcb_path, contract=contract)
+
+            res = tune_length_groups_on_pcb(pcb_root, rules, contract)
+            data = audit_si_emc.extract_board_data(pcb_root)
+            open_segs = [s for s in data["segments"] if s["net"] == "DDR_OPEN"]
+            self.assertEqual(len(open_segs), 1)
+            self.assertAlmostEqual(open_segs[0]["end"][0], 20.0, places=3)
+            self.assertNotIn("DDR_OPEN", res["groups"][0]["tuning"])
+            self.assertIn("DDR_CONN", res["tuned_nets"])
+
     def test_ddr_tuning_ast_length_and_stdlib_only(self) -> None:
         mod_path = SCRIPTS_DIR / "_routing" / "ddr_tuning.py"
         src = mod_path.read_text(encoding="utf-8")

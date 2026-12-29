@@ -570,6 +570,15 @@ class TestCalcImpedanceCpwgAndSolderMask(unittest.TestCase):
         self.assertIn("Computed Ethernet Pair ETH_RX Skew", merged)
         self.assertIn("A.NetName == 'ETH_TXP' || A.NetName == 'ETH_TXN'", merged)
         self.assertGreater(merged.index("Fine-Pitch Pad Fanout Clearance"), merged.index("Computed 50-Ohm Single-Ended"))
+        self.assertAlmostEqual(fab_rules["netclass_settings"]["LOGIC"]["track_width"], 0.2)
+        contract_6l = {
+            "project": "hs6_logic_width_test",
+            "board": {"layers": 6, "width_mm": 80, "height_mm": 60},
+            "fab": {"mode": "jlcpcb-6l-highspeed", "stackup": "jlc-6l-3313"},
+            "netclasses": {"POWER": ["GND", "+3V3"], "LOGIC": ["DDR_DQ0"]},
+        }
+        fab_rules_6l = ci.compute_fab_rules(contract_6l)
+        self.assertAlmostEqual(fab_rules_6l["netclass_settings"]["LOGIC"]["track_width"], 0.15)
 
 
 if __name__ == "__main__":

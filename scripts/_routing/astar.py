@@ -764,6 +764,7 @@ class _SearchGrid:
     total_cells: int
     net: str
     companion_field: dict | None
+    same_layer_lg: bool = False
 
 
 class BoardRouter:
@@ -1262,6 +1263,8 @@ class BoardRouter:
         self.vip_pad_ids: set[int] = set()
         self.bga_fanned_pad_ids: set[int] = set()
         self.bga_escape_anchors: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+        self.completed_nets: set[str] = set()
+        self._lg_all_nets, self._lg_prio_nets = _router_length_group_nets(self)
 
         # Via spec & pad-fanout rule detection
         self.via_size, self.via_drill = rules.via_spec("")
@@ -1680,6 +1683,7 @@ class BoardRouter:
         if not removed_seg_specs and not has_unlocked_preloaded:
             return 0
         self.new_segments = kept_new_segs
+        self.completed_nets.discard(net)
 
         removed_cnt = 0
         for ly in self.layers:
@@ -1771,6 +1775,7 @@ class BoardRouter:
             "fanout_vias": [dict(f) for f in self.fanout_vias],
             "adjacent_shared_bridges": self.adjacent_shared_bridges,
             "removed_pcb_nodes": list(self._removed_pcb_nodes),
+            "completed_nets": set(self.completed_nets),
         }
 
     def _restore_router_state(self, snap: dict[str, Any]) -> None:
@@ -1791,6 +1796,7 @@ class BoardRouter:
         self.pending_stitch = list(snap["pending_stitch"])
         self.stitch_vias = list(snap["stitch_vias"])
         self._removed_pcb_nodes = list(snap.get("removed_pcb_nodes") or ())
+        self.completed_nets = set(snap.get("completed_nets") or ())
         if "net_pads" in snap:
             self.net_pads = defaultdict(list, {k: list(v) for k, v in snap["net_pads"].items()})
         if "belly_pad_ids" in snap:
@@ -1911,29 +1917,55 @@ class BoardRouter:
                                     for gy in range(int((min(iay, iby) - 0.8) // 2), int((max(iay, iby) + 0.8) // 2) + 1):
                                         self.fp_corridor_bins[(gx, gy)].append(ray_in)
 
+    def _lg_channel_spacing_penalty(self, net: str, layer: str, npx: float, npy: float) -> float:
+        """Soft spacing cost encouraging length-group byte-lane traces to spread >= 1.15 mm in open channels for 3W tuning."""
+        if net not in self._lg_all_nets:
+            return 0.0
+        for bx0, by0, bx1, by1 in self.bga_bboxes:
+            if bx0 - 5.5 <= npx <= bx1 + 5.5 and by0 - 5.5 <= npy <= by1 + 5.5:
+                return 0.0
+        for p in self.net_pads.get(net) or ():
+            if math.hypot(npx - p["x"], npy - p["y"]) < 2.5:
+                return 0.0
+        target_c2c = 1.15
+        pen = 0.0
+        for sn, x1, y1, x2, y2, _ in self._near_segs(
+            layer, npx - target_c2c, npy - target_c2c, npx + target_c2c, npy + target_c2c
+        ):
+            if sn == net or sn not in self._lg_all_nets:
+                continue
+            d = point_to_segment_dist((npx, npy), (x1, y1), (x2, y2))
+            if d < target_c2c:
+                pen = max(pen, min(0.45, 0.75 * (target_c2c - d)))
+        return pen
+
     def _fp_corridor_step_penalty(
         self, net: str, layer: str, npx: float, npy: float, step_len: float
     ) -> float:
         """Penalty discouraging unrelated trunks from cutting across fine-pitch pin escape corridors (outward & belly inward)."""
+        lg_pen = self._lg_channel_spacing_penalty(net, layer, npx, npy) * step_len
         if not self.fp_corridor_bins:
-            return 0.0
+            return lg_pen
         rays = self.fp_corridor_bins.get((int(npx // 2), int(npy // 2)))
         if not rays:
-            return 0.0
+            return lg_pen
         partner = self.pair_partner.get(net)
         pen = 0.0
         for ply, pnet, ax, ay, bx, by, _ in rays:
-            if ply != layer or pnet == net or (partner and pnet == partner):
+            if ply != layer or pnet == net or (partner and pnet == partner) or pnet in self.completed_nets:
                 continue
             d = point_to_segment_dist((npx, npy), (ax, ay), (bx, by))
             clr = self.req_clearance(net, pnet)
             base_corr = float(self.hparams.corridor_penalty)
-            if clr > self.base_clearance + 0.05:
+            if pnet in self.bga_escape_anchors:
+                if base_corr > 0.0 and d < 0.36:
+                    pen = max(pen, max(base_corr * 20.0, 60.0) * step_len)
+            elif clr > self.base_clearance + 0.05:
                 if d < 0.72:
                     pen = max(pen, base_corr * step_len)
             elif d < 0.50:
                 pen = max(pen, (base_corr * 1.2) * step_len)
-        return pen
+        return pen + lg_pen
 
     def _fp_any_via_corridor_penalty(self, net: str, vx: float, vy: float) -> float:
         """Penalty preventing any net from dropping a via inside another net's outward fine-pitch escape corridor."""
@@ -1945,7 +1977,7 @@ class BoardRouter:
         partner = self.pair_partner.get(net)
         pen = 0.0
         for _, pnet, ax, ay, bx, by, is_inward in rays:
-            if is_inward or pnet == net or (partner and pnet == partner):
+            if is_inward or pnet == net or (partner and pnet == partner) or pnet in self.completed_nets:
                 continue
             d = point_to_segment_dist((vx, vy), (ax, ay), (bx, by))
             need = self.via_radius + self.req_clearance(net, pnet) + 0.10
@@ -1962,12 +1994,12 @@ class BoardRouter:
             return False
         partner = self.pair_partner.get(net)
         for _, pnet, ax, ay, bx, by, is_inward in rays:
-            if is_inward or pnet == net or (partner and pnet == partner):
+            if is_inward or pnet == net or (partner and pnet == partner) or pnet in self.completed_nets:
                 continue
             d = point_to_segment_dist((vx, vy), (ax, ay), (bx, by))
             p_hw = 0.5 * min(self.net_track_width(pnet), 0.25)
             need = self.via_radius + self.req_clearance(net, pnet) + p_hw
-            if d < need:
+            if d < need + 0.015:
                 return True
         return False
 
@@ -3765,6 +3797,24 @@ class BoardRouter:
                 return True
         return False
 
+    def _polyline_soft_penalty(self, net: str, layer: str, pts: list[tuple[float, float]]) -> float:
+        """Integrate corridor and length-group spacing penalties along a polyline so path tightening never undoes them."""
+        if not self.fp_corridor_bins and net not in self._lg_all_nets:
+            return 0.0
+        total = 0.0
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if seg_len <= 1e-5:
+                continue
+            steps = max(1, int(math.ceil(seg_len / 0.25)))
+            ds = seg_len / steps
+            for s in range(steps):
+                t = (s + 0.5) / steps
+                total += self._fp_corridor_step_penalty(
+                    net, layer, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, ds
+                )
+        return total
+
     def _tighten_octilinear_path(
         self,
         net: str,
@@ -3776,6 +3826,7 @@ class BoardRouter:
         """Greedy farthest-lookahead octilinear path tightening preserving vias, clearance, and >=94 deg bends."""
         if len(pts) < 3:
             return pts
+        check_soft = bool(self.fp_corridor_bins or net in self._lg_all_nets)
 
         def _angle_ge(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float], min_deg: float = 94.0) -> bool:
             v1x, v1y = a[0] - b[0], a[1] - b[1]
@@ -3796,6 +3847,7 @@ class BoardRouter:
                 jumped = False
                 # Farthest lookahead down to i + 2
                 for j in range(n_sub - 1, i + 1, -1):
+                    orig_soft: float | None = None
                     orig_len = sum(
                         math.hypot(sub[k + 1][0] - sub[k][0], sub[k + 1][1] - sub[k][1])
                         for k in range(i, j)
@@ -3827,6 +3879,11 @@ class BoardRouter:
                             self.seg_ok(net, layer, u[0], u[1], v[0], v[1], hw, stub_mode=False)
                             for u, v in zip(cand, cand[1:])
                         ):
+                            if check_soft:
+                                if orig_soft is None:
+                                    orig_soft = self._polyline_soft_penalty(net, layer, sub[i : j + 1])
+                                if self._polyline_soft_penalty(net, layer, cand) > orig_soft + 1e-3:
+                                    continue
                             out.extend(cand[1:])
                             i = j
                             jumped = True
@@ -5872,6 +5929,8 @@ class BoardRouter:
             )
             score1, skew1, vdiff1 = _pair_metrics(ok_p1, ok_n1)
             if ok_p1 and ok_n1 and vdiff1 <= 1 and skew1 <= 1.8:
+                self.completed_nets.add(p_net)
+                self.completed_nets.add(n_net)
                 return True, True
             if not ok_p1 and not ok_n1 and not will_multi_fb:
                 return False, False
@@ -6137,181 +6196,193 @@ class BoardRouter:
         self, s_anchors, s_via, best_s_pen, ly, net, hw, _fp_via_corridor_penalty, start_pad, stub_ls, s_stub_hw,
         s_stub_w, dru_min_w, _seg_angle_soft, width, _bend_soft, start_cands, _bend_ok,
     ):
+        is_bga_direct = bool(start_pad is not None and start_pad.get("is_bga_escape") and (not s_via) and s_stub_w >= width - 1e-6)
+        win_passes = ((1, 0.25), (5, 1.30)) if is_bga_direct else ((5, 1.30),)
         for sa, sa_pen, sa_merge_ok, s_pre_pts in s_anchors:
             sa_dir = (
                 (s_pre_pts[-1][0] - s_pre_pts[-2][0], s_pre_pts[-1][1] - s_pre_pts[-2][1])
                 if len(s_pre_pts) >= 2
                 else None
             )
-            for dx in range(-5, 6):
-                for dy in range(-5, 6):
-                    ix, iy = self.snap_x(sa[0]) + dx, self.snap_y(sa[1]) + dy
-                    if not (0 <= ix < self.nx and 0 <= iy < self.ny):
-                        continue
-                    px, py = self.pt_mm(ix, iy)
-                    dst = math.hypot(px - sa[0], py - sa[1])
-                    if dst > 1.30:
-                        continue
-                    pen_lb = dst + sa_pen + (2.5 if s_via else 0.0)
-                    if pen_lb >= best_s_pen.get((ly, ix, iy), 1e9):
-                        continue
-                    if s_via and not self.point_ok(net, ly, px, py, hw, is_via=True):
-                        continue
-                    via_c_pen = _fp_via_corridor_penalty(start_pad, px, py) if s_via else 0.0
-                    if pen_lb + via_c_pen >= best_s_pen.get((ly, ix, iy), 1e9):
-                        continue
-                    ang_pen = sa_pen + via_c_pen
-                    can_merge_s = (not s_via) and (stub_ls == ly) and sa_merge_ok
-                    if dst > 1e-4:
-                        def _tail_extra_ok(c: list[tuple[float, float]]) -> bool:
-                            if len(c) < 2:
-                                return False
-                            if len(s_pre_pts) >= 2 and not _bend_ok(
-                                s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], c[1][0], c[1][1]
-                            ):
-                                return False
-                            for u_t, v_t in zip(c, c[1:]):
+            n_before = len(start_cands)
+            for dlim, max_dst in win_passes:
+                if len(start_cands) > n_before:
+                    break
+                for dx in range(-dlim, dlim + 1):
+                    for dy in range(-dlim, dlim + 1):
+                        ix, iy = self.snap_x(sa[0]) + dx, self.snap_y(sa[1]) + dy
+                        if not (0 <= ix < self.nx and 0 <= iy < self.ny):
+                            continue
+                        px, py = self.pt_mm(ix, iy)
+                        dst = math.hypot(px - sa[0], py - sa[1])
+                        if dst > max_dst:
+                            continue
+                        pen_lb = dst + sa_pen + (2.5 if s_via else 0.0)
+                        if pen_lb >= best_s_pen.get((ly, ix, iy), 1e9):
+                            continue
+                        if s_via and not self.point_ok(net, ly, px, py, hw, is_via=True):
+                            continue
+                        via_c_pen = _fp_via_corridor_penalty(start_pad, px, py) if s_via else 0.0
+                        if pen_lb + via_c_pen >= best_s_pen.get((ly, ix, iy), 1e9):
+                            continue
+                        ang_pen = sa_pen + via_c_pen
+                        can_merge_s = (not s_via) and (stub_ls == ly) and sa_merge_ok
+                        if dst > 1e-4:
+                            def _tail_extra_ok(c: list[tuple[float, float]]) -> bool:
+                                if len(c) < 2:
+                                    return False
+                                if len(s_pre_pts) >= 2 and not _bend_ok(
+                                    s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], c[1][0], c[1][1]
+                                ):
+                                    return False
+                                for u_t, v_t in zip(c, c[1:]):
+                                    leg_hw = (
+                                        hw
+                                        if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1]))
+                                        else s_stub_hw
+                                    )
+                                    if leg_hw > s_stub_hw + 1e-6 and not self.seg_ok(net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], leg_hw, stub_mode=True):
+                                        return False
+                                    if not _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])[0]:
+                                        return False
+                                return True
+
+                            tail_pts = self._octilinear_path(
+                                net, stub_ls, sa, (px, py), s_stub_hw,
+                                stub_mode=True, exit_dir=sa_dir, check_start_angle=False, check_end_angle=False,
+                                extra_ok=_tail_extra_ok,
+                            )
+                            if tail_pts is None or len(tail_pts) < 2:
+                                continue
+                            for u_t, v_t in zip(tail_pts, tail_pts[1:]):
                                 leg_hw = (
                                     hw
                                     if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1]))
                                     else s_stub_hw
                                 )
-                                if leg_hw > s_stub_hw + 1e-6 and not self.seg_ok(net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], leg_hw, stub_mode=True):
-                                    return False
-                                if not _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])[0]:
-                                    return False
-                            return True
-
-                        tail_pts = self._octilinear_path(
-                            net, stub_ls, sa, (px, py), s_stub_hw,
-                            stub_mode=True, exit_dir=sa_dir, check_start_angle=False, check_end_angle=False,
-                            extra_ok=_tail_extra_ok,
-                        )
-                        if tail_pts is None or len(tail_pts) < 2:
-                            continue
-                        for u_t, v_t in zip(tail_pts, tail_pts[1:]):
-                            leg_hw = (
-                                hw
-                                if (s_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1]))
-                                else s_stub_hw
-                            )
-                            _, b_pen = _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])
-                            ang_pen += b_pen
-                            if can_merge_s and abs(width - s_stub_w) > 1e-6:
-                                can_merge_s = (leg_hw >= hw - 1e-6) or self.seg_ok(
-                                    net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], hw, stub_mode=True
-                                )
-                        if len(s_pre_pts) >= 2:
-                            ang_pen += _bend_soft(s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], tail_pts[1][0], tail_pts[1][1])
-                        s_stub_pts = list(s_pre_pts) + [pt for pt in tail_pts[1:]]
-                        last_dx = s_stub_pts[-1][0] - s_stub_pts[-2][0]
-                        last_dy = s_stub_pts[-1][1] - s_stub_pts[-2][1]
-                        last_l = math.hypot(last_dx, last_dy)
-                        s_vec = (last_dx / last_l, last_dy / last_l) if (not s_via and last_l > 1e-6) else (0.0, 0.0)
-                    else:
-                        s_stub_pts = list(s_pre_pts)
-                        if len(s_stub_pts) >= 2 and not s_via:
+                                _, b_pen = _seg_angle_soft(stub_ls, u_t[0], u_t[1], v_t[0], v_t[1])
+                                ang_pen += b_pen
+                                if can_merge_s and abs(width - s_stub_w) > 1e-6:
+                                    can_merge_s = (leg_hw >= hw - 1e-6) or self.seg_ok(
+                                        net, stub_ls, u_t[0], u_t[1], v_t[0], v_t[1], hw, stub_mode=True
+                                    )
+                            if len(s_pre_pts) >= 2:
+                                ang_pen += _bend_soft(s_pre_pts[-2][0], s_pre_pts[-2][1], sa[0], sa[1], tail_pts[1][0], tail_pts[1][1])
+                            s_stub_pts = list(s_pre_pts) + [pt for pt in tail_pts[1:]]
                             last_dx = s_stub_pts[-1][0] - s_stub_pts[-2][0]
                             last_dy = s_stub_pts[-1][1] - s_stub_pts[-2][1]
                             last_l = math.hypot(last_dx, last_dy)
-                            s_vec = (last_dx / last_l, last_dy / last_l) if last_l >= 0.015 else (0.0, 0.0)
+                            s_vec = (last_dx / last_l, last_dy / last_l) if (not s_via and last_l > 1e-6) else (0.0, 0.0)
                         else:
-                            s_vec = (0.0, 0.0)
-                    pen = dst + ang_pen + (2.5 if s_via else 0.0)
-                    if pen < best_s_pen.get((ly, ix, iy), 1e9):
-                        best_s_pen[(ly, ix, iy)] = pen
-                        start_cands.append((ly, ix, iy, pen, s_via, s_stub_pts, stub_ls, s_vec, can_merge_s))
+                            s_stub_pts = list(s_pre_pts)
+                            if len(s_stub_pts) >= 2 and not s_via:
+                                last_dx = s_stub_pts[-1][0] - s_stub_pts[-2][0]
+                                last_dy = s_stub_pts[-1][1] - s_stub_pts[-2][1]
+                                last_l = math.hypot(last_dx, last_dy)
+                                s_vec = (last_dx / last_l, last_dy / last_l) if last_l >= 0.015 else (0.0, 0.0)
+                            else:
+                                s_vec = (0.0, 0.0)
+                        pen = dst + ang_pen + (2.5 if s_via else 0.0)
+                        if pen < best_s_pen.get((ly, ix, iy), 1e9):
+                            best_s_pen[(ly, ix, iy)] = pen
+                            start_cands.append((ly, ix, iy, pen, s_via, s_stub_pts, stub_ls, s_vec, can_merge_s))
 
     def _add_goal_candidates(
         self, g_anchors, g_via, best_g_pen, ly, net, hw, _fp_via_corridor_penalty, goal_pad, stub_lg, g_stub_hw,
         g_stub_w, dru_min_w, _seg_angle_soft, width, _bend_soft, goal_cands, _bend_ok,
     ):
+        is_bga_direct = bool(goal_pad is not None and goal_pad.get("is_bga_escape") and (not g_via) and g_stub_w >= width - 1e-6)
+        win_passes = ((1, 0.25), (5, 1.30)) if is_bga_direct else ((5, 1.30),)
         for ga, ga_pen, ga_merge_ok, g_post_pts in g_anchors:
             ga_in_dir = (
                 (g_post_pts[1][0] - g_post_pts[0][0], g_post_pts[1][1] - g_post_pts[0][1])
                 if len(g_post_pts) >= 2
                 else None
             )
-            for dx in range(-5, 6):
-                for dy in range(-5, 6):
-                    ix2, iy2 = self.snap_x(ga[0]) + dx, self.snap_y(ga[1]) + dy
-                    if not (0 <= ix2 < self.nx and 0 <= iy2 < self.ny):
-                        continue
-                    px2, py2 = self.pt_mm(ix2, iy2)
-                    dst2 = math.hypot(px2 - ga[0], py2 - ga[1])
-                    if dst2 > 1.30:
-                        continue
-                    pen2_lb = dst2 + ga_pen + (2.5 if g_via else 0.0)
-                    if pen2_lb >= best_g_pen.get((ly, ix2, iy2), 1e9):
-                        continue
-                    if g_via and not self.point_ok(net, ly, px2, py2, hw, is_via=True):
-                        continue
-                    via_c_pen2 = _fp_via_corridor_penalty(goal_pad, px2, py2) if g_via else 0.0
-                    if pen2_lb + via_c_pen2 >= best_g_pen.get((ly, ix2, iy2), 1e9):
-                        continue
-                    ang_pen2 = ga_pen + via_c_pen2
-                    can_merge_g = (not g_via) and (stub_lg == ly) and ga_merge_ok
-                    if dst2 > 1e-4:
-                        def _head_extra_ok(c: list[tuple[float, float]]) -> bool:
-                            if len(c) < 2:
-                                return False
-                            if len(g_post_pts) >= 2 and not _bend_ok(
-                                c[-2][0], c[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
-                            ):
-                                return False
-                            for u_h, v_h in zip(c, c[1:]):
+            n_before = len(goal_cands)
+            for dlim, max_dst in win_passes:
+                if len(goal_cands) > n_before:
+                    break
+                for dx in range(-dlim, dlim + 1):
+                    for dy in range(-dlim, dlim + 1):
+                        ix2, iy2 = self.snap_x(ga[0]) + dx, self.snap_y(ga[1]) + dy
+                        if not (0 <= ix2 < self.nx and 0 <= iy2 < self.ny):
+                            continue
+                        px2, py2 = self.pt_mm(ix2, iy2)
+                        dst2 = math.hypot(px2 - ga[0], py2 - ga[1])
+                        if dst2 > max_dst:
+                            continue
+                        pen2_lb = dst2 + ga_pen + (2.5 if g_via else 0.0)
+                        if pen2_lb >= best_g_pen.get((ly, ix2, iy2), 1e9):
+                            continue
+                        if g_via and not self.point_ok(net, ly, px2, py2, hw, is_via=True):
+                            continue
+                        via_c_pen2 = _fp_via_corridor_penalty(goal_pad, px2, py2) if g_via else 0.0
+                        if pen2_lb + via_c_pen2 >= best_g_pen.get((ly, ix2, iy2), 1e9):
+                            continue
+                        ang_pen2 = ga_pen + via_c_pen2
+                        can_merge_g = (not g_via) and (stub_lg == ly) and ga_merge_ok
+                        if dst2 > 1e-4:
+                            def _head_extra_ok(c: list[tuple[float, float]]) -> bool:
+                                if len(c) < 2:
+                                    return False
+                                if len(g_post_pts) >= 2 and not _bend_ok(
+                                    c[-2][0], c[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
+                                ):
+                                    return False
+                                for u_h, v_h in zip(c, c[1:]):
+                                    leg_hw2 = (
+                                        hw
+                                        if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1]))
+                                        else g_stub_hw
+                                    )
+                                    if leg_hw2 > g_stub_hw + 1e-6 and not self.seg_ok(net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], leg_hw2, stub_mode=True):
+                                        return False
+                                    if not _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])[0]:
+                                        return False
+                                return True
+
+                            head_pts = self._octilinear_path(
+                                net, stub_lg, (px2, py2), ga, g_stub_hw,
+                                stub_mode=True, exit_dir=ga_in_dir, check_start_angle=False, check_end_angle=False,
+                                extra_ok=_head_extra_ok,
+                            )
+                            if head_pts is None or len(head_pts) < 2:
+                                continue
+                            for u_h, v_h in zip(head_pts, head_pts[1:]):
                                 leg_hw2 = (
                                     hw
                                     if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1]))
                                     else g_stub_hw
                                 )
-                                if leg_hw2 > g_stub_hw + 1e-6 and not self.seg_ok(net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], leg_hw2, stub_mode=True):
-                                    return False
-                                if not _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])[0]:
-                                    return False
-                            return True
-
-                        head_pts = self._octilinear_path(
-                            net, stub_lg, (px2, py2), ga, g_stub_hw,
-                            stub_mode=True, exit_dir=ga_in_dir, check_start_angle=False, check_end_angle=False,
-                            extra_ok=_head_extra_ok,
-                        )
-                        if head_pts is None or len(head_pts) < 2:
-                            continue
-                        for u_h, v_h in zip(head_pts, head_pts[1:]):
-                            leg_hw2 = (
-                                hw
-                                if (g_stub_w < dru_min_w - 1e-6 and not self._seg_in_any_courtyard(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1]))
-                                else g_stub_hw
-                            )
-                            _, b2_pen = _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])
-                            ang_pen2 += b2_pen
-                            if can_merge_g and abs(width - g_stub_w) > 1e-6:
-                                can_merge_g = (leg_hw2 >= hw - 1e-6) or self.seg_ok(
-                                    net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], hw, stub_mode=True
+                                _, b2_pen = _seg_angle_soft(stub_lg, u_h[0], u_h[1], v_h[0], v_h[1])
+                                ang_pen2 += b2_pen
+                                if can_merge_g and abs(width - g_stub_w) > 1e-6:
+                                    can_merge_g = (leg_hw2 >= hw - 1e-6) or self.seg_ok(
+                                        net, stub_lg, u_h[0], u_h[1], v_h[0], v_h[1], hw, stub_mode=True
+                                    )
+                            if len(g_post_pts) >= 2:
+                                ang_pen2 += _bend_soft(
+                                    head_pts[-2][0], head_pts[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
                                 )
-                        if len(g_post_pts) >= 2:
-                            ang_pen2 += _bend_soft(
-                                head_pts[-2][0], head_pts[-2][1], ga[0], ga[1], g_post_pts[1][0], g_post_pts[1][1]
-                            )
-                        g_stub_pts = list(head_pts[:-1]) + list(g_post_pts)
-                        first_dx = g_stub_pts[1][0] - g_stub_pts[0][0]
-                        first_dy = g_stub_pts[1][1] - g_stub_pts[0][1]
-                        first_l = math.hypot(first_dx, first_dy)
-                        g_vec = (first_dx / first_l, first_dy / first_l) if (not g_via and first_l > 1e-6) else (0.0, 0.0)
-                    else:
-                        g_stub_pts = list(g_post_pts)
-                        if len(g_stub_pts) >= 2 and not g_via:
+                            g_stub_pts = list(head_pts[:-1]) + list(g_post_pts)
                             first_dx = g_stub_pts[1][0] - g_stub_pts[0][0]
                             first_dy = g_stub_pts[1][1] - g_stub_pts[0][1]
                             first_l = math.hypot(first_dx, first_dy)
-                            g_vec = (first_dx / first_l, first_dy / first_l) if first_l >= 0.015 else (0.0, 0.0)
+                            g_vec = (first_dx / first_l, first_dy / first_l) if (not g_via and first_l > 1e-6) else (0.0, 0.0)
                         else:
-                            g_vec = (0.0, 0.0)
-                    pen2 = dst2 + ang_pen2 + (2.5 if g_via else 0.0)
-                    if pen2 < best_g_pen.get((ly, ix2, iy2), 1e9):
-                        best_g_pen[(ly, ix2, iy2)] = pen2
-                        goal_cands.append((ly, ix2, iy2, pen2, g_via, g_stub_pts, stub_lg, g_vec, can_merge_g))
+                            g_stub_pts = list(g_post_pts)
+                            if len(g_stub_pts) >= 2 and not g_via:
+                                first_dx = g_stub_pts[1][0] - g_stub_pts[0][0]
+                                first_dy = g_stub_pts[1][1] - g_stub_pts[0][1]
+                                first_l = math.hypot(first_dx, first_dy)
+                                g_vec = (first_dx / first_l, first_dy / first_l) if first_l >= 0.015 else (0.0, 0.0)
+                            else:
+                                g_vec = (0.0, 0.0)
+                        pen2 = dst2 + ang_pen2 + (2.5 if g_via else 0.0)
+                        if pen2 < best_g_pen.get((ly, ix2, iy2), 1e9):
+                            best_g_pen[(ly, ix2, iy2)] = pen2
+                            goal_cands.append((ly, ix2, iy2, pen2, g_via, g_stub_pts, stub_lg, g_vec, can_merge_g))
 
     def _escape_candidates(
         self, allowed_layers, s_pad_layers, g_pad_layers, eff_allow_vias, start_pad, width, net, sx, sy,
@@ -6459,7 +6530,7 @@ class BoardRouter:
         return False
 
     def _expand_search_vias(self, search, li, g, cidx, ly, px, py, cur_sid, ix, iy):
-        via_cost = float(self.hparams.via_cost)
+        via_cost = float(self.hparams.via_cost) + (4.5 if search.same_layer_lg else 0.0)
         via_corr_fn = self._fp_any_via_corridor_penalty
         has_fp_corr = bool(self.fp_corridor_bins)
         heappush = heapq.heappush
@@ -6489,7 +6560,11 @@ class BoardRouter:
         heappop, heappush, hypot = heapq.heappop, heapq.heappush, math.hypot
         nx_lim, ny_lim = self.nx - 1, self.ny - 1
         grid_mm, origin_x, origin_y = self.grid_mm, self.origin_x, self.origin_y
-        turn_pen_45 = float(self.hparams.turn_pen_45)
+        turn_pen_45 = (
+            min(float(self.hparams.turn_pen_45), 0.05)
+            if search.net in self._lg_all_nets
+            else float(self.hparams.turn_pen_45)
+        )
         comp_step_pen, corr_step_pen = self._companion_step_penalty, self._fp_corridor_step_penalty
         gx_mm, gy_mm, node_vecs = self._gx_mm, self._gy_mm, self.node_vecs
         history_cost, seg_ok_grid = self.history_cost, self._seg_ok_grid
@@ -6646,7 +6721,11 @@ class BoardRouter:
                     if tgt_w > width * 1.05:
                         step_factor_by_li[i_ly] += 1.2 if tgt_w > width * 1.5 else 0.45
                         pwr_inner_pen_by_li[i_ly] = 2.5
-        corr_on_by_li = [has_fp_corr and ly_a in ("F.Cu", "B.Cu") for ly_a in allowed_layers_t]
+        corr_on_by_li = [
+            (has_fp_corr and (ly_a in ("F.Cu", "B.Cu") or bool(self.bga_escape_anchors)))
+            or (net in self._lg_all_nets)
+            for ly_a in allowed_layers_t
+        ]
         comp_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
         corr_rate_by_li: list[dict[int, float]] = [{} for _ in range(n_ly)]
         vgrid = self._get_static_via_grid() if eff_allow_vias else None
@@ -6675,13 +6754,16 @@ class BoardRouter:
             best_g_arr[li][cidx] = g0
             parent_arr[li][cidx] = -1
             heappush(pq, (g0 + h * h_weight, g0, li, ix, iy, s_vec[0], s_vec[1]))
+        direct_s_ly = {t[0] for t in start_cands if not t[4]}
+        direct_g_ly = {t[0] for t in goal_cands if not t[4]}
+        same_layer_lg = bool(net in self._lg_all_nets and (direct_s_ly & direct_g_ly))
         search = _SearchGrid(
             allowed_layers_t=allowed_layers_t, parent_arr=parent_arr, best_g_arr=best_g_arr,
             goal_by_li=goal_by_li, pq=pq, tgrids=tgrids, other_li_all=other_li_all,
             has_nvec_by_li=has_nvec_by_li, step_factor_by_li=step_factor_by_li, corr_on_by_li=corr_on_by_li,
             comp_rate_by_li=comp_rate_by_li, corr_rate_by_li=corr_rate_by_li, vgrid=vgrid,
             via_ok_cache=via_ok_cache, nidx=nidx, pidx=pidx, gx=gx, gy=gy, h_weight=h_weight, hw=hw,
-            total_cells=total_cells, net=net, companion_field=companion_field,
+            total_cells=total_cells, net=net, companion_field=companion_field, same_layer_lg=same_layer_lg,
         )
         return search, goal_set, start_meta
 
@@ -6712,10 +6794,13 @@ class BoardRouter:
         eff_allow_vias = bool(allow_vias and self.allow_vias and len(allowed_layers) > 1)
         dist_est = math.hypot(float(goal_xy[0]) - float(start_xy[0]), float(goal_xy[1]) - float(start_xy[1]))
         if max_expansions is None:
-            is_crit = (role in ("diff", "hs")) or (net in self.diff_net_to_pair)
+            is_crit = (role in ("diff", "hs")) or (net in self.diff_net_to_pair) or (net in self._lg_all_nets)
             max_expansions = self.default_max_expansions(dist_est, is_gnd=is_gnd_name(net), is_critical=is_crit)
         hw_base = float(self.hparams.heuristic_weight)
-        h_weight = max(hw_base, 1.55 * (hw_base / 1.38)) if dist_est > 35.0 else hw_base
+        if strict_angles and net in self._lg_all_nets:
+            h_weight = min(hw_base, 1.10)
+        else:
+            h_weight = max(hw_base, 1.55 * (hw_base / 1.38)) if dist_est > 35.0 else hw_base
 
         hw = 0.5 * width
         sx, sy = float(start_xy[0]), float(start_xy[1])
@@ -6729,8 +6814,10 @@ class BoardRouter:
         eff_dru_stub = dru_min_w
         if "POWER" in net_classes_u and self.power_neckdown_width is not None and dru_min_w > self.power_neckdown_width:
             eff_dru_stub = self.power_neckdown_width
-        s_is_fp = bool(start_pad is not None and str(start_pad.get("ref") or "") in self.fine_pitch_refs)
-        g_is_fp = bool(goal_pad is not None and str(goal_pad.get("ref") or "") in self.fine_pitch_refs)
+        s_is_bga = bool(start_pad is not None and start_pad.get("is_bga_escape"))
+        g_is_bga = bool(goal_pad is not None and goal_pad.get("is_bga_escape"))
+        s_is_fp = s_is_bga or bool(start_pad is not None and str(start_pad.get("ref") or "") in self.fine_pitch_refs)
+        g_is_fp = g_is_bga or bool(goal_pad is not None and str(goal_pad.get("ref") or "") in self.fine_pitch_refs)
         s_floor = max(0.12 if s_is_fp else 0.15, eff_dru_stub)
         g_floor = max(0.12 if g_is_fp else 0.15, eff_dru_stub)
         s_stub_w = width if start_pad_dim is None else min(width, max(s_floor, start_pad_dim * (0.85 if s_is_fp else 0.95)))
@@ -6767,13 +6854,12 @@ class BoardRouter:
 
         _fp_via_corridor_penalty = self._via_corridor_scorer(net)
 
-        can_pwr_neck = (
-            "POWER" in net_classes_u
-            and self.power_neckdown_width is not None
+        can_neck = (
+            (("POWER" in net_classes_u and self.power_neckdown_width is not None) or s_is_bga or g_is_bga)
             and (s_stub_w > s_floor + 1e-6 or g_stub_w > g_floor + 1e-6)
         )
         stub_attempts = [(s_stub_w, g_stub_w)]
-        if can_pwr_neck:
+        if can_neck:
             stub_attempts.append((min(s_stub_w, s_floor), min(g_stub_w, g_floor)))
 
         for cur_sw, cur_gw in stub_attempts:
@@ -6816,9 +6902,9 @@ class BoardRouter:
                     return None
 
         best: tuple[float, float] | None = None
-        for try_stub in (False, True):
+        for try_stub, avoid_corr in ((False, True), (False, False), (True, False)):
             for gstep, deg_step in ((0.2, 15), (0.1, 10), (0.05, 5)):
-                for r in (0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55, 1.65, 1.75, 1.85, 1.95, 1.98):
+                for r in (0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55, 1.65, 1.75, 1.85, 1.95, 1.98, 0.75, 0.65, 0.55):
                     for deg in range(0, 360, deg_step):
                         ang = math.radians(deg)
                         gx = _rf(round((vx + r * math.cos(ang)) / gstep) * gstep)
@@ -6826,6 +6912,7 @@ class BoardRouter:
                         if (
                             math.hypot(vx - gx, vy - gy) <= 1.98
                             and not any(math.hypot(gx - vx0, gy - vy0) < self.via_size + 0.15 for _, vx0, vy0, _ in self.vias)
+                            and (not avoid_corr or not self._via_hits_fp_corridor(gnd_net, gx, gy))
                             and self.point_ok(
                                 gnd_net, self.layers[0], gx, gy, self.via_radius, is_via=True, stub_mode=try_stub
                             )
@@ -7116,12 +7203,12 @@ class BoardRouter:
         max_bx = max(pt[0] for pt in meander_pts)
         max_by = max(pt[1] for pt in meander_pts)
 
-        if self.fp_corridor_bins and layer in ("F.Cu", "B.Cu"):
+        if self.fp_corridor_bins and (layer in ("F.Cu", "B.Cu") or bool(self.bga_escape_anchors)):
             partner = self.pair_partner.get(short_net)
             for gx_c in range(int((min_bx - 0.8) // 2), int((max_bx + 0.8) // 2) + 1):
                 for gy_c in range(int((min_by - 0.8) // 2), int((max_by + 0.8) // 2) + 1):
                     for ply, pnet, ax, ay, bx, by, is_inward in self.fp_corridor_bins.get((gx_c, gy_c), ()):
-                        if is_inward or ply != layer or pnet == short_net or (partner and pnet == partner):
+                        if is_inward or ply != layer or pnet == short_net or (partner and pnet == partner) or pnet in self.completed_nets:
                             continue
                         need_c = hw + self.req_clearance(short_net, pnet) + 0.15
                         if any(segment_to_segment_dist(a, b, (ax, ay), (bx, by)) < need_c for a, b in segs):
@@ -7164,6 +7251,7 @@ class BoardRouter:
         min_amp_mm: float = _MIN_MEANDER_AMP_MM,
     ) -> list[tuple[float, float]] | None:
         """Build a uniform-amplitude, uniform-pitch 45-deg trombone meander train (default amp >= 0.40 mm)."""
+        x1, y1, x2, y2, flipped = _canonicalize_meander_seg(x1, y1, x2, y2)
         L = math.hypot(x2 - x1, y2 - y1)
         if L < 1.35 or diff <= 0.02:
             return None
@@ -7256,11 +7344,78 @@ class BoardRouter:
                             gain = n * gain_per_mm * h_try
                             cand_score = (round(abs(diff - gain), 4), 0 if min_amp_mm <= h_try <= 1.30 else 1, abs(h_try - 0.80))
                             if abs(diff - gain) <= 0.08 and min_amp_mm <= h_try <= 1.35:
-                                return pts_inner
+                                return list(reversed(pts_inner)) if flipped else pts_inner
                             if best_score is None or cand_score < best_score:
                                 best_score = cand_score
                                 best_pts = pts_inner
                             break
+        return list(reversed(best_pts)) if (flipped and best_pts is not None) else best_pts
+
+    def _try_chamfered_trombone_train(
+        self,
+        short_net: str,
+        layer: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        diff: float,
+        width: float,
+        best_pts: list[tuple[float, float]] | None,
+        best_gain: float,
+    ) -> list[tuple[float, float]] | None:
+        """Multi-lobe 45-degree chamfered U-trombone train for compact high-density channels."""
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 1.8 or diff < 0.6:
+            return best_pts
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        nx_u, ny_u = -uy, ux
+        hw = 0.5 * width
+        min_self_c2c = width + max(0.16, self.base_clearance)
+        c = round(max(0.225, min_self_c2c / math.sqrt(2.0) + 0.01), 3)
+        min_leg = round(min_self_c2c + 0.02, 3)
+        flat_top = max(0.28, min_self_c2c + 0.02)
+        pitch_gap = max(0.30, min_self_c2c + 0.02)
+        end_margin = max(0.14, 0.85 * width)
+        lobe_span = 4.0 * c + flat_top
+        avail = L - 2.0 * end_margin
+        max_n = min(14, int((avail + pitch_gap + 1e-9) // (lobe_span + pitch_gap)))
+        base_gain = 4.0 * (math.sqrt(2.0) - 1.0) * c
+        for n in range(max_n, 1, -1):
+            total_span = n * lobe_span + (n - 1) * pitch_gap
+            if total_span > avail + 1e-6:
+                continue
+            leg_ideal = 0.5 * (diff / n - base_gain)
+            if leg_ideal < min_leg - 0.01:
+                continue
+            leg_cap = min(max(leg_ideal, min_leg), 2.5)
+            for raw_lv in (leg_cap, 0.85 * leg_cap, 0.70 * leg_cap, 0.55, 0.42, min_leg):
+                leg = round(max(min_leg, round(raw_lv / 0.02) * 0.02), 4)
+                if leg > leg_cap + 0.025:
+                    continue
+                gain = n * (2.0 * leg + base_gain)
+                if gain > diff + 0.03 or (gain <= best_gain + 0.05 and gain < diff - 0.15):
+                    continue
+                s_start = max(end_margin, min(L - end_margin - total_span, 0.5 * (L - total_span)))
+                for sign in (1.0, -1.0):
+                    pts_inner: list[tuple[float, float]] = []
+                    for k in range(n):
+                        s0 = s_start + k * (lobe_span + pitch_gap)
+                        pA = (_rf(x1 + ux * s0), _rf(y1 + uy * s0))
+                        pB = (_rf(x1 + ux * (s0 + c) + sign * nx_u * c), _rf(y1 + uy * (s0 + c) + sign * ny_u * c))
+                        pB2 = (_rf(pB[0] + sign * nx_u * leg), _rf(pB[1] + sign * ny_u * leg))
+                        pC1 = (_rf(pB2[0] + ux * c + sign * nx_u * c), _rf(pB2[1] + uy * c + sign * ny_u * c))
+                        pC2 = (_rf(pC1[0] + ux * flat_top), _rf(pC1[1] + uy * flat_top))
+                        pD1 = (_rf(pC2[0] + ux * c - sign * nx_u * c), _rf(pC2[1] + uy * c - sign * ny_u * c))
+                        pD2 = (_rf(pD1[0] - sign * nx_u * leg), _rf(pD1[1] - sign * ny_u * leg))
+                        pE = (_rf(x1 + ux * (s0 + lobe_span)), _rf(y1 + uy * (s0 + lobe_span)))
+                        pts_inner.extend((pA, pB, pB2, pC1, pC2, pD1, pD2, pE))
+                    if self._check_meander_polyline_ok(short_net, layer, x1, y1, x2, y2, pts_inner, hw):
+                        if abs(diff - gain) <= 0.15:
+                            return pts_inner
+                        if gain > best_gain:
+                            best_gain, best_pts = gain, pts_inner
+                        break
         return best_pts
 
     def _try_chamfered_trombone_on_segment(
@@ -7275,6 +7430,7 @@ class BoardRouter:
         width: float,
     ) -> list[tuple[float, float]] | None:
         """Build a 45-degree chamfered U-trombone (135-deg interior bends) for large skews (>= 0.6 mm)."""
+        x1, y1, x2, y2, flipped = _canonicalize_meander_seg(x1, y1, x2, y2)
         L = math.hypot(x2 - x1, y2 - y1)
         if L < 1.8 or diff < 0.6:
             return None
@@ -7305,6 +7461,7 @@ class BoardRouter:
             leg_cands = [0.25]
 
         best_err: float | None = None
+        best_gain = 0.0
         best_pts: list[tuple[float, float]] | None = None
         for leg in leg_cands:
             seen_starts: list[float] = []
@@ -7327,12 +7484,17 @@ class BoardRouter:
                         gain = 2.0 * leg + base_gain
                         err = abs(diff - gain)
                         if err <= 0.15:
-                            return pts_inner
+                            return list(reversed(pts_inner)) if flipped else pts_inner
                         if best_err is None or err < best_err:
                             best_err = err
+                            best_gain = gain
                             best_pts = pts_inner
                         break
-        return best_pts
+        if best_pts is None or abs(diff - best_gain) > 0.15:
+            best_pts = self._try_chamfered_trombone_train(
+                short_net, layer, x1, y1, x2, y2, diff, width, best_pts, best_gain,
+            )
+        return list(reversed(best_pts)) if (flipped and best_pts is not None) else best_pts
 
     def _try_uniform_diff_meander(
         self, cand_routes, short_net, active_rejected, diff, eff_min_amp, p_net, n_net, mode, diff_main, diff_raw,
@@ -7680,7 +7842,12 @@ class BoardRouter:
                     if q.get("ptype") == "smd" and any(
                         math.hypot(vx - q["x"], vy - q["y"]) <= 0.08 for vx, vy, _ in existing_net_vias
                     ):
-                        uniq[ui] = {**q, "ptype": "thru_hole", "layers": list(self.layers)}
+                        uniq[ui] = {
+                            **q,
+                            "ptype": "thru_hole",
+                            "layers": list(self.layers),
+                            "_bga_fanned": bool(q.get("_bga_fanned")) or (id(q) in self.bga_fanned_pad_ids),
+                        }
                         upgraded_vip = True
             via_nodes: list[dict[str, Any]] = []
             for idx_v, (vx, vy, vrad) in enumerate(existing_net_vias):
@@ -7748,8 +7915,15 @@ class BoardRouter:
                 and len(self.signal_layers) > 1
                 and ((not allow_vias) or (set(layers) != set(self.signal_layers)))
             )
-            cap1 = (min(exp_cap, 15000) if exp_cap is not None else 15000) if (use_strict or will_fallback_vias) else exp_cap
+            strict_cap = 45000 if net in self._lg_all_nets else 15000
+            cap1 = (min(exp_cap, strict_cap) if exp_cap is not None else strict_cap) if (use_strict or will_fallback_vias) else exp_cap
             cap2 = (min(exp_cap, 18000) if exp_cap is not None else 18000) if will_fallback_vias else exp_cap
+            shared_lys = [ly for ly in layers if ly in c_node["layers"] and ly in r_node["layers"]]
+            eff_pref = (
+                shared_lys[0]
+                if (len(shared_lys) == 1 and (c_node.get("is_bga_escape") or r_node.get("is_bga_escape")))
+                else prefer_layer
+            )
             ok_p = self.astar_route(
                 net,
                 (c_node["x"], c_node["y"]),
@@ -7757,7 +7931,7 @@ class BoardRouter:
                 width,
                 layers,
                 allow_vias=allow_vias,
-                prefer_layer=prefer_layer,
+                prefer_layer=eff_pref,
                 gnd_stitch_on_via=gnd_stitch,
                 start_esc=c_esc,
                 goal_esc=r_esc,
@@ -7780,7 +7954,7 @@ class BoardRouter:
                     width,
                     layers,
                     allow_vias=allow_vias,
-                    prefer_layer=prefer_layer,
+                    prefer_layer=eff_pref,
                     gnd_stitch_on_via=gnd_stitch,
                     start_esc=c_esc,
                     goal_esc=r_esc,
@@ -8016,6 +8190,7 @@ class BoardRouter:
             or ("POWER" in {c.upper() for c in self.rules.net_classes(net)})
             or (net in self.hs_nets)
             or (net in self.diff_net_to_pair)
+            or (net in self._lg_all_nets)
         )
 
         _try_pair = self._mst_connection_strategy(
@@ -8035,10 +8210,11 @@ class BoardRouter:
                 return 0.0
             if node.get("is_bga_escape"):
                 return -30.0 if _pad_degree(node) <= 1 else 5.0
-            if id(node) in self.bga_fanned_pad_ids:
+            if bool(node.get("_bga_fanned")) or (id(node) in self.bga_fanned_pad_ids):
                 return 30.0
             if str(node.get("ref") or "").startswith("VIA_") and any(
-                id(m) in self.bga_fanned_pad_ids and math.hypot(node["x"] - m["x"], node["y"] - m["y"]) <= 0.85
+                (bool(m.get("_bga_fanned")) or (id(m) in self.bga_fanned_pad_ids))
+                and math.hypot(node["x"] - m["x"], node["y"] - m["y"]) <= 0.85
                 for m in island
             ):
                 return 30.0
@@ -8048,11 +8224,16 @@ class BoardRouter:
         if is_diff_net and 3 <= len(islands) <= 8:
             chain_result = self._route_mst_chain(islands, _try_pair, net, ok_all, _pad_degree, _bga_node_bias)
             if chain_result is not None:
+                if chain_result:
+                    self.completed_nets.add(net)
                 return chain_result
 
-        return self._route_mst_branches(
+        done = self._route_mst_branches(
             rem_islands, connected, _try_pair, net, ok_all, is_diff_net, _pad_degree, _bga_node_bias,
         )
+        if done:
+            self.completed_nets.add(net)
+        return done
 
     def _residual_island_probe(self, net, uniq):
         def _aug_islands() -> list[list[dict[str, Any]]]:
@@ -8061,7 +8242,12 @@ class BoardRouter:
             if not existing_vias and not esc_anchors:
                 return self._net_connected_islands(net, uniq)
             eff_uniq = [
-                {**q, "ptype": "thru_hole", "layers": list(self.layers)}
+                {
+                    **q,
+                    "ptype": "thru_hole",
+                    "layers": list(self.layers),
+                    "_bga_fanned": bool(q.get("_bga_fanned")) or (id(q) in self.bga_fanned_pad_ids),
+                }
                 if q.get("ptype") == "smd" and any(
                     math.hypot(vx - q["x"], vy - q["y"]) <= 0.08 for vx, vy, _ in existing_vias
                 )
@@ -8261,8 +8447,10 @@ class BoardRouter:
                 avail_layers = ded_planes + [ly for ly in self.signal_layers if ly not in ded_planes]
         prev_exp = self.max_expansions_override
         prev_hparams = self.hparams
-        self.hparams = replace(prev_hparams, heuristic_weight=1.0, corridor_penalty=0.0)
-        self.max_expansions_override = max(prev_exp or 0, 250000 if self.has_ultra_fine_pitch else 50000)
+        prev_hist = self.history_cost
+        self.history_cost = {}
+        self.hparams = replace(prev_hparams, heuristic_weight=1.18)
+        self.max_expansions_override = max(prev_exp or 0, 80000 if self.has_ultra_fine_pitch else 50000)
         try:
             self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
             ok_clean = self.route_net_mst(
@@ -8274,6 +8462,8 @@ class BoardRouter:
                 self.failed_connections = [fc for fc in self.failed_connections if str(fc.get("net") or "") != net]
                 return True
             self._restore_router_state(snap)
+            self.hparams = replace(prev_hparams, heuristic_weight=1.08, corridor_penalty=0.0)
+            self.max_expansions_override = max(prev_exp or 0, 120000 if self.has_ultra_fine_pitch else 50000)
 
             ok = False
             try_layers = [eff_alt] + [ly for ly in avail_layers if ly != eff_alt]
@@ -8296,6 +8486,7 @@ class BoardRouter:
         finally:
             self.max_expansions_override = prev_exp
             self.hparams = prev_hparams
+            self.history_cost = prev_hist
 
         if not ok or len(_aug_islands()) > 1:
             self._restore_router_state(snap)
@@ -9972,10 +10163,18 @@ def _charge_pathfinder_history(aabbs, sig_layers, router, hist_step, endpoint_pt
 
 def _select_pathfinder_victims(
     router, aabbs, endpoint_pts, is_recovery_mode, seen_fnets, victim_cap, any_diff_failed, diff_route_cfg,
-    net_route_cfg,
+    net_route_cfg, *,
+    lg_nets: set[str] | None = None,
+    lg_prio_nets: set[str] | None = None,
+    any_lg_failed: bool = False,
+    any_lg_prio_failed: bool = False,
 ):
     def _rippable_item_for_net(snet: str) -> tuple[str, str] | None:
         if not snet or snet in seen_fnets:
+            return None
+        if lg_prio_nets and snet in lg_prio_nets and not any_lg_prio_failed:
+            return None
+        if lg_nets and snet in lg_nets and not any_lg_failed:
             return None
         item = ("diff", router.diff_net_to_pair[snet]) if snet in router.diff_net_to_pair else ("net", snet)
         if item[0] == "diff" and (not any_diff_failed or item[1] not in diff_route_cfg):
@@ -10131,9 +10330,21 @@ def _pathfinder_failure_regions(router, diff_route_cfg, net_route_cfg):
 
 def _reroute_pathfinder_selection(
     failed_items, victims, diff_route_cfg, router, _ensure_single_cfg, is_recovery_mode, diff_reports_by_base,
-    net_route_cfg,
+    net_route_cfg, *,
+    lg_nets: set[str] | None = None,
+    lg_prio_nets: set[str] | None = None,
 ):
-    for kind, name in failed_items + victims:
+    def _rr_key(it: tuple[str, str]) -> int:
+        if it[0] == "diff":
+            return 0
+        if lg_prio_nets and it[1] in lg_prio_nets:
+            return 1
+        if lg_nets and it[1] in lg_nets:
+            return 2
+        return 3
+
+    reroute_order = sorted(failed_items + victims, key=_rr_key)
+    for kind, name in reroute_order:
         if kind == "diff":
             dcfg = diff_route_cfg[name]
             router._rip_up_net(dcfg["p_net"])
@@ -10143,11 +10354,11 @@ def _reroute_pathfinder_selection(
             router._rip_up_net(name, allow_preloaded_unlocked=is_recovery_mode)
     router.failed_connections = []
     if is_recovery_mode:
-        reroute_nets = {name for kind, name in (failed_items + victims) if kind == "net"}
+        reroute_nets = {name for kind, name in reroute_order if kind == "net"}
         if reroute_nets:
             router.fanout_residual_fine_pitch_belly_pins(reroute_nets)
             router.flush_pending_stitch_vias()
-    for kind, name in failed_items + victims:
+    for kind, name in reroute_order:
         if kind == "diff":
             _route_diff_pair_item(router, name, diff_route_cfg[name], diff_reports_by_base)
         else:
@@ -10185,6 +10396,7 @@ def _run_pathfinder_reroute(
         router.hparams = replace(prev_hparams, heuristic_weight=1.05)
     is_ufp_ml = router.has_ultra_fine_pitch and len(router.layers) >= 2
     hist_step = float((hparams or router.hparams).history_cost_step)
+    lg_all, lg_prio = _router_length_group_nets(router)
 
     _ensure_single_cfg = _single_reroute_config_factory(net_route_cfg, rules, router, sig_layers, default_layer)
 
@@ -10202,7 +10414,9 @@ def _run_pathfinder_reroute(
             if not failed_items:
                 break
             any_diff_failed = any(k == "diff" for k, _ in failed_items)
-            congested_rr = len(failed_items) > 4
+            any_lg_failed = any(k == "net" and n in lg_all for k, n in failed_items)
+            any_lg_prio_failed = any(k == "net" and n in lg_prio for k, n in failed_items)
+            congested_rr = len(failed_items) > 8
             if is_recovery_mode:
                 router.max_expansions_override = min(prev_max_exp or 15000, 15000)
             elif is_ufp_ml:
@@ -10219,12 +10433,15 @@ def _run_pathfinder_reroute(
             victims = _select_pathfinder_victims(
                 router, aabbs, endpoint_pts, is_recovery_mode, seen_fnets, victim_cap, any_diff_failed,
                 diff_route_cfg, net_route_cfg,
+                lg_nets=lg_all, lg_prio_nets=lg_prio,
+                any_lg_failed=any_lg_failed, any_lg_prio_failed=any_lg_prio_failed,
             )
             if not victims and rr_round > 1:
                 break
             _reroute_pathfinder_selection(
                 failed_items, victims, diff_route_cfg, router, _ensure_single_cfg, is_recovery_mode,
                 diff_reports_by_base, net_route_cfg,
+                lg_nets=lg_all, lg_prio_nets=lg_prio,
             )
             cur_failed = len(router.failed_connections)
             cur_failed_nets = {str(fc.get("net") or "") for fc in router.failed_connections}
@@ -10573,6 +10790,36 @@ def _prepare_package_fanout(is_recovery_mode, router, contract, target_nets):
     return bga_report
 
 
+def _canonicalize_meander_seg(
+    x1: float, y1: float, x2: float, y2: float,
+) -> tuple[float, float, float, float, bool]:
+    """Orient segment consistently so parallel meanders bulge in the same world direction."""
+    flip = (x1 < x2 - 1e-4) if abs(x2 - x1) >= abs(y2 - y1) else (y1 > y2 + 1e-4)
+    return (x2, y2, x1, y1, True) if flip else (x1, y1, x2, y2, False)
+
+
+def _router_length_group_nets(router: BoardRouter) -> tuple[set[str], set[str]]:
+    """Return `(all_lg_nets, prio_lg_nets)` where `prio_lg_nets` includes reference nets and `_P`/`_N` complements."""
+    all_lg: set[str] = set()
+    prio_lg: set[str] = set()
+    for lg in ((router.contract or {}).get("length_groups") or ()):
+        if not isinstance(lg, dict):
+            continue
+        ref_n = str(lg.get("reference_net") or "").strip()
+        members = {str(m or "").strip() for m in (lg.get("members") or ()) if str(m or "").strip()}
+        if ref_n:
+            all_lg.add(ref_n)
+            prio_lg.add(ref_n)
+            for sfx, opp in (("_P", "_N"), ("_N", "_P"), ("+", "-"), ("-", "+")):
+                if ref_n.endswith(sfx):
+                    comp = ref_n[: -len(sfx)] + opp
+                    if comp in members:
+                        prio_lg.add(comp)
+                    break
+        all_lg.update(members)
+    return all_lg, prio_lg
+
+
 def _classify_routing_tiers(target_nets, router, rules):
     # Classify nets into ordered routing tiers
     rf_clk_nets: list[str] = []
@@ -10583,16 +10830,7 @@ def _classify_routing_tiers(target_nets, router, rules):
 
     candidate_nets = sorted(target_nets) if target_nets is not None else sorted(router.net_pads.keys())
     diff_nets_set = set(router.diff_net_to_pair.keys())
-    length_group_nets: set[str] = set()
-    for lg in ((router.contract or {}).get("length_groups") or ()):
-        if isinstance(lg, dict):
-            ref_n = str(lg.get("reference_net") or "").strip()
-            if ref_n:
-                length_group_nets.add(ref_n)
-            for m in (lg.get("members") or ()):
-                ms = str(m or "").strip()
-                if ms:
-                    length_group_nets.add(ms)
+    length_group_nets, _ = _router_length_group_nets(router)
 
     for net in candidate_nets:
         if len(router.net_pads.get(net) or ()) < 2:
@@ -10611,7 +10849,59 @@ def _classify_routing_tiers(target_nets, router, rules):
         else:
             low_speed_nets.append(net)
 
-    low_speed_nets.sort(key=lambda n: (_net_hpwl(router.net_pads[n]), n))
+    def _avg_y(net_name: str) -> float:
+        ancs = router.bga_escape_anchors.get(net_name) or ()
+        if ancs:
+            return sum(float(ay) for _, _, ay in ancs) / len(ancs)
+        pads = router.net_pads.get(net_name) or ()
+        return (sum(float(p["y"]) for p in pads) / len(pads)) if pads else 0.0
+
+    def _dense_bga_y(net_name: str) -> float:
+        ancs = router.bga_escape_anchors.get(net_name) or ()
+        if ancs and router.bga_bboxes:
+            mbx0, mby0, mbx1, mby1 = max(
+                router.bga_bboxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])
+            )
+            mcx, mcy = 0.5 * (mbx0 + mbx1), 0.5 * (mby0 + mby1)
+            return float(min(ancs, key=lambda a: math.hypot(a[1] - mcx, a[2] - mcy))[2])
+        return _avg_y(net_name)
+
+    def _is_bga2bga(net_name: str) -> bool:
+        return len(router.bga_escape_anchors.get(net_name) or ()) >= 2
+
+    def _is_bga_local(net_name: str) -> bool:
+        return (
+            len(router.bga_escape_anchors.get(net_name) or ()) == 1
+            and _net_hpwl(router.net_pads[net_name]) <= 24.0
+        )
+
+    def _is_fcu_b2b(net_name: str) -> bool:
+        ancs = router.bga_escape_anchors.get(net_name) or ()
+        return len(ancs) >= 2 and all(ly == "F.Cu" for ly, _, _ in ancs)
+
+    bga_cy = (
+        sum(0.5 * (by0 + by1) for _, by0, _, by1 in router.bga_bboxes) / len(router.bga_bboxes)
+        if router.bga_bboxes
+        else 0.0
+    )
+    spi_nets.sort(
+        key=lambda n: (
+            0 if n not in length_group_nets else 1,
+            -round(_dense_bga_y(n), 2) if n in length_group_nets else 0.0,
+            -round(_avg_y(n), 2) if n in length_group_nets else 0.0,
+            _net_hpwl(router.net_pads[n]),
+            n,
+        )
+    )
+    low_speed_nets.sort(
+        key=lambda n: (
+            0 if _is_fcu_b2b(n) else (1 if _is_bga2bga(n) else (2 if _is_bga_local(n) else 3)),
+            round(abs(_dense_bga_y(n) - bga_cy), 2) if _is_bga2bga(n) else 0.0,
+            round(_dense_bga_y(n), 2) if _is_bga2bga(n) else 0.0,
+            _net_hpwl(router.net_pads[n]),
+            n,
+        )
+    )
     return rf_clk_nets, spi_nets, low_speed_nets, power_nets, gnd_nets, candidate_nets, diff_nets_set
 
 
@@ -10714,7 +11004,7 @@ def _escape_residual_nets(critical_only, router, default_layer, diff_nets_set, n
             rn for rn in res_single_nets
             if "RF_50" not in {c.upper() for c in rules.net_classes(rn)}
         ]
-        if 1 <= len(res_single_nets) <= 3:
+        if 1 <= len(res_single_nets) <= 6:
             for rn in res_single_nets:
                 rcfg = net_route_cfg.get(rn) or {}
                 rw = float(rcfg.get("width") or router.net_track_width(rn))

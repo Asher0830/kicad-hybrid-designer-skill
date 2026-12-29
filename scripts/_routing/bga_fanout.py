@@ -514,7 +514,7 @@ def _register_bga_escape_anchor(
         dlen = math.hypot(dx, dy)
         if dlen > 1e-6:
             ux, uy = dx / dlen, dy / dlen
-            bx, by = _rf(ax + ux * 1.8), _rf(ay + uy * 1.8)
+            bx, by = _rf(ax + ux * 2.4), _rf(ay + uy * 2.4)
             ray_out = (layer, net, ax, ay, bx, by, False)
             bins = router.fp_corridor_bins
             for gx in range(int((min(ax, bx) - 1.0) // 2), int((max(ax, bx) + 1.0) // 2) + 1):
@@ -586,6 +586,87 @@ def _opposite_edge_of(dxy: tuple[int, int]) -> str:
     return {(0, -1): "S", (0, 1): "N", (-1, 0): "E", (1, 0): "W"}.get(dxy, "")
 
 
+def _dir_to_edge(dxy: tuple[int, int]) -> str:
+    return {(0, -1): "N", (0, 1): "S", (-1, 0): "W", (1, 0): "E"}.get(dxy, "")
+
+
+def _length_group_priority_nets(router: Any) -> tuple[set[str], set[str]]:
+    all_nets: set[str] = set()
+    prio_nets: set[str] = set()
+    for group in (getattr(router, "contract", None) or {}).get("length_groups") or ():
+        if not isinstance(group, dict):
+            continue
+        ref_net = str(group.get("reference_net") or "").strip()
+        members = {str(m or "").strip() for m in (group.get("members") or ()) if str(m or "").strip()}
+        if ref_net:
+            all_nets.add(ref_net)
+            prio_nets.add(ref_net)
+            for sfx, opp in (("_P", "_N"), ("_N", "_P"), ("+", "-"), ("-", "+")):
+                if ref_net.endswith(sfx):
+                    comp = ref_net[: -len(sfx)] + opp
+                    if comp in members:
+                        prio_nets.add(comp)
+                    break
+        all_nets.update(members)
+    return all_nets, prio_nets
+
+
+def _length_group_nets(router: Any) -> set[str]:
+    return _length_group_priority_nets(router)[0]
+
+
+def _corner_quadrant_dir(
+    vx: float,
+    vy: float,
+    d0: tuple[int, int],
+    bbox: tuple[float, float, float, float],
+    pitch: float,
+    eff_avoid: set[str] | None,
+) -> tuple[int, int] | None:
+    bx0, by0, bx1, by1 = bbox
+    bw, bh = bx1 - bx0, by1 - by0
+    if min(bw, bh) < 10.0 * pitch or max(bw, bh) > 1.3 * min(bw, bh) or d0 == (0, 0):
+        return None
+    if d0[0] != 0:
+        d_prim = (vx - bx0) if d0[0] < 0 else (bx1 - vx)
+        d_n, d_s = vy - by0, by1 - vy
+        perp_dir, d_perp, perp_edge = ((0, -1), d_n, "N") if d_n <= d_s else ((0, 1), d_s, "S")
+    else:
+        d_prim = (vy - by0) if d0[1] < 0 else (by1 - vy)
+        d_w, d_e = vx - bx0, bx1 - vx
+        perp_dir, d_perp, perp_edge = ((-1, 0), d_w, "W") if d_w <= d_e else ((1, 0), d_e, "E")
+    if d_perp <= d_prim + 0.05 and d_perp <= 3.6 * pitch and perp_edge not in (eff_avoid or ()):
+        return perp_dir
+    return None
+
+
+def _edge_blocked_by_diff(
+    edge: str,
+    px: float,
+    py: float,
+    diff_edges: set[str],
+    diff_sigs: list[tuple[float, float]] | None,
+    pitch: float,
+) -> bool:
+    if edge not in diff_edges:
+        return False
+    if diff_sigs is None:
+        return True
+    return any(math.hypot(px - sx, py - sy) <= 1.15 * pitch for sx, sy in diff_sigs)
+
+
+def _commit_bfs_escape(
+    router: Any,
+    net: str,
+    esc_layer: str,
+    bfs_pts: list[tuple[float, float]],
+    w_sig: float,
+) -> None:
+    router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
+    bdir = (bfs_pts[-1][0] - bfs_pts[-2][0], bfs_pts[-1][1] - bfs_pts[-2][1])
+    _register_bga_escape_anchor(router, net, esc_layer, bfs_pts[-1][0], bfs_pts[-1][1], dir_xy=bdir)
+
+
 def _route_inner_escape_stub(
     router: Any,
     net: str,
@@ -601,7 +682,23 @@ def _route_inner_escape_stub(
     pad_layer: str = "F.Cu",
 ) -> bool:
     eff_avoid = avoid_exit_edges if esc_layer == pad_layer else None
-    for dxy in dirs[:2]:
+    d0 = dirs[0] if dirs else (0, 0)
+    bx0, by0, bx1, by1 = bbox
+    bw, bh = bx1 - bx0, by1 - by0
+    in_lg = net in _length_group_nets(router)
+    far_long_back = (not in_lg) and (
+        (d0[0] != 0 and bh > 1.3 * bw and (vx - 0.5 * (bx0 + bx1)) * d0[0] < -0.25 * pitch)
+        or (d0[1] != 0 and bw > 1.3 * bh and (vy - 0.5 * (by0 + by1)) * d0[1] < -0.25 * pitch)
+    )
+    if far_long_back:
+        eff_dirs = [(-d0[0], -d0[1]), *(d for d in dirs if d != (-d0[0], -d0[1]))]
+    else:
+        qdir = None if in_lg else _corner_quadrant_dir(vx, vy, d0, bbox, pitch, avoid_exit_edges)
+        if qdir not in dirs[:2]:
+            qdir = None
+        eff_dirs = [qdir, *(d for d in dirs if d != qdir)] if qdir is not None else list(dirs)
+    first_walks = eff_dirs[:1] if (in_lg and not far_long_back) else eff_dirs[:2]
+    for dxy in first_walks:
         pts, _, exited = _walk_outer_corridor(
             router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=eff_avoid
         )
@@ -609,30 +706,58 @@ def _route_inner_escape_stub(
             router.commit_polyline(net, esc_layer, pts, w_sig, role="fanout")
             _register_bga_escape_anchor(router, net, esc_layer, pts[-1][0], pts[-1][1], dir_xy=dxy)
             return True
-    opp_edge = _opposite_edge_of(dirs[0]) if dirs else ""
+    opp_edge = "" if far_long_back else (_opposite_edge_of(d0) if dirs else "")
     pref_pops = 2000 if pitch < 0.95 else 900
     fallback_pops = 1200 if pitch < 0.95 else 450
+    prim_edge = _opposite_edge_of((-d0[0], -d0[1])) if dirs else ""
+    if in_lg and not far_long_back and prim_edge and prim_edge not in (eff_avoid or ()):
+        prim_avoid = set(eff_avoid or ()) | ({"N", "S", "E", "W"} - {prim_edge})
+        bfs_pts, _, exited = _bfs_bga_escape(
+            router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, eff_dirs,
+            avoid_exit_edges=prim_avoid, max_pops=pref_pops,
+        )
+        if exited and len(bfs_pts) >= 2:
+            _commit_bfs_escape(router, net, esc_layer, bfs_pts, w_sig)
+            return True
+    if in_lg and not far_long_back:
+        for dxy in eff_dirs[1:2]:
+            pts, _, exited = _walk_outer_corridor(
+                router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=eff_avoid
+            )
+            if exited:
+                router.commit_polyline(net, esc_layer, pts, w_sig, role="fanout")
+                _register_bga_escape_anchor(router, net, esc_layer, pts[-1][0], pts[-1][1], dir_xy=dxy)
+                return True
+    quad_edges = {
+        e for e in (_dir_to_edge(eff_dirs[0]), _dir_to_edge(eff_dirs[1]))
+        if e and e not in (eff_avoid or ())
+    } if len(eff_dirs) >= 2 else set()
+    if not far_long_back and quad_edges:
+        quad_avoid = set(eff_avoid or ()) | ({"N", "S", "E", "W"} - quad_edges)
+        bfs_pts, _, exited = _bfs_bga_escape(
+            router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, eff_dirs,
+            avoid_exit_edges=quad_avoid, max_pops=pref_pops,
+        )
+        if exited and len(bfs_pts) >= 2:
+            _commit_bfs_escape(router, net, esc_layer, bfs_pts, w_sig)
+            return True
     if opp_edge and opp_edge not in (eff_avoid or ()):
         pref_avoid = set(eff_avoid or ()) | {opp_edge}
         bfs_pts, _, exited = _bfs_bga_escape(
-            router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
+            router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, eff_dirs,
             avoid_exit_edges=pref_avoid, max_pops=pref_pops,
         )
         if exited and len(bfs_pts) >= 2:
-            router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
-            bdir = (bfs_pts[-1][0] - bfs_pts[-2][0], bfs_pts[-1][1] - bfs_pts[-2][1])
-            _register_bga_escape_anchor(router, net, esc_layer, bfs_pts[-1][0], bfs_pts[-1][1], dir_xy=bdir)
+            _commit_bfs_escape(router, net, esc_layer, bfs_pts, w_sig)
             return True
     bfs_pts, _, exited = _bfs_bga_escape(
-        router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, dirs,
+        router, net, esc_layer, [(vx, vy)], max(0.4, 0.5 * pitch), bbox, w_sig, eff_dirs,
         avoid_exit_edges=eff_avoid, max_pops=fallback_pops,
     )
     if exited and len(bfs_pts) >= 2:
-        router.commit_polyline(net, esc_layer, bfs_pts, w_sig, role="fanout")
-        bdir = (bfs_pts[-1][0] - bfs_pts[-2][0], bfs_pts[-1][1] - bfs_pts[-2][1])
-        _register_bga_escape_anchor(router, net, esc_layer, bfs_pts[-1][0], bfs_pts[-1][1], dir_xy=bdir)
+        _commit_bfs_escape(router, net, esc_layer, bfs_pts, w_sig)
         return True
-    for dxy in dirs[2:]:
+    for dxy in eff_dirs[2:]:
         pts, _, exited = _walk_outer_corridor(
             router, net, esc_layer, (vx, vy), dxy, bbox, w_sig, avoid_exit_edges=eff_avoid
         )
@@ -684,6 +809,9 @@ def _escape_ring0_bga_signal(
     w_sig: float,
     diff_edges: set[str],
     bbox: tuple[float, float, float, float] | None = None,
+    *,
+    diff_sigs: list[tuple[float, float]] | None = None,
+    pitch: float = 0.8,
 ) -> bool:
     pad, net = ball["pad"], ball["net"]
     if ball["ring_idx"] != 0 or ball["is_diff"] or ball["is_power"]:
@@ -692,17 +820,17 @@ def _escape_ring0_bga_signal(
         return False
     if (str(pad.get("ref") or ""), str(pad.get("pnum") or "")) in router.locked_pad_nets:
         return False
+    px, py = float(pad["x"]), float(pad["y"])
     ix, iy = int(ball["ix"]), int(ball["iy"])
     out_dirs: list[tuple[int, int]] = []
-    if ix == 0 and "W" not in diff_edges:
+    if ix == 0 and not _edge_blocked_by_diff("W", px, py, diff_edges, diff_sigs, pitch):
         out_dirs.append((-1, 0))
-    if ix == nx - 1 and "E" not in diff_edges:
+    if ix == nx - 1 and not _edge_blocked_by_diff("E", px, py, diff_edges, diff_sigs, pitch):
         out_dirs.append((1, 0))
-    if iy == 0 and "N" not in diff_edges:
+    if iy == 0 and not _edge_blocked_by_diff("N", px, py, diff_edges, diff_sigs, pitch):
         out_dirs.append((0, -1))
-    if iy == ny - 1 and "S" not in diff_edges:
+    if iy == ny - 1 and not _edge_blocked_by_diff("S", px, py, diff_edges, diff_sigs, pitch):
         out_dirs.append((0, 1))
-    px, py = float(pad["x"]), float(pad["y"])
     hw = 0.5 * w_sig
     ign = {id(pad)}
     for odx, ody in out_dirs:
@@ -747,22 +875,33 @@ def _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edg
     cx, cy = float(pkg["cx"]), float(pkg["cy"])
     nx, ny = int(pkg["nx"]), int(pkg["ny"])
     defer_stubs = pitch < 0.95
+    lg_nets, lg_prio = _length_group_priority_nets(router)
     sig_balls = sorted([b for b in pkg["balls"] if not b["is_power"]], key=lambda b: (b["ring_idx"], b["net"], str(b["pad"]["pnum"])))
     pending_stubs = []
     for ball in sig_balls:
         pad, net = ball["pad"], ball["net"]
         if ball["ring_idx"] == 0:
-            if _escape_ring0_bga_signal(router, ball, nx, ny, pad_layer, float(router.net_track_width(net)), diff_edges, bbox=bbox):
+            if _escape_ring0_bga_signal(
+                router, ball, nx, ny, pad_layer, float(router.net_track_width(net)),
+                diff_edges, bbox=bbox, diff_sigs=diff_sigs, pitch=pitch,
+            ):
                 stats["escaped_inner_signals"] += 1
-            continue
+                continue
+            if ball["is_diff"] or not (eff_vip and pitch < 0.95):
+                continue
         if len(router.net_pads.get(net) or ()) < 2:
             continue
         if ball["is_diff"] and (router.forbid_diff_vias or ball["ring_idx"] <= 1):
             continue
         if (ref, str(pad.get("pnum") or "")) in router.locked_pad_nets:
             continue
-        start_li = (int(ball["ix"]) + int(ball["iy"])) % len(esc_layers)
-        ordered_esc_layers = esc_layers[start_li:] + esc_layers[:start_li]
+        partner_lys = [ly for ly, _, _ in (router.bga_escape_anchors.get(net) or ()) if ly in esc_layers]
+        if partner_lys:
+            pref_ly = partner_lys[0]
+            ordered_esc_layers = [pref_ly] + [ly for ly in esc_layers if ly != pref_ly]
+        else:
+            start_li = (int(ball["ix"]) + int(ball["iy"])) % len(esc_layers)
+            ordered_esc_layers = esc_layers[start_li:] + esc_layers[:start_li]
         esc_ly = ordered_esc_layers[0]
         w_sig = float(router.net_track_width(net))
         w_stub = max(0.12, min(w_sig, 0.16))
@@ -809,14 +948,37 @@ def _fanout_single_bga_signals(router, pkg, eff_vip, stats, esc_layers, diff_edg
                                 break
                         if ball["is_hs"]:
                             router.pending_stitch.append((ex, ey))
+    pending_stubs.sort(
+        key=lambda item: (
+            0 if item[0]["net"] in lg_prio else (1 if item[0]["net"] in lg_nets else 2),
+            -item[0]["ring_idx"] if item[0]["net"] in lg_nets else item[0]["ring_idx"],
+            item[0]["net"],
+            str(item[0]["pad"]["pnum"]),
+        )
+    )
     for ball, vx, vy, ordered_esc_layers, dirs, w_sig, avoid_edges in pending_stubs:
         w_esc = min(w_sig, 0.12) if defer_stubs else w_sig
+        try_layers = list(ordered_esc_layers)
+        if ball["ring_idx"] == 1 and pad_layer not in try_layers:
+            net_n = ball["net"]
+            p_ancs = router.bga_escape_anchors.get(net_n) or ()
+            peer_pads = [p for p in (router.net_pads.get(net_n) or ()) if p.get("ref") != ref]
+            local_smd = (not p_ancs) and bool(peer_pads) and all(
+                p.get("ptype") == "smd"
+                and pad_layer in (p.get("layers") or ())
+                and (router.fp_info.get(str(p.get("ref") or "")) or {}).get("pad_count", 0) < 16
+                for p in peer_pads
+            )
+            if local_smd or any(ly == pad_layer for ly, _, _ in p_ancs):
+                try_layers.insert(0, pad_layer)
+            else:
+                try_layers.append(pad_layer)
         if any(
             _route_inner_escape_stub(
                 router, ball["net"], try_ly, vx, vy, dirs, bbox, w_esc, pitch=pitch,
                 avoid_exit_edges=avoid_edges, pad_layer=pad_layer,
             )
-            for try_ly in ordered_esc_layers
+            for try_ly in try_layers
         ):
             stats["escaped_inner_signals"] += 1
         if ball["is_hs"]:
