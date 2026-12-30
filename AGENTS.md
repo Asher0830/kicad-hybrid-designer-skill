@@ -116,8 +116,8 @@ design.json (Contract v2)  [選配入口: import_schematic.py / import_pkg_pinou
 - `resources/contract.schema.json`：Contract v2 JSON Schema（含實驗性 `length_groups`）。
 - `resources/jlcpcb_rot_table.json`：JLCPCB CPL 封裝旋轉補償規則單一事實來源（SSOT）。
 - `resources/*.kicad_dru`：製程規則檔（`diy_water_wash`、`high_speed_4layer`、`high_voltage_creepage`、`power_motor_emc`、`rf_50ohm`）。
-- `resources/blocks/*.json`：可重用子電路積木（`diy_5v_check_header`、`esp32_min_sys`、`i2c_pullups`、`ldo_3v3_ams1117`、`usb_c_5v_cc`）。
-- `demo/`：`demo1_diy_pwm_driver`、`demo2_stm32_data_logger`、`demo3_artix7_fpga_carrier`、`scenario_b_sample` 與 `run_comparison.py` 比較基準腳本。
+- `resources/blocks/*.json`：可重用子電路積木（`buck_1v0_tlv62569`、`buck_1v8_tlv62569`、`buck_3v3_2a`、`can_rs485_transceiver`、`diy_5v_check_header`、`esp32_min_sys`、`i2c_pullups`、`ldo_1v8_1v0`、`ldo_3v3_ams1117`、`usb_c_5v_cc`、`usb_c_power_esd`）。
+- `demo/`：`demo1_diy_pwm_driver`、`demo2_stm32_data_logger`、`demo3_artix7_fpga_carrier`、`demo4_fpga_ddr3l_carrier`、`demo5_fpga_sfp_frontier`、`demo6_spartan7_ddr3l_devboard`、`scenario_b_sample` 與 `run_acceptance.py` / `compare_acceptance.py` / `run_comparison.py`。
 - `tests/`：單元與整合測試（含 `fixtures/`、`test_e2e_tier1..4_5` 及各功能／版本回歸測試）。
 
 ## 4. 硬性工程不變量（Invariants）

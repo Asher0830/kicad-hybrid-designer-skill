@@ -80,7 +80,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 | [Demo 4](./demo/demo4_fpga_ddr3l_carrier/design.json) | 6L VIPPO（`100×75 mm`） | `39 / 54` | **`32.5 s`** | **`0 / 0 / 0 / (0, 0)`** | `DDR3L_BYTE0` `11/11` 等長至 `0.0846 mm`（`<= 0.25 mm`）、`PI-001 = 0`、BOM/CPL/Gerber 全過 |
 | [Demo 6](./demo/demo6_spartan7_ddr3l_devboard/design.json) | 6L VIPPO（`115×85 mm`） | `94 / 124` | **`79.0 s`** | **`0 / 0 / 0 / (0, 0)`** | 雙 0.8 mm BGA、完整 16-bit DDR3L（`BYTE0` `0.1238 mm`、`BYTE1` `0.0860 mm`）、零豁免、`PI-001 = 0`、`SI-007 = 0`（[說明](./demo/demo6_spartan7_ddr3l_devboard/README.md)） |
 
-*\*Demo 3 的 `2*` 是兩處擁擠的 `+5V` `F.Cu<->B.Cu` 單孔 `PI-001` warning（`0` error，4 大鐵律仍全過；最新 KiCad 10.0.9 回歸實跑降至 `PI-001 = 1`、耗時 `35.0 s`）。Demo 5（[邊界測試檔](./demo/demo5_fpga_sfp_frontier/design.json)，`484`-ball + SFP+）會在前置檢查安全退出 `1` 並回報超出範圍。完整測試方法與數據見 [docs/acceptance.md](./docs/acceptance.md)。*
+*\*Demo 3 的 `2*` 是兩處擁擠的 `+5V` `F.Cu<->B.Cu` 單孔 `PI-001` warning（`0` error，4 大鐵律仍全過；最新 KiCad 10.0.9 回歸實跑降至 `PI-001 = 1`、耗時 `35.0 s`；Demo 4 達 `25.8 s` / `0.0702 mm` skew）。Demo 5（[邊界測試檔](./demo/demo5_fpga_sfp_frontier/design.json)，`484`-ball + SFP+）會在前置檢查安全退出 `1` 並回報超出範圍。完整測試方法與數據見 [docs/acceptance.md](./docs/acceptance.md)。*
 
 <a id="how-it-works"></a>
 
@@ -116,7 +116,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 1. **`erc_zero_errors`**：`kicad-cli sch erc` 錯誤數 `= 0`（純 PCB 模式明確標記略過）。
 2. **`routed_100_percent`**：`DRC 未連線 = 0`、AST `incomplete_nets = 0` 且 `同層短路 = 0`。
 3. **`drc_zero_errors`**：對照產出的 `.kicad_dru` 達成 `DRC 錯誤 = 0`（單面 DIY 另強制 `B.Cu` 零違規）。
-4. **`si_emc_zero_unwaived`**：`SI-001`..`SI-008`、`PI-001`、`BOM-001/002` 與 `CPL-001` 未豁免錯誤數 `= 0`。
+4. **`si_emc_zero_unwaived`**：`SI-001`..`SI-008` 與 `PI-001` 未豁免錯誤數 `= 0`（`BOM-001/002` 與 `CPL-001` 則於匯出及 `--audit-only` 同步稽核）。
 
 ### `reports/actionable_fixes.txt` 輸出示意
 
@@ -160,7 +160,7 @@ python ./scripts/run_pipeline.py --spec ./tests/fixtures/quickstart_usb_spi.json
 | **疊構與機構** | 自動挑 2L/4L 矩形板 | 指定 `fab.mode`（`diy-water-wash`、`jlcpcb-4l-highspeed`、`jlcpcb-6l-highspeed`、`power-motor-emc`）、疊構代號（如 `jlc-4l-3313`）、自訂板框、安裝孔、`RF_ANT` 禁區 |
 | **電氣與電源** | 標準線寬 | 寫明各軌電流 `fab.rail_currents_a`（決定線寬與並聯過孔）、12 組標準 `netclasses`（USB 90Ω、ETH 100Ω、RF 50Ω、CAN）、內層 `auto_island` 分割電源島、DDR3L `length_groups` |
 | **擺件與絲印** | 自動擺件與清絲印 | 用 `x_mm`/`y_mm`/`rot_deg` + `locked: true` 釘死連接器或按鍵、用 `placement.groups` 綁定退耦電容距離，或設 `placement.optimize_silkscreen: false` 關掉絲印重排 |
-| **特殊封裝與庫** | 單頁原理圖、系統庫 | 開啟 6L+ BGA VIPPO（`routing.bga.enable_vip`）、手寫 `buses`/`routes`、多頁階層原理圖（`--sch-multipage`），或自訂 `--symbols-dir`（優先於系統庫搜尋） |
+| **特殊封裝與庫** | 單頁原理圖、系統庫 | 開啟 6L+ BGA VIPPO（`routing.astar.enable_vip`）、手寫 `buses`/`routes`、多頁階層原理圖（`--sch-multipage`），或自訂 `--symbols-dir`（優先於系統庫搜尋） |
 | **審查嚴格度** | 有未豁免 error 才擋 | 在 `verification.waivers` 記錄有理由的豁免，或開啟 `--si-strict`、`--check-lcsc-online`（線上查 LCSC 庫存）、`--strict-cpl` |
 
 進階 Prompt 範例（同樣從零開始，直接把關鍵約束講清楚）：
@@ -231,7 +231,7 @@ python ./scripts/sync_eco.py --direction reverse --spec ./_scb/design.json --pcb
 ```
 
 <details>
-<summary>更多 CLI 選項：前置檢查、Demo 4、5 種疊構模式與 14 支獨立腳本</summary>
+<summary>更多 CLI 選項：前置檢查、Demo 4 / 6、5 種疊構模式與 14 支獨立腳本</summary>
 
 ```bash
 # < 1 秒前置檢查（VAL-ROUTE-001/002 四層高密度預警、VAL-POUR-002、VAL-MECH-002）

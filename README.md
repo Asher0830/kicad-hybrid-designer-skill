@@ -80,7 +80,7 @@ KiCad renders (`reports/preview_pcb_*.png`) produced directly from [demo/](./dem
 | [Demo 4](./demo/demo4_fpga_ddr3l_carrier/design.json) | 6L VIPPO (`100×75 mm`) | `39 / 54` | **`32.5 s`** | **`0 / 0 / 0 / (0, 0)`** | `DDR3L_BYTE0` `11/11` `0.0846 mm` skew (`<= 0.25 mm`), `PI-001 = 0`, BOM/CPL/Gerber passed |
 | [Demo 6](./demo/demo6_spartan7_ddr3l_devboard/design.json) | 6L VIPPO (`115×85 mm`) | `94 / 124` | **`79.0 s`** | **`0 / 0 / 0 / (0, 0)`** | Dual 0.8 mm BGAs, 16-bit DDR3L (`BYTE0` `0.1238 mm`, `BYTE1` `0.0860 mm`), `0` waivers, `PI-001 = 0`, `SI-007 = 0` ([notes](./demo/demo6_spartan7_ddr3l_devboard/README.md)) |
 
-*\*Demo 3's `2*` are 2 congested `+5V` `F.Cu<->B.Cu` single-via `PI-001` warnings (`0` errors; all 4 Iron Laws pass; latest KiCad 10.0.9 re-run reached `PI-001 = 1` in `35.0 s`). Demo 5 ([frontier fixture](./demo/demo5_fpga_sfp_frontier/design.json), `484`-ball + SFP+) exits `1` in preflight reporting out-of-scope limits. Full methodology and scaling data live in [docs/acceptance.md](./docs/acceptance.md).*
+*\*Demo 3's `2*` are 2 congested `+5V` `F.Cu<->B.Cu` single-via `PI-001` warnings (`0` errors; all 4 Iron Laws pass; latest KiCad 10.0.9 re-run reached `PI-001 = 1` in `35.0 s`; Demo 4 reached `25.8 s` / `0.0702 mm` skew). Demo 5 ([frontier fixture](./demo/demo5_fpga_sfp_frontier/design.json), `484`-ball + SFP+) exits `1` in preflight reporting out-of-scope limits. Full methodology and scaling data live in [docs/acceptance.md](./docs/acceptance.md).*
 
 <a id="how-it-works"></a>
 
@@ -116,7 +116,7 @@ A build returns `"all_passed": true` only when all four live `kicad-cli` gates p
 1. **`erc_zero_errors`**: `kicad-cli sch erc` reports `0` errors (explicitly skipped in PCB-only modes).
 2. **`routed_100_percent`**: `DRC unconnected == 0`, AST `incomplete_nets == 0`, and `same_layer_shorts == 0`.
 3. **`drc_zero_errors`**: `kicad-cli pcb drc` reports `0` errors against the generated `.kicad_dru` (plus `0` DIY `B.Cu` violations).
-4. **`si_emc_zero_unwaived`**: `0` unwaived errors across `SI-001`..`SI-008`, `PI-001`, `BOM-001/002`, and `CPL-001`.
+4. **`si_emc_zero_unwaived`**: `0` unwaived errors across `SI-001`..`SI-008` and `PI-001` (with `BOM-001/002` and `CPL-001` audited alongside export / `--audit-only`).
 
 ### Sample `reports/actionable_fixes.txt`
 
@@ -160,7 +160,7 @@ You can still start from scratch with an AI agent — or take over one part of a
 | **Stackup & mechanics** | Auto 2L/4L rectangular board | Pick `fab.mode` (`diy-water-wash`, `jlcpcb-4l-highspeed`, `jlcpcb-6l-highspeed`, `power-motor-emc`), stackup ID (e.g., `jlc-4l-3313`), custom outline, mounting holes, `RF_ANT` keepouts |
 | **Electrical & power** | Standard trace widths | Set `fab.rail_currents_a` per rail (drives track width & parallel vias), 12 canonical `netclasses` (USB 90Ω, ETH 100Ω, RF 50Ω, CAN), inner `auto_island` split pours, DDR3L `length_groups` |
 | **Placement & silkscreen** | Auto placement & label cleanup | Pin connectors/buttons with `x_mm`/`y_mm`/`rot_deg` + `locked: true`, group decoupling caps via `placement.groups`, or disable cleanup with `placement.optimize_silkscreen: false` |
-| **Special packages & libs** | Single-page schematic, system libs | Enable 6L+ BGA VIPPO (`routing.bga.enable_vip`), explicit `buses`/`routes`, multi-page schematics (`--sch-multipage`), or custom `--symbols-dir` (searched ahead of system libs) |
+| **Special packages & libs** | Single-page schematic, system libs | Enable 6L+ BGA VIPPO (`routing.astar.enable_vip`), explicit `buses`/`routes`, multi-page schematics (`--sch-multipage`), or custom `--symbols-dir` (searched ahead of system libs) |
 | **Audit policy** | Block on unwaived errors | Record justified `verification.waivers`, turn on `--si-strict`, `--check-lcsc-online` (LCSC stock check), or `--strict-cpl` |
 
 Example advanced prompt (still starting from zero, specifying exact constraints):
@@ -231,7 +231,7 @@ python ./scripts/sync_eco.py --direction reverse --spec ./_scb/design.json --pcb
 ```
 
 <details>
-<summary>More CLI options: preflight check, Demo 4, 5 stackup modes & 14 standalone scripts</summary>
+<summary>More CLI options: preflight check, Demo 4 / 6, 5 stackup modes & 14 standalone scripts</summary>
 
 ```bash
 # < 1 s preflight check (VAL-ROUTE-001/002 4L density, VAL-POUR-002, VAL-MECH-002)

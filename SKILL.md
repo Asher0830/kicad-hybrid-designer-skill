@@ -43,7 +43,7 @@ All core design, routing, zone refill, and verification stages run **zero-depend
 | **Auto Power Split Islands** | `scripts/_routing/auto_island.py` | Post-routing Voronoi + flood-fill + bridge inner-layer split islands (`auto_island: true` over `background: true`, `<= 30` verts) |
 | **BOM/LCSC & CPL Orientation Audits** | `scripts/_pipeline/bom_audit.py`, `cpl_orientation.py`, `resources/jlcpcb_rot_table.json` | Offline `BOM-001` (format/missing/footprint conflict), opt-in `--check-lcsc-online` (`BOM-002`, 24h cache), SSOT rotation table + `jlcpcb_rot_offset` (`CPL-001`) + `fab/cpl_orientation_check.svg` |
 | **Copper Pour Refill (`filled_polygon`)** | Headless `pcbnew.ZONE_FILLER` / `kicad-cli` | Automatic in `run_pipeline.py`; manual fallback: press `B` in KiCad PCB Editor |
-| **Closed-Loop Gate, Gerber & Review Bundle** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py`, `scripts/validate_gerbers.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-006` (incl. cross-series AC-coupling `SI-002`) + `PI-001` + 6-point RS-274X/Excellon verifier + `--export-review-bundle` (`reports/review_bundle.json`) |
+| **Closed-Loop Gate, Gerber & Review Bundle** | `scripts/run_pipeline.py`, `scripts/kicad_gate.py`, `scripts/audit_si_emc.py`, `scripts/validate_gerbers.py` | Parallel `kicad-cli` ERC/DRC + AST connectivity + `SI-001`..`SI-008` (incl. cross-series AC-coupling `SI-002`) + `PI-001` + 6-point RS-274X/Excellon verifier + `--export-review-bundle` (`reports/review_bundle.json`) |
 | **Bidirectional ECO Sync** | `scripts/sync_eco.py --direction forward\|reverse` | Pure AST diff preserving unlocked poses & surviving copper |
 
 ### Conditional FreeRouting Opt-In (Hidden Unless High-Count Threshold Met)
@@ -124,7 +124,7 @@ python ./scripts/run_pipeline.py \
 ### 2. AI Automated Repair Loop (`pipeline_report.json`)
 
 When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.json`:
-- **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-006`, `PI-001`).
+- **`iron_laws`**: Check `erc_zero_errors`, `routed_100_percent` (`drc_unconnected_count == 0` & `ast_incomplete_nets == 0`), `drc_zero_errors`, and `si_emc_zero_unwaived` (`SI-001`..`SI-008`, `PI-001`).
 - **`repair_suggestions`**: Read exact `[x, y]` coordinates and suggested actions:
   - Adjust `placement.groups`, `locked`, `routes`, `buses` (`corridor_offset_mm`, `free_bridge_refs`), or `JMP*` in `design.json`.
   - When `BOM-001`/`BOM-002` flags missing/malformed/conflicting LCSC IDs or `CPL-001` flags unverified rotation, fix `lcsc` or set `jlcpcb_rot_offset` in `design.json` and review `fab/cpl_orientation_check.svg`.
@@ -145,7 +145,7 @@ When `run_pipeline.py` exits `1`, inspect `<out-dir>/reports/pipeline_report.jso
 ## Acceptance Criteria & Limitations
 
 - See [docs/acceptance.md](./docs/acceptance.md) for the **4 Automated Iron Laws**, generic fallback symbol ERC limitations, ESP32 reference board comparison benchmarks, and documented failure/`--lock` intervention cases.
-- Passing ERC/DRC and static `SI-001`..`SI-006` heuristics does **not** replace human sign-off on critical power loops, high-voltage creepage, thermal copper spreading, or RF impedance before fabrication.
+- Passing ERC/DRC and static `SI-001`..`SI-008` heuristics does **not** replace human sign-off on critical power loops, high-voltage creepage, thermal copper spreading, or RF impedance before fabrication.
 
 ## Dual-Entry Workflow & Evidence Tier Protocol (`v0.2.4`)
 

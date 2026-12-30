@@ -113,7 +113,7 @@ All runs executed end-to-end with `run_pipeline.py --no-cache` under live KiCad 
 
 ## v0.7.1 repair checkpoint
 
-The five board cases, nine OS and Python combinations, KiCad 8/9/10, Bandit and CodeQL completed successfully on the repair checkpoint. [GitHub Actions run](https://github.com/Asher0830/kicad-hybrid-designer-skill-dev/actions/runs/51893103879)
+The five board cases, nine OS and Python combinations, KiCad 8/9/10, Bandit and CodeQL completed successfully on the v0.7.1 repair checkpoint.
 
 ## v0.7.2 acceptance measurements
 
@@ -176,9 +176,9 @@ Automated scripts cannot solve every physical layout constraint silently. Below 
 
 ---
 
-## 5. Scope Guardrails (`v0.7.0`)
+## 5. Scope Guardrails (`v0.7.5`)
 
-Out of scope for `v0.7.0`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), very large / ultra-fine-pitch BGA (`> 256`-ball or `< 0.80 mm` pitch) / HDI / DDR4 / PCIe fanout (native BGA fan-out supports ≤ 256-ball `>= 0.80 mm` pitch with 6L+ VIP; DDR3 byte-lane length-matching is deferred to `v0.7.1`; larger BGAs/HDI are audit-only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinouts are supported via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
+Out of scope for `v0.7.5`: SPICE circuit simulation, full-wave 3D EM field solving (`> 6 GHz`), very large / ultra-fine-pitch BGA (`> 256`-ball or `< 0.80 mm` pitch) / HDI / DDR4 / PCIe fanout (native BGA fan-out supports ≤ 256-ball `>= 0.80 mm` pitch with 6L+ VIP; experimental single DDR3 FBGA-96 byte-lane length-matching (`ddr_tuning.py`) is supported with <= 256-ball hosts; DDR4/fly-by/VTT and larger BGAs/HDI remain audit-only), panelization or rigid-flex 3D bend envelopes (use KiKit / KiBot), and arbitrary from-scratch multi-unit `.kicad_sym` generation outside supported importers (AMD/Xilinx `*pkg.txt` pinouts are supported via `import_pkg_pinout.py`; for other multi-unit schematics, use Scenario B `import_schematic.py` + `run_pipeline.py --preserve-sch`).
 
 ---
 
