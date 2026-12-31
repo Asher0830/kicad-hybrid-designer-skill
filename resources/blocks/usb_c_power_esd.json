@@ -19,18 +19,26 @@
       "footprint": "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
       "lcsc": "C165948",
       "locked": true,
+      "nc": [
+        "A8",
+        "B8"
+      ],
       "pins": {
-        "A1B12": "GND",
-        "B1A12": "GND",
-        "A4B9": "VBUS",
-        "B4A9": "VBUS",
+        "A1": "GND",
+        "A12": "GND",
+        "B1": "GND",
+        "B12": "GND",
+        "A4": "VBUS",
+        "A9": "VBUS",
+        "B4": "VBUS",
+        "B9": "VBUS",
         "A5": "USB_CC1",
         "B5": "USB_CC2",
         "A6": "USB_D_P",
         "B6": "USB_D_P",
         "A7": "USB_D_N",
         "B7": "USB_D_N",
-        "S1": "GND"
+        "SH": "GND"
       }
     },
     {
@@ -62,12 +70,12 @@
       "footprint": "Package_TO_SOT_SMD:SOT-23-6",
       "lcsc": "C7519",
       "pins": {
-        "1": "USB_D_P",
+        "1": "USB_D_N",
         "2": "GND",
-        "3": "USB_D_N",
-        "4": "USB_D_N",
+        "3": "USB_D_P",
+        "4": "USB_D_P",
         "5": "VBUS",
-        "6": "USB_D_P"
+        "6": "USB_D_N"
       }
     },
     {

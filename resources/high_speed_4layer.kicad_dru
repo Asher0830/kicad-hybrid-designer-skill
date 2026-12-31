@@ -35,6 +35,11 @@
   (constraint clearance (min 0.15mm))
 )
 
+(rule "Same-Footprint NPTH Locating Hole Clearance"
+  (condition "A.Type == 'Pad' && B.Type == 'Pad' && (A.Pad_Type == 'NPTH, mechanical' || B.Pad_Type == 'NPTH, mechanical') && A.Parent == B.Parent")
+  (constraint hole_clearance (min 0.15mm))
+)
+
 (rule "Fine-Pitch Power Pad Neckdown"
   (condition "A.NetClass == 'POWER' && (A.Layer == 'F.Cu' || A.Layer == 'B.Cu') && A.intersectsCourtyard('*')")
   (constraint track_width (min 0.20mm))

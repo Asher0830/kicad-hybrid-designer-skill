@@ -401,12 +401,34 @@ def try_restore_stage_snapshot(
         if saved_hashes.get(key) != hashes.get(key):
             return False, f"hash_mismatch:{key}", {}
 
+    preserved_routed = False
+    routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
+    if resume_from == "routing" and bool(routing_cfg.get("incremental_reroute", True)):
+        r_entry = meta["stages"].get("routing")
+        if isinstance(r_entry, dict):
+            r_hashes = r_entry.get("hashes") if isinstance(r_entry.get("hashes"), dict) else {}
+            r_snap = cache_dir / str(r_entry.get("snapshot") or "stage_routing.kicad_pcb")
+            if (
+                r_snap.is_file()
+                and r_hashes.get("structure_sha256") == hashes.get("structure_sha256")
+                and r_hashes.get("placement_sha256") == hashes.get("placement_sha256")
+            ):
+                snap_text = r_snap.read_text(encoding="utf-8-sig", errors="ignore")
+                if "(segment " in snap_text or "(via " in snap_text:
+                    snap_path = r_snap
+                    preserved_routed = True
+
     pcb_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(snap_path, pcb_path)
     pours_synced = False
     if sync_pours and saved_hashes.get("pour_sha256") != hashes.get("pour_sha256"):
         pours_synced = sync_contract_pours_to_pcb_file(pcb_path, eff_contract)
-    info = {"snapshot": str(snap_path), "pours_synced": pours_synced, "extra": entry.get("extra") or {}}
+    info = {
+        "snapshot": str(snap_path),
+        "pours_synced": pours_synced,
+        "preserved_routed_snapshot": preserved_routed,
+        "extra": entry.get("extra") or {},
+    }
     return True, "restored", info
 
 

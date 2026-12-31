@@ -1102,6 +1102,105 @@ def _replace_pcb_segments(pcb_root: list, final_segments: list[dict[str, Any]]) 
     pcb_root[:] = kept_nodes[:insert_idx] + seg_nodes + kept_nodes[insert_idx:]
 
 
+def _clean_short_power_via_stubs(
+    segments: list[dict[str, Any]],
+    vias: list[dict[str, Any]],
+    rules: RoutingRules | None,
+    *,
+    max_len_mm: float = 0.15,
+    respect_locked: bool = True,
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove redundant <0.15 mm narrow POWER stubs wholly inside a same-net via pad."""
+    if rules is None or not vias:
+        return segments, 0
+    vias_by_net: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
+    for v in vias:
+        vnet = str(v.get("net") or "").strip()
+        vat = v.get("at")
+        if vnet and vat:
+            vrad = 0.5 * float(v.get("size_mm") or 0.6)
+            vias_by_net[vnet].append((float(vat[0]), float(vat[1]), vrad))
+    if not vias_by_net:
+        return segments, 0
+
+    def _is_power(net: str) -> bool:
+        if not net:
+            return False
+        low = net.lower()
+        if low in ("gnd", "agnd", "dgnd", "pgnd", "vss") or low.startswith("gnd"):
+            return True
+        return "POWER" in {c.upper() for c in rules.net_classes(net)}
+
+    drop_indices: set[int] = set()
+    snaps: dict[int, tuple[str, tuple[float, float]]] = {}
+    for idx, seg in enumerate(segments):
+        if respect_locked and bool(seg.get("locked", False)):
+            continue
+        net = str(seg.get("net") or "").strip()
+        if not _is_power(net) or net not in vias_by_net:
+            continue
+        req_w = float(rules.track_width_mm(net))
+        w = float(seg.get("width_mm") or 0.0)
+        if w >= req_w - 1e-4:
+            continue
+        s0, s1 = seg["start"], seg["end"]
+        seg_len = math.hypot(s1[0] - s0[0], s1[1] - s0[1])
+        if seg_len >= max_len_mm - 1e-6:
+            continue
+        match_via = next(
+            (
+                (vx, vy)
+                for vx, vy, vr in vias_by_net[net]
+                if math.hypot(s0[0] - vx, s0[1] - vy) <= vr + 0.02
+                and math.hypot(s1[0] - vx, s1[1] - vy) <= vr + 0.02
+            ),
+            None,
+        )
+        if match_via is None:
+            continue
+        vx, vy = match_via
+        d0 = math.hypot(s0[0] - vx, s0[1] - vy)
+        d1 = math.hypot(s1[0] - vx, s1[1] - vy)
+        off_pt = s0 if d0 >= d1 else s1
+        layer = str(seg.get("layer") or "")
+        cand_snaps: list[tuple[int, str, tuple[float, float]]] = []
+        blocked_locked = False
+        for jdx, other in enumerate(segments):
+            if jdx == idx or str(other.get("net") or "") != net or str(other.get("layer") or "") != layer:
+                continue
+            if math.hypot(other["start"][0] - off_pt[0], other["start"][1] - off_pt[1]) <= 1e-3:
+                if respect_locked and bool(other.get("locked", False)):
+                    blocked_locked = True
+                    break
+                cand_snaps.append((jdx, "start", (vx, vy)))
+            elif math.hypot(other["end"][0] - off_pt[0], other["end"][1] - off_pt[1]) <= 1e-3:
+                if respect_locked and bool(other.get("locked", False)):
+                    blocked_locked = True
+                    break
+                cand_snaps.append((jdx, "end", (vx, vy)))
+        if blocked_locked:
+            continue
+        for jdx, end_key, pt in cand_snaps:
+            snaps[jdx] = (end_key, pt)
+        drop_indices.add(idx)
+
+    if not drop_indices:
+        return segments, 0
+    out: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segments):
+        if idx in drop_indices:
+            continue
+        if idx in snaps:
+            end_key, new_pt = snaps[idx]
+            updated = dict(seg)
+            updated[end_key] = new_pt
+            updated.pop("node", None)
+            out.append(updated)
+        else:
+            out.append(seg)
+    return out, len(drop_indices)
+
+
 def polish_pcb_ast(
     pcb_root: list,
     *,
@@ -1112,6 +1211,7 @@ def polish_pcb_ast(
     max_width_mm: float | None = 0.25,
     allowed_layers: tuple[str, ...] | None = ("F.Cu", "B.Cu"),
     rules: RoutingRules | None = None,
+    clean_locked_power_stubs: bool = False,
 ) -> dict[str, Any]:
     """Split collinear T-junctions and chamfer sharp bends in-place on a KiCad PCB AST.
 
@@ -1168,7 +1268,10 @@ def polish_pcb_ast(
         all_segments=orig_segments,
     )
 
-    final_segments = _dedup_segments(polished + bypassed)
+    cleaned_segs, stubs_cleaned = _clean_short_power_via_stubs(
+        polished + bypassed, vias, rules, respect_locked=(respect_locked and not clean_locked_power_stubs)
+    )
+    final_segments = _dedup_segments(cleaned_segs)
     _replace_pcb_segments(pcb_root, final_segments)
     bends_after = _count_bends(final_segments, arcs, max_bend_angle_deg)
 
@@ -1182,6 +1285,7 @@ def polish_pcb_ast(
         "skipped_keepout": int(stats["skipped_keepout"]),
         "skipped_obstacle": int(stats["skipped_obstacle"]),
         "skipped_width_or_layer": len(bypassed),
+        "power_via_stubs_cleaned": int(stubs_cleaned),
         "remaining_junctions": list(stats["remaining_junctions"]),
         "segments_before": int(segments_before),
         "segments_after": int(len(final_segments)),

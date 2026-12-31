@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-31
+
+### Added & Changed
+- **7.6A — Preflight Gaps & SI-002 Dual-Metric Parity (`_validate_geometry.py`, `_validate_circuits.py`, `_validate_schema.py`, `deep_validate.py`, `audit_si_emc.py`, `usb_c_power_esd.json`, `symbols.py`)**:
+  - `VAL-MECH-002`: included `mounting_holes[]` as locked exact 16-gon courtyards on `F.Cu`/`B.Cu` to catch mounting-hole overlaps with locked connectors/headers during preflight.
+  - `VAL-CKT-008`: added duplicate `power_out` detection using flattened KiCad `.kicad_sym` electrical types (including `(extends ...)` parent symbols), catching dual `VCAP` and dual-regulator conflicts in `< 1 s`; relaxed `VAL-CKT-003/005/007` reference regexes for underscore designators (`U_FLASH`, `R_CC1`, `C_HSE1`, `Y_HSE`).
+  - `SI-002`: added `--skew-metric {main,kicad_total,both}` (default `both`), always emitting both `skew_main_mm` and `skew_total_kicad_mm` and enforcing the stricter bound in `both` mode to eliminate disagreements with KiCad DRC.
+  - Updated `resources/blocks/usb_c_power_esd.json` to KiCad 10 separate pin names (`A1, A4, A9, A12, B1, B4, B9, B12, SH`), `nc: ["A8", "B8"]`, and symmetric `USBLC6-2SC6` pin ordering (`1/6=USB_D_N`, `3/4=USB_D_P`), with backwards-compatible merged-pin aliases in `symbols.py` for KiCad 8/9.
+- **7.6B — Incremental Repair, Routing Guardrails, NPTH DRU & Windows Zone Refill (`cache.py`, `repair_only.py`, `run_pipeline.py`, `astar.py`, `polish.py`, `calc_impedance.py`, `high_speed_4layer.kicad_dru`, `actionable_fixes.py`)**:
+  - Fixed incremental `--resume-from routing` zeroing bug where empty `stage_placement.kicad_pcb` overwrote existing copper; added `--repair-only <pcb>` (with `--pcb-only` fast loop) preserving clean copper and auto-triggered when `1..5` residual unconnected nets remain after Stage 3.5.
+  - Added high-pin-count A* `max_expansions` floor guardrail (`20,000` with explicit warning) and `top_slow_nets` (Top-5 elapsed time & rip-up counts) diagnostics.
+  - Added general large PTH/NPTH antipad void avoidance (`>= 0.80 mm` holes expanded `0.45 mm`, e.g., USB-C `SH` oval lugs) and forward parallel diff-pad pre-bridging to prevent `SI-007` crossings, plus `_clean_short_power_via_stubs` in `polish.py` to remove `< 0.15 mm` narrow `POWER` stubs inside same-net via pads.
+  - Added `Same-Footprint NPTH Locating Hole Clearance` (`min 0.15mm`, `A.Parent == B.Parent`) DRU rule eliminating false `0.1944 mm` `hole_clearance` violations on standard USB-C 16P footprints.
+  - Tightened default Windows `ZONE_FILLER` timeout to `30s` with workspace-local writable temp config dir and top-priority `[ZONE_UNFILLED_WARNING]` in `actionable_fixes.txt` when falling back to in-memory `kicad-cli --refill-zones`.
+- **7.6C — High-Pin-Count MCU Extraction & STM32H5 Block (`mcu_extract.py`, `scaffold_kicad.py`, `stm32h5_lqfp144_min_sys.json`)**:
+  - Added `scaffold_kicad.py --extract-mcu-sym <Lib:Symbol>` resolving `(extends ...)` parent symbols, auto-splitting `VCAP1/VCAP2`, classifying power rails, and emitting default decoupling caps.
+  - Added verified `resources/blocks/stm32h5_lqfp144_min_sys.json` reference block.
+
 ## [0.7.5] - 2026-12-29
 
 ### Added & Changed

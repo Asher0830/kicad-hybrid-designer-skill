@@ -161,6 +161,10 @@ def main(argv: list[str] | None = None) -> int:
             f"vias_added={report['vias_added']}, fanout_vias={report['fanout_vias_placed']}, "
             f"gnd_stitch={report['gnd_stitch_vias_placed']}, failed={len(report['failed_connections'])}"
         )
+        top_slow = report.get("top_slow_nets") or []
+        if top_slow:
+            summary = ", ".join(f"{it['net']}({it['elapsed_s']}s,r={it['ripups']})" for it in top_slow[:5])
+            print(f"[INFO] Top slow nets: {summary}")
     return rc
 
 

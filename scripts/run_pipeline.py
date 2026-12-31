@@ -331,52 +331,72 @@ def _has_unfilled_copper_zones(pcb_path: Path) -> tuple[int, int]:
     return total, unfilled
 
 
+def _resolve_zone_refill_timeout_sec(
+    contract: dict[str, Any] | None = None,
+    explicit: float | None = None,
+) -> float:
+    """Resolve ZONE_FILLER timeout (defaults to 30s on Windows, 90s on POSIX; clamped 10-300s)."""
+    env_t = os.environ.get("KICAD_ZONE_REFILL_TIMEOUT_SEC")
+    if env_t:
+        try:
+            return max(10.0, min(300.0, float(env_t)))
+        except ValueError:
+            pass
+    if explicit is not None:
+        return max(10.0, min(300.0, float(explicit)))
+    cfg_t = ((contract or {}).get("routing") or {}).get("zone_refill_timeout_sec") if isinstance(contract, dict) else None
+    if cfg_t is not None:
+        try:
+            return max(10.0, min(300.0, float(cfg_t)))
+        except (TypeError, ValueError):
+            pass
+    default_t = 30.0 if (os.name == "nt" or sys.platform == "win32") else 90.0
+    return default_t
+
+
+def _make_writable_kicad_cfg_dir(pcb_path: Path) -> Path:
+    """Create a writable temporary KiCad config directory (prefers workspace .cache on Windows)."""
+    cand_root = pcb_path.parent / ".cache"
+    try:
+        cand_root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="kicad_refill_cfg_", dir=str(cand_root)))
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix="kicad_refill_cfg_"))
+
+
 def _stage_refill_zones(
     *,
     pcb_path: Path,
     kicad_cli: str | None,
     skip_kicad_cli: bool,
     force: bool = False,
-    timeout_sec: float = 90.0,
+    timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Stage 3.5: Headless copper zone refill with island cleanup and timeout guard."""
-    env_t = os.environ.get("KICAD_ZONE_REFILL_TIMEOUT_SEC")
-    if env_t:
-        try:
-            timeout_sec = float(env_t)
-        except ValueError:
-            pass
-    eff_timeout = max(10.0, min(300.0, float(timeout_sec)))
+    eff_timeout = _resolve_zone_refill_timeout_sec(explicit=timeout_sec)
     total_zones, unfilled_before = _has_unfilled_copper_zones(pcb_path)
     if total_zones == 0 or (unfilled_before == 0 and not force):
         return {
-            "status": "skipped",
-            "reason": "no_unfilled_zones",
-            "unfilled_before": 0,
-            "unfilled_after": 0,
-            "drc_refill_flag": None,
-            "ast_unfilled_zones_skipped": False,
+            "status": "skipped", "reason": "no_unfilled_zones", "unfilled_before": 0,
+            "unfilled_after": 0, "drc_refill_flag": None, "ast_unfilled_zones_skipped": False,
         }
     if skip_kicad_cli:
         return {
-            "status": "skipped_no_kicad",
-            "reason": "skip_kicad_cli",
-            "unfilled_before": unfilled_before,
-            "unfilled_after": unfilled_before,
-            "drc_refill_flag": None,
-            "ast_unfilled_zones_skipped": True,
+            "status": "skipped_no_kicad", "reason": "skip_kicad_cli", "unfilled_before": unfilled_before,
+            "unfilled_after": unfilled_before, "drc_refill_flag": None, "ast_unfilled_zones_skipped": True,
         }
 
     kicad_py = find_kicad_python(kicad_cli)
     pcbnew_error = ""
+    gerber_warn_msg = (
+        "Copper zones were verified in-memory via kicad-cli --refill-zones "
+        "(filled_polygon NOT saved to .kicad_pcb); refill zones before exporting Gerbers."
+    )
     if kicad_py:
         fill_script = (
             "import sys, time\n"
             "t0 = time.monotonic()\n"
-            "try:\n"
-            "    import wx; wx.Log.EnableLogging(False)\n"
-            "except Exception:\n"
-            "    pass\n"
+            "try:\n    import wx; wx.Log.EnableLogging(False)\nexcept Exception:\n    pass\n"
             "import pcbnew\n"
             "b = pcbnew.LoadBoard(sys.argv[1])\n"
             "if hasattr(pcbnew, 'ISLAND_REMOVAL_MODE_ALWAYS'):\n"
@@ -387,54 +407,48 @@ def _stage_refill_zones(
             "b.Save(sys.argv[1])\n"
             "print(f'ZONE_FILL_ELAPSED={time.monotonic()-t0:.2f}s')\n"
         )
-        with tempfile.TemporaryDirectory(prefix="kicad_refill_cfg_") as tmp_cfg:
+        tmp_cfg = _make_writable_kicad_cfg_dir(pcb_path)
+        try:
             sub_env = dict(os.environ)
             for var in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "KICAD_CONFIG_HOME", "KICAD10_CONFIG_HOME", "HOME"):
-                sub_env[var] = tmp_cfg
+                sub_env[var] = str(tmp_cfg)
             proc = _run_subprocess([kicad_py, "-c", fill_script, str(pcb_path)], timeout=eff_timeout, env=sub_env)
+        finally:
+            shutil.rmtree(tmp_cfg, ignore_errors=True)
         _, unfilled_after = _has_unfilled_copper_zones(pcb_path)
         if proc.returncode == 0 and unfilled_after == 0:
             return {
-                "status": "refilled_pcbnew",
-                "method": "pcbnew",
-                "kicad_python": kicad_py,
-                "unfilled_before": unfilled_before,
-                "unfilled_after": 0,
-                "drc_refill_flag": None,
-                "ast_unfilled_zones_skipped": False,
-                "timeout_sec": eff_timeout,
+                "status": "refilled_pcbnew", "method": "pcbnew", "kicad_python": kicad_py,
+                "unfilled_before": unfilled_before, "unfilled_after": 0, "drc_refill_flag": None,
+                "ast_unfilled_zones_skipped": False, "timeout_sec": eff_timeout,
             }
         timed_out = proc.returncode == 124
         pcbnew_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         if timed_out:
             diag = (
                 f"ZONE_FILLER timed out after {eff_timeout:.0f}s with {unfilled_after}/{total_zones} "
-                f"unfilled zone(s). Simplify dense split pours or increase routing.zone_refill_timeout_sec."
+                "unfilled zone(s). Simplify dense split pours or increase routing.zone_refill_timeout_sec."
             )
             print(f"[WARN] {diag}", file=sys.stderr)
             drc_flag = detect_drc_refill_flag(kicad_cli) if kicad_cli else None
             return {
-                "status": "timeout",
-                "timed_out": True,
-                "timeout_sec": eff_timeout,
-                "diagnostic": diag,
-                "method": "kicad_cli_drc" if drc_flag else None,
-                "unfilled_before": unfilled_before,
-                "unfilled_after": unfilled_after,
-                "drc_refill_flag": drc_flag,
-                "ast_unfilled_zones_skipped": True,
-                "pcbnew_error": pcbnew_error,
+                "status": "timeout", "timed_out": True, "timeout_sec": eff_timeout, "diagnostic": diag,
+                "method": "kicad_cli_drc" if drc_flag else None, "unfilled_before": unfilled_before,
+                "unfilled_after": unfilled_after, "drc_refill_flag": drc_flag,
+                "ast_unfilled_zones_skipped": True, "pcbnew_error": pcbnew_error,
+                "unfilled_gerber_warning": bool(unfilled_after > 0),
+                "gerber_warning_message": gerber_warn_msg if unfilled_after > 0 else None,
             }
 
     drc_flag = detect_drc_refill_flag(kicad_cli) if kicad_cli else None
     return {
         "status": "fallback_drc_flag" if drc_flag else "skipped_unavailable",
         "method": "kicad_cli_drc" if drc_flag else None,
-        "unfilled_before": unfilled_before,
-        "unfilled_after": unfilled_before,
-        "drc_refill_flag": drc_flag,
-        "ast_unfilled_zones_skipped": True,
+        "unfilled_before": unfilled_before, "unfilled_after": unfilled_before,
+        "drc_refill_flag": drc_flag, "ast_unfilled_zones_skipped": True,
         "pcbnew_error": pcbnew_error or None,
+        "unfilled_gerber_warning": bool(unfilled_before > 0),
+        "gerber_warning_message": gerber_warn_msg if unfilled_before > 0 else None,
     }
 
 
@@ -986,6 +1000,12 @@ def _execute_hybrid_fallback(
     }
 
 
+def _count_copper_items(pcb_root: list) -> tuple[int, int]:
+    segs = sum(1 for it in pcb_root if isinstance(it, list) and it and it[0] == "segment")
+    vias = sum(1 for it in pcb_root if isinstance(it, list) and it and it[0] == "via")
+    return segs, vias
+
+
 def _prepare_incremental_reroute(
     pcb_root: list,
     pcb_path: Path,
@@ -997,9 +1017,23 @@ def _prepare_incremental_reroute(
     prev_routed = (cache_dir / "stage_routing.kicad_pcb") if cache_dir is not None else None
     if prev_routed is None or not prev_routed.is_file() or not bool(routing_cfg.get("incremental_reroute", True)):
         return pcb_root, None
+    segs_before, vias_before = _count_copper_items(pcb_root)
+    if segs_before == 0 and vias_before == 0:
+        prev_root = parse_sexp(prev_routed.read_text(encoding="utf-8-sig"))
+        p_segs, p_vias = _count_copper_items(prev_root)
+        if p_segs > 0 or p_vias > 0:
+            move_check = compute_incremental_reroute_targets(prev_routed, pcb_path)
+            if not move_check.get("moved_refs") and not move_check.get("added_or_removed_refs"):
+                pcb_root = prev_root
+                write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+                segs_before, vias_before = p_segs, p_vias
     inc_plan = compute_incremental_reroute_targets(prev_routed, pcb_path)
+    inc_plan["segments_before"] = segs_before
+    inc_plan["vias_before"] = vias_before
     routing_stage["incremental_reroute"] = inc_plan
     if not inc_plan.get("eligible"):
+        inc_plan["segments_preserved"] = segs_before
+        inc_plan["vias_preserved"] = vias_before
         return pcb_root, None
     inc_target_nets = set(inc_plan["affected_nets"])
     id_to_net: dict[int, str] = {}
@@ -1022,6 +1056,9 @@ def _prepare_incremental_reroute(
             if nname in inc_target_nets:
                 continue
         kept_root.append(it)
+    segs_kept, vias_kept = _count_copper_items(kept_root)
+    inc_plan["segments_preserved"] = segs_kept
+    inc_plan["vias_preserved"] = vias_kept
     return kept_root, inc_target_nets
 
 
@@ -1042,8 +1079,18 @@ def _run_post_route_passes(
         if (
             polish_summary["splits_performed"] > 0
             or polish_summary["bends_chamfered"] > 0
+            or polish_summary.get("power_via_stubs_cleaned", 0) > 0
             or polish_summary["segments_after"] != polish_summary["segments_before"]
         ):
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+        routing_stage["polish"] = polish_summary
+    elif polish_enabled:
+        pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        polish_summary = polish_pcb_ast(
+            pcb_root, chamfer_mm=0.0, respect_locked=True, split_junctions=False, rules=rules,
+            clean_locked_power_stubs=(str(routing_stage.get("strategy") or "") != "hybrid"),
+        )
+        if polish_summary.get("power_via_stubs_cleaned", 0) > 0:
             write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
         routing_stage["polish"] = polish_summary
 
@@ -1231,7 +1278,7 @@ def _stage_refill_and_recover(
         if ai_res.get("islands"):
             write_utf8_no_bom(pcb_path, dump_sexp(pcb_root_ai) + "\n")
         routing_stage["auto_island"] = ai_res
-    refill_timeout = float(((eff_contract.get("routing") or {}).get("zone_refill_timeout_sec")) or 90.0)
+    refill_timeout = _resolve_zone_refill_timeout_sec(eff_contract)
     refill_stage = _stage_refill_zones(pcb_path=pcb_path, kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, timeout_sec=refill_timeout)
     if ai_res is not None:
         refill_stage["auto_island"] = ai_res
@@ -1659,12 +1706,19 @@ def _execute_build_stages(
             routing_stage=stages["routing"], kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli,
             forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
         )
+        timings["zone_refill"] = round(time.monotonic() - t_s, 3)
+        _maybe_auto_repair_residual(
+            pcb_path=pcb_path, pro_path=pro_path, dru_path=dru_path, reports_dir=reports_dir,
+            eff_contract=eff_contract, fab_mode=fab_mode, routing_stage=stages["routing"],
+            kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli, forbid_diff_vias=forbid_diff_vias,
+            power_widening=power_widening,
+        )
         if use_cache:
             extra = {"generated_project": generated_project_fingerprints((pcb_path, sch_path, pro_path, dru_path)),
                      "symbol_fallbacks": symbol_fallbacks, "zone_refill": refill_stage}
             save_stage_snapshot(cache_dir, "pour", pcb_path, hashes, extra=extra)
     stages["zone_refill"] = refill_stage
-    timings["zone_refill"] = round(time.monotonic() - t_s, 3)
+    timings.setdefault("zone_refill", round(time.monotonic() - t_s, 3))
     return sch_path, pro_path, dru_path, freerouting_skipped, symbol_fallbacks, refill_stage, kicad_cli
 
 
@@ -1951,6 +2005,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spec", "--contract", dest="spec", default=None, help="Path to design.json / Hardware Contract")
     parser.add_argument("--audit-only", type=Path, metavar="PCB", default=None, help="Audit an existing PCB without modifying it")
     parser.add_argument("--route-only", type=Path, metavar="PCB", default=None, help="Route an existing placed .kicad_pcb (optional --contract)")
+    parser.add_argument("--repair-only", type=Path, metavar="PCB", default=None, help="Repair incomplete or SI/DRC-violating nets on a routed .kicad_pcb preserving clean copper")
+    parser.add_argument("--pcb-only", action="store_true", help="In --repair-only mode, skip ERC and BOM checks during repair loops")
     parser.add_argument("--enable-vip", action="store_true", help="Enable 6L+ BGA via-in-pad fanout in --route-only mode")
     parser.add_argument("--validate-only", action="store_true", help="Validate the design without creating or routing a board")
     parser.add_argument("--out-dir", "--out", dest="out_dir", help="Output KiCad project & reports directory")
@@ -2098,17 +2154,90 @@ def _route_only_cli(args: argparse.Namespace) -> int:
     return int(report["exit_code"])
 
 
+def _maybe_auto_repair_residual(
+    *,
+    pcb_path: Path, pro_path: Path, dru_path: Path, reports_dir: Path,
+    eff_contract: dict[str, Any], fab_mode: str, routing_stage: dict[str, Any],
+    kicad_cli: str | None, skip_kicad_cli: bool, forbid_diff_vias: bool, power_widening: bool,
+) -> None:
+    """Auto-trigger 1 targeted repair pass when 1..5 residual unconnected nets remain after Stage 3.5."""
+    if fab_mode == "diy-water-wash" or str(routing_stage.get("strategy") or "") in ("skip", "corridor"):
+        return
+    plane_nets = set((routing_stage.get("astar") or {}).get("plane_nets_via_only") or ())
+    pcb_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+    conn = check_pcb_connectivity(pcb_root)
+    residual = [
+        str(it.get("net") or "")
+        for it in (conn.get("incomplete_nets") or ())
+        if it.get("net") and str(it["net"]) not in plane_nets
+    ]
+    if not (1 <= len(residual) <= 5):
+        return
+    if __package__ == "scripts":
+        from ._pipeline.repair_only import run_targeted_repair_pass
+    else:
+        from _pipeline.repair_only import run_targeted_repair_pass
+    routing_stage["auto_repair"] = run_targeted_repair_pass(
+        pcb_path, pro_path, dru_path, eff_contract,
+        kicad_cli=kicad_cli, skip_kicad_cli=skip_kicad_cli,
+        forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
+        max_rounds=3, nudge_first_round=(1 <= len(residual) <= 3),
+        reports_dir=reports_dir, plane_nets=plane_nets,
+    )
+
+
+def _repair_only_cli(args: argparse.Namespace) -> int:
+    if __package__ == "scripts":
+        from ._pipeline.repair_only import run_repair_only
+    else:
+        from _pipeline.repair_only import run_repair_only
+    try:
+        report = run_repair_only(
+            args.repair_only,
+            contract_path=args.spec,
+            out_dir=args.out_dir,
+            max_rounds=2,
+            pcb_only=bool(args.pcb_only) if args.pcb_only else True,
+            skip_kicad_cli=bool(args.skip_kicad_cli),
+            si_strict=bool(args.si_strict),
+            forbid_diff_vias=bool(args.forbid_diff_vias),
+            power_widening=not bool(args.no_power_widening),
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[FAIL] Repair-only error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        laws = report["iron_laws"]
+        tag = "[PASS]" if report["exit_code"] == 0 else "[FAIL]"
+        print(
+            f"{tag} Repair-only status={report['repair']['status']} | out={report['out_dir']} | "
+            f"Unconn(DRC={laws['routed_100_percent']['drc_unconnected_count']}, "
+            f"AST={laws['routed_100_percent']['ast_incomplete_nets']}) | "
+            f"DRC_err={laws['drc_zero_errors']['error_count']} | {report['elapsed_sec']}s"
+        )
+    return int(report["exit_code"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    modes_set = sum(bool(x) for x in (args.audit_only, args.route_only))
+    modes_set = sum(bool(x) for x in (args.audit_only, args.route_only, args.repair_only))
     if modes_set > 1:
-        parser.error("Choose at most one of --audit-only or --route-only")
+        parser.error("Choose at most one of --audit-only, --route-only, or --repair-only")
     if args.audit_only and args.spec:
         parser.error("--audit-only cannot be combined with --spec/--contract")
-    if not (args.audit_only or args.route_only or args.spec):
-        parser.error("One of --spec/--contract, --audit-only, or --route-only is required")
+    if not (args.audit_only or args.route_only or args.repair_only or args.spec):
+        parser.error("One of --spec/--contract, --audit-only, --route-only, or --repair-only is required")
+
+    if args.repair_only:
+        if args.validate_only:
+            parser.error("--validate-only requires --spec")
+        if args.bom or args.cpl or args.rail_currents:
+            parser.error("--bom, --cpl and --rail-currents require --audit-only")
+        return _repair_only_cli(args)
 
     if args.route_only:
         if args.validate_only:

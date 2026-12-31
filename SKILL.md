@@ -9,7 +9,7 @@ license: MIT
 compatibility: Python 3.10+ (stdlib only); local KiCad 8/9/10 for live ERC/DRC and fab export
 metadata:
   author: Asher0830
-  version: "0.7.5"
+  version: "0.7.6"
 ---
 
 # Hybrid KiCad Designer (`kicad-hybrid-designer`)

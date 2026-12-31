@@ -634,6 +634,7 @@ def validate_pins_and_footprints(
     resolved_comp_pins: dict[str, dict[str, str]] = {}
     resolved_comp_nc: dict[str, set[str]] = {}
     sym_pin_names_by_ref: dict[str, list[str]] = {}
+    sym_pin_elec_types_by_ref: dict[str, dict[str, str]] = {}
     min_smd_pitch_by_ref: dict[str, float] = {}
     world_pads_by_ref: dict[str, list[dict[str, Any]]] = {}
     world_courtyards_by_ref: dict[str, dict[str, Any]] = {}
@@ -654,6 +655,11 @@ def validate_pins_and_footprints(
                     for p in (sym_info.get("pins") or ())
                     if str(p.get("name") or "").strip()
                 ]
+                sym_pin_elec_types_by_ref[ref] = {
+                    str(p["number"]): str(p.get("elec_type") or "passive")
+                    for p in (sym_info.get("pins") or ())
+                    if p.get("number")
+                }
             else:
                 symbol_resolution[ref] = f"fallback: {fb_reason}"
         else:
@@ -712,6 +718,7 @@ def validate_pins_and_footprints(
         "resolved_comp_pins": resolved_comp_pins,
         "resolved_comp_nc": resolved_comp_nc,
         "sym_pin_names_by_ref": sym_pin_names_by_ref,
+        "sym_pin_elec_types_by_ref": sym_pin_elec_types_by_ref,
         "min_smd_pitch_by_ref": min_smd_pitch_by_ref,
         "world_pads_by_ref": world_pads_by_ref,
         "world_courtyards_by_ref": world_courtyards_by_ref,

@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Zero-dependency Pure Python closed-loop PCB engineering skill & plugin marketplace for KiCad 8/9/10.",
-    "version": "0.7.5"
+    "version": "0.7.6"
   },
   "plugins": [
     {
       "name": "kicad-hybrid-designer",
       "source": "./",
       "description": "Zero-dependency Pure Python (stdlib only) closed-loop PCB engineering engine and Agent Skill for KiCad 8/9/10.",
-      "version": "0.7.5",
+      "version": "0.7.6",
       "author": {
         "name": "Asher0830",
         "url": "https://github.com/Asher0830"

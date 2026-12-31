@@ -6,6 +6,7 @@ import fnmatch
 import heapq
 import math
 import re
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -1180,7 +1181,65 @@ class BoardRouter:
 
         self._init_fast_spatial_structures()
         self._preload_existing_copper()
+        self._mark_preloaded_completed_nets()
         self._init_fine_pitch_escapes()
+
+    def _mark_preloaded_completed_nets(self) -> None:
+        """Mark already-routed 100%-connected preloaded nets completed so phantom escape rays don't block repair."""
+        if not self.ctx.get("segments") and not self.ctx.get("vias"):
+            return
+        for net, pads in self.net_pads.items():
+            if len(pads) < 2:
+                continue
+            if len(self._net_connected_islands(net, pads)) <= 1:
+                self.completed_nets.add(net)
+
+    def fanout_hs_adjacent_power_pads(self, only_nets: set[str] | None = None) -> int:
+        """Escape non-GND POWER SMD pads sandwiched beside HS/diff pads before diff pairs box them in."""
+        if not self.allow_vias or len(self.signal_layers) < 2:
+            return 0
+        hs_set = self.hs_nets | set(self.diff_net_to_pair.keys())
+        if not hs_set:
+            return 0
+        alt_ly = "B.Cu" if "B.Cu" in self.signal_layers else self.signal_layers[-1]
+        pads_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in self.pads:
+            if p.get("ptype") == "smd" and p.get("net"):
+                pads_by_ref[str(p.get("ref") or "")].append(p)
+        placed = 0
+        for ref in sorted(pads_by_ref):
+            fp_pads = pads_by_ref[ref]
+            if len(fp_pads) > 16:
+                continue
+            if any(
+                id(q) in self.bga_fanned_pad_ids
+                or id(q) in self.vip_pad_ids
+                or any(bx0 <= q["x"] <= bx1 and by0 <= q["y"] <= by1 for bx0, by0, bx1, by1 in self.bga_bboxes)
+                for q in fp_pads
+            ):
+                continue
+            hs_pads = [q for q in fp_pads if str(q.get("net") or "") in hs_set]
+            if not hs_pads:
+                continue
+            for p in fp_pads:
+                if id(p) in self.ep_pad_ids:
+                    continue
+                net = str(p.get("net") or "")
+                if not net or is_gnd_name(net) or net in self.plane_nets_via_only:
+                    continue
+                if only_nets is not None and net not in only_nets:
+                    continue
+                if "POWER" not in {c.upper() for c in self.rules.net_classes(net)}:
+                    continue
+                if any(math.hypot(p["x"] - q["x"], p["y"] - q["y"]) <= 1.35 for q in hs_pads):
+                    w_pwr = min(self.net_track_width(net), max(0.20, float(self.power_neckdown_width or 0.20)))
+                    target_ly = alt_ly if alt_ly not in (p.get("layers") or ()) else next(
+                        (ly for ly in self.signal_layers if ly not in (p.get("layers") or ())), alt_ly
+                    )
+                    placed += self._escape_smd_pads_to_layer(
+                        net, w_pwr, target_ly, pads=[p], gnd_stitch=False, role="fanout"
+                    )
+        return placed
 
     def __init__(
         self,
@@ -1281,6 +1340,157 @@ class BoardRouter:
         self._init_net_classes(rules)
 
         self._init_route_indexes()
+        self._init_hs_antipad_voids_and_budget()
+
+    def _init_hs_antipad_voids_and_budget(self) -> None:
+        """Initialize high-pin-count budget guardrails, diagnostics, and large PTH/NPTH HS antipad voids."""
+        self.total_electrical_pads: int = len(self.pads)
+        self.is_high_pin_count_board: bool = (
+            self.total_electrical_pads > 200
+            or bool(self.bga_bboxes)
+            or any(
+                info.get("pad_count", 0) >= 64 and (info.get("min_pitch_mm") or 9.9) <= 0.55
+                for info in self.fp_info.values()
+            )
+        )
+        self.budget_warnings: list[str] = []
+        self.net_elapsed_s: dict[str, float] = defaultdict(float)
+        self.net_ripup_counts: dict[str, int] = defaultdict(int)
+        self._strict_hs_antipad: bool = True
+
+        astar_cfg = (self.contract.get("routing") or {}).get("astar") if isinstance(self.contract.get("routing"), dict) else {}
+        allow_low = bool((astar_cfg or {}).get("allow_low_budget", False))
+        if (
+            self.is_high_pin_count_board
+            and not allow_low
+            and self.max_expansions_override is not None
+            and int(self.max_expansions_override) < 20000
+        ):
+            orig_val = int(self.max_expansions_override)
+            self.max_expansions_override = 20000
+            msg = (
+                f"Low A* max_expansions={orig_val} clamped to 20000 for high-pin-count board "
+                f"({self.total_electrical_pads} pads)."
+            )
+            self.budget_warnings.append(msg)
+            print(f"[WARN] {msg}", file=sys.stderr)
+
+        self._hs_antipad_voids: list[tuple[str, str, str, float, float, float, float]] = []
+        self._hs_antipad_refs: set[str] = set()
+        if not self.plane_layers:
+            return
+        margin = 0.45
+        for p in self.pads:
+            ptype = str(p.get("ptype") or p.get("type") or "").lower()
+            if ptype not in ("thru_hole", "np_thru_hole"):
+                continue
+            major = max(float(p.get("drill_mm") or 0.0), float(p.get("size_w_mm") or 0.0), float(p.get("size_h_mm") or 0.0))
+            if major < 0.80:
+                continue
+            px, py = float(p["x"]), float(p["y"])
+            hw = max(float(p.get("hw") or 0.0), 0.5 * float(p.get("drill_mm") or 0.0)) + margin
+            hh = max(float(p.get("hh") or 0.0), 0.5 * float(p.get("drill_mm") or 0.0)) + margin
+            pref = str(p.get("ref") or "")
+            pnum = str(p.get("num") or p.get("pnum") or "")
+            pnet = str(p.get("net") or "")
+            self._hs_antipad_voids.append((pref, pnum, pnet, px - hw, py - hh, px + hw, py + hh))
+            if pref:
+                self._hs_antipad_refs.add(pref)
+        for hx, hy, hr in self.npth:
+            if 2.0 * hr < 0.80:
+                continue
+            rm = hr + margin
+            self._hs_antipad_voids.append(("", "", "", hx - rm, hy - rm, hx + rm, hy + rm))
+
+    def _hits_hs_antipad_void(self, net: str, layer: str, x: float, y: float) -> bool:
+        """Return True if an outer-layer HS/diff trace point enters a foreign large PTH/NPTH antipad."""
+        if not self._strict_hs_antipad or not self._hs_antipad_voids:
+            return False
+        if layer not in ("F.Cu", "B.Cu"):
+            return False
+        if net not in self.hs_nets and net not in self.diff_net_to_pair:
+            return False
+        for _, _, pnet, x0, y0, x1, y1 in self._hs_antipad_voids:
+            if pnet == net:
+                continue
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return True
+        return False
+
+    def _point_zone_or_antipad_blocked(self, net: str, layer: str, x: float, y: float, is_via: bool) -> bool:
+        if is_via:
+            return False
+        return self._hits_foreign_plane_zone(net, layer, x, y) or self._hits_hs_antipad_void(net, layer, x, y)
+
+    def _seg_hits_hs_antipad_void(self, net: str, layer: str, x1: float, y1: float, x2: float, y2: float) -> bool:
+        if not self._strict_hs_antipad or not self._hs_antipad_voids:
+            return False
+        if layer not in ("F.Cu", "B.Cu"):
+            return False
+        if net not in self.hs_nets and net not in self.diff_net_to_pair:
+            return False
+        for _, _, pnet, x0, y0, x1b, y1b in self._hs_antipad_voids:
+            if pnet == net:
+                continue
+            if _segment_intersects_box_liang_barsky((x1, y1), (x2, y2), x0, y0, x1b, y1b):
+                return True
+        return False
+
+    def _pre_bridge_parallel_diff_connector_pads(self, p_net: str, n_net: str, width: float, layer: str) -> None:
+        """Bridge duplicated connector diff pads (e.g. USB-C A6/B6, A7/B7) on the interior side away from SH lugs."""
+        if not self._hs_antipad_refs:
+            return
+        for ref in sorted(self._hs_antipad_refs):
+            p_pads = [p for p in (self.net_pads.get(p_net) or ()) if str(p.get("ref") or "") == ref and p.get("ptype") == "smd"]
+            n_pads = [p for p in (self.net_pads.get(n_net) or ()) if str(p.get("ref") or "") == ref and p.get("ptype") == "smd"]
+            if len(p_pads) != 2 or len(n_pads) != 2:
+                continue
+            all_d = p_pads + n_pads
+            if layer not in (all_d[0].get("layers") or ()):
+                continue
+            xs = [float(p["x"]) for p in all_d]
+            ys = [float(p["y"]) for p in all_d]
+            cx_d, cy_d = sum(xs) / 4.0, sum(ys) / 4.0
+            if max(xs) - min(xs) > 3.5 and max(ys) - min(ys) > 3.5:
+                continue
+            sh_pts = [
+                (0.5 * (x0 + x1), 0.5 * (y0 + y1))
+                for r_v, _, _, x0, y0, x1, y1 in self._hs_antipad_voids
+                if r_v == ref
+            ]
+            if not sh_pts:
+                continue
+            sh_cx = sum(pt[0] for pt in sh_pts) / len(sh_pts)
+            sh_cy = sum(pt[1] for pt in sh_pts) / len(sh_pts)
+            vx, vy = cx_d - sh_cx, cy_d - sh_cy
+            if abs(vx) >= abs(vy):
+                ux, uy = (1.0 if vx >= 0.0 else -1.0), 0.0
+            else:
+                ux, uy = 0.0, (1.0 if vy >= 0.0 else -1.0)
+            # Emit short forward launch bridge for each duplicated pair away from SH slots.
+            for net_d, pair_pads in ((p_net, p_pads), (n_net, n_pads)):
+                if len(self._net_connected_islands(net_d, pair_pads)) <= 1:
+                    continue
+                p0, p1 = pair_pads
+                hw_b = 0.5 * min(width, 0.16)
+                for off in (0.95, 1.15, 1.35):
+                    ax0, ay0 = _rf(float(p0["x"]) + ux * off), _rf(float(p0["y"]) + uy * off)
+                    ax1, ay1 = _rf(float(p1["x"]) + ux * off), _rf(float(p1["y"]) + uy * off)
+                    if (
+                        self._seg_hits_hs_antipad_void(net_d, layer, float(p0["x"]), float(p0["y"]), ax0, ay0)
+                        or self._seg_hits_hs_antipad_void(net_d, layer, float(p1["x"]), float(p1["y"]), ax1, ay1)
+                        or self._seg_hits_hs_antipad_void(net_d, layer, ax0, ay0, ax1, ay1)
+                    ):
+                        continue
+                    pts_b = [(float(p0["x"]), float(p0["y"])), (ax0, ay0), (ax1, ay1), (float(p1["x"]), float(p1["y"]))]
+                    if all(
+                        self.seg_ok(
+                            net_d, layer, u[0], u[1], v[0], v[1], hw_b, stub_mode=True, ignore_pad_ids={id(p0), id(p1)}
+                        )
+                        for u, v in zip(pts_b, pts_b[1:])
+                    ):
+                        self.commit_polyline(net_d, layer, pts_b, 2.0 * hw_b, role="fanout")
+                        break
 
     def _init_clearance_tables(self):
         self._snet_to_idx: dict[str, int] = {"": 0}
@@ -1682,6 +1892,7 @@ class BoardRouter:
         )
         if not removed_seg_specs and not has_unlocked_preloaded:
             return 0
+        self.net_ripup_counts[net] += 1
         self.new_segments = kept_new_segs
         self.completed_nets.discard(net)
 
@@ -2928,7 +3139,7 @@ class BoardRouter:
     ) -> bool:
         """Exact uncached reference point feasibility check (retained for parity verification)."""
         r_check = self.via_radius if is_via else hw
-        if (not is_via) and self._hits_foreign_plane_zone(net, layer, x, y):
+        if self._point_zone_or_antipad_blocked(net, layer, x, y, is_via):
             return False
         if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
             return False
@@ -3217,7 +3428,7 @@ class BoardRouter:
                 if sv == _STATIC_FREE:
                     return self._dynamic_point_ok(net, layer, x, y, r_check, True, False)
 
-        if (not is_via) and self._hits_foreign_plane_zone(net, layer, x, y):
+        if self._point_zone_or_antipad_blocked(net, layer, x, y, is_via):
             return False
         if self.in_keepout_point(x, y, layer, r_check, is_via=is_via):
             return False
@@ -3667,6 +3878,8 @@ class BoardRouter:
         sa = tgrid[ia]
         sb = tgrid[ib]
         if sa == _STATIC_HARD_BLOCKED or sb == _STATIC_HARD_BLOCKED:
+            return False
+        if self._seg_hits_hs_antipad_void(net, layer, x1, y1, x2, y2):
             return False
         if sa == _STATIC_PAD_OWNER and towner[ia] != net_idx and towner[ia] != partner_idx:
             return False
@@ -5689,6 +5902,9 @@ class BoardRouter:
         """Compute default A* expansion budget, scaling up for <=0.50 mm ultra-fine-pitch boards."""
         if self.max_expansions_override is not None:
             return int(self.max_expansions_override)
+        if self.is_high_pin_count_board and len(self.layers) >= 2 and not is_gnd:
+            floor_cap = max(20000, int(dist_est * 500))
+            return min(80000, floor_cap) if ignore_congestion else min(45000, floor_cap)
         if self.has_ultra_fine_pitch and len(self.layers) >= 2:
             if is_gnd:
                 return 7000
@@ -5757,6 +5973,8 @@ class BoardRouter:
             p_dim = min(float(p.get("size_w_mm", width)), float(p.get("size_h_mm", width)))
             is_fp = str(p.get("ref") or "") in self.fine_pitch_refs
             w_stub = min(width, max(0.12 if is_fp else 0.15, dru_min_w, p_dim * 0.90))
+            if "POWER" in {c.upper() for c in self.rules.net_classes(net)}:
+                w_stub = max(w_stub, min(width, max(0.20, float(self.power_neckdown_width or 0.20))))
             hw_stub = 0.5 * w_stub
             sx, sy = self._pad_wide_entry_point(p, net, hw_stub, inward=False)
 
@@ -5912,6 +6130,7 @@ class BoardRouter:
             return sc, sk_eff, vdiff
 
         snap_before = self._snapshot_router_state()
+        self._pre_bridge_parallel_diff_connector_pads(p_net, n_net, width, prefer_layer or (layers[0] if layers else "F.Cu"))
         will_multi_fb = bool(fallback_vias and (not allow_vias) and self.allow_vias and len(self.signal_layers) > 1)
         prev_init_exp = self.max_expansions_override
         if will_multi_fb:
@@ -8143,6 +8362,28 @@ class BoardRouter:
         return ok_all
 
     def route_net_mst(
+        self,
+        net: str,
+        width: float,
+        layers: list[str],
+        *,
+        allow_vias: bool = True,
+        prefer_layer: str | None = None,
+        gnd_stitch: bool = False,
+        fallback_vias: bool = False,
+        role: str = "signal",
+        companion_field: dict[str, Any] | None = None,
+    ) -> bool:
+        t_net0 = time.monotonic()
+        try:
+            return self._route_net_mst_impl(
+                net, width, layers, allow_vias=allow_vias, prefer_layer=prefer_layer,
+                gnd_stitch=gnd_stitch, fallback_vias=fallback_vias, role=role, companion_field=companion_field,
+            )
+        finally:
+            self.net_elapsed_s[net] += time.monotonic() - t_net0
+
+    def _route_net_mst_impl(
         self,
         net: str,
         width: float,
@@ -10401,8 +10642,9 @@ def _run_pathfinder_reroute(
     _ensure_single_cfg = _single_reroute_config_factory(net_route_cfg, rules, router, sig_layers, default_layer)
 
     prev_round_failed = init_failed
-    max_rounds = 2 if is_recovery_mode else 4
-    rr_budget_sec = 20.0 if is_recovery_mode else 75.0
+    allow_deep_rec = is_recovery_mode and (prev_max_exp or 0) >= 30000 and len(init_failed_nets) <= 4
+    max_rounds = (3 if allow_deep_rec else 2) if is_recovery_mode else 4
+    rr_budget_sec = (45.0 if allow_deep_rec else 20.0) if is_recovery_mode else 75.0
     try:
         for rr_round in range(1, max_rounds + 1):
             if not router.failed_connections or (time.monotonic() - rr_t0) > rr_budget_sec:
@@ -10418,7 +10660,7 @@ def _run_pathfinder_reroute(
             any_lg_prio_failed = any(k == "net" and n in lg_prio for k, n in failed_items)
             congested_rr = len(failed_items) > 8
             if is_recovery_mode:
-                router.max_expansions_override = min(prev_max_exp or 15000, 15000)
+                router.max_expansions_override = prev_max_exp if prev_max_exp is not None else 15000
             elif is_ufp_ml:
                 round_cap = (
                     (15000, 40000, 80000)[min(rr_round - 1, 2)]
@@ -10459,7 +10701,7 @@ def _run_pathfinder_reroute(
                     best_diff_reports = dict(diff_reports_by_base)
             if cur_failed == 0:
                 break
-            if (is_recovery_mode or (congested_rr and rr_round >= 2)) and cur_failed >= prev_round_failed:
+            if ((is_recovery_mode and (not allow_deep_rec or rr_round >= 2)) or (congested_rr and rr_round >= 2)) and cur_failed >= prev_round_failed:
                 break
             prev_round_failed = cur_failed
         if is_recovery_mode:
@@ -10783,8 +11025,10 @@ def _prepare_package_fanout(is_recovery_mode, router, contract, target_nets):
         router.drop_plane_vias()
         router.fanout_belly_power_pads()
         router.fanout_fine_pitch_power_neckdown()
+        router.fanout_hs_adjacent_power_pads()
     else:
         router.fanout_fine_pitch_power_neckdown(only_nets=target_nets)
+        router.fanout_hs_adjacent_power_pads(only_nets=target_nets)
         router.fanout_residual_fine_pitch_belly_pins(target_nets)
         router.flush_pending_stitch_vias()
     return bga_report
@@ -11068,7 +11312,12 @@ def _finish_copper_and_emit(
     if router.allow_vias and not critical_only:
         router.flush_pending_stitch_vias()
         hs_check = router.hs_nets | set(router.diff_net_to_pair.keys())
-        for vn, vx, vy, _ in list(router.vias):
+        via_iter = (
+            ((str(v.get("net") or ""), float(v["at"][0]), float(v["at"][1]), 0.0) for v in router.new_vias)
+            if is_recovery_mode
+            else list(router.vias)
+        )
+        for vn, vx, vy, _ in via_iter:
             if vn in hs_check:
                 router.place_gnd_stitch_near(vx, vy)
     router._dedup_collinear_new_segments()
@@ -11180,6 +11429,11 @@ def _finish_routing_tiers(
         "diff_bundles": tier_res.get("diff_bundles", []),
         "power_widening": power_widening_report,
         "power_parallel_vias": power_parallel_vias_report,
+        "budget_warnings": list(router.budget_warnings),
+        "top_slow_nets": [
+            {"net": n, "elapsed_s": round(t, 3), "ripups": int(router.net_ripup_counts.get(n, 0))}
+            for n, t in sorted(router.net_elapsed_s.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        ],
         "failed_connections": router.failed_connections,
     }
 

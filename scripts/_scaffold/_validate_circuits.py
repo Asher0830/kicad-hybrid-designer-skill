@@ -1,4 +1,4 @@
-"""Electrical sanity and subcircuit checks (VAL-CKT-001..007 & VAL-POUR-001, stdlib only)."""
+"""Electrical sanity and subcircuit checks (VAL-CKT-001..008 & VAL-POUR-001, stdlib only)."""
 
 from __future__ import annotations
 
@@ -58,6 +58,11 @@ _USBC_CC_RE = re.compile(r"^(?:USB_?|TYPEC_?)?CC[12]$", re.IGNORECASE)
 _RKM_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)([pnuµμm])(\d+)(?:f)?(?![A-Za-z0-9.])", re.IGNORECASE)
 _SI_CAP_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d*)?|\.\d+)\s*([pnuµμm]f?|f)(?![A-Za-z0-9.])", re.IGNORECASE)
 _CAP_UNIT_SCALE_UF = {"p": 1e-6, "n": 1e-3, "u": 1.0, "µ": 1.0, "μ": 1.0, "m": 1e3, "f": 1e6}
+_CAP_REF_RE = re.compile(r"^C(?:\d+|_)", re.IGNORECASE)
+_RES_REF_RE = re.compile(r"^R(?:\d+|_)", re.IGNORECASE)
+_IC_REF_RE = re.compile(r"^(?:U|IC)(?:\d+|_)", re.IGNORECASE)
+_XTAL_REF_RE = re.compile(r"^(?:Y|X)(?:\d+|_)", re.IGNORECASE)
+_JUMPER_OR_PASSIVE_REF_RE = re.compile(r"^(?:J|JP|TP|R|L|FB|C)(?:\d+|_|$)", re.IGNORECASE)
 _FINE_PITCH_FP_RE = re.compile(r"(?:QFN|LQFP|TQFP|DFN|BGA|WLCSP|LGA|P0\.[345]MM)", re.IGNORECASE)
 
 
@@ -111,14 +116,14 @@ def _collect_net_endpoints_and_passives(
         has_gnd = any(is_gnd_name(n) for n in active_nets)
         pwr_nets = {n for n in active_nets if _is_power_net(n, net_to_class)}
 
-        if re.match(r"^C\d+", ref, re.IGNORECASE) and has_gnd:
+        if _CAP_REF_RE.match(ref) and has_gnd:
             for n in active_nets:
                 if not is_gnd_name(n):
                     gnd_shunt_cap_nets.add(n)
             cap_uf = _parse_cap_uf(comp.get("value", ""))
             if cap_uf is None or cap_uf < 4.7:
                 decoupling_pwr_nets.update(pwr_nets)
-        elif re.match(r"^R\d+", ref, re.IGNORECASE):
+        elif _RES_REF_RE.match(ref):
             if pwr_nets:
                 for n in active_nets:
                     if not _is_power_net(n, net_to_class) and not is_gnd_name(n):
@@ -177,7 +182,7 @@ def _check_ic_power_and_decoupling(
         if comp["dnp"]:
             continue
         ref = comp["ref"]
-        if not re.match(r"^(?:U|IC)\d+", ref, re.IGNORECASE):
+        if not _IC_REF_RE.match(ref):
             continue
         pins_map = resolved_comp_pins[ref]
         if len(pins_map) < 4:
@@ -273,7 +278,7 @@ def _check_crystal_load_caps(
         if comp["dnp"]:
             continue
         ref = comp["ref"]
-        if not re.match(r"^(?:Y|X)\d+", ref, re.IGNORECASE):
+        if not _XTAL_REF_RE.match(ref):
             continue
         nc_set = resolved_comp_nc[ref]
         if _is_active_oscillator(comp, sym_pins_map.get(ref, ())):
@@ -394,6 +399,55 @@ def _check_fine_pitch_fcu_pours(
             )
 
 
+def _check_duplicate_power_out(
+    contract: dict[str, Any],
+    resolved_comp_pins: dict[str, dict[str, str]],
+    resolved_comp_nc: dict[str, set[str]],
+    sym_pin_elec_types_by_ref: dict[str, dict[str, str]] | None,
+    raw_warnings: list[dict[str, Any]],
+) -> None:
+    """Warn if two or more non-passive power_out pins drive the same net (VAL-CKT-008)."""
+    if not sym_pin_elec_types_by_ref:
+        return
+    drivers_by_net: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for comp in contract.get("components") or ():
+        if comp.get("dnp"):
+            continue
+        ref = str(comp["ref"])
+        if _JUMPER_OR_PASSIVE_REF_RE.match(ref):
+            continue
+        elec_map = sym_pin_elec_types_by_ref.get(ref)
+        if not elec_map:
+            continue
+        nc_set = resolved_comp_nc.get(ref, set())
+        for pnum, net_name in resolved_comp_pins.get(ref, {}).items():
+            if not net_name or pnum in nc_set:
+                continue
+            if elec_map.get(str(pnum)) == "power_out":
+                drivers_by_net[net_name].add((ref, str(pnum)))
+    for net_name in sorted(drivers_by_net):
+        drivers = sorted(drivers_by_net[net_name])
+        if len(drivers) < 2:
+            continue
+        driver_list = [f"{r}.{p}" for r, p in drivers]
+        raw_warnings.append(
+            {
+                "rule_id": "VAL-CKT-008",
+                "severity": "warning",
+                "net": net_name,
+                "target": net_name,
+                "drivers": driver_list,
+                "message": (
+                    f"Net '{net_name}' is driven by {len(driver_list)} power_out pins "
+                    f"({', '.join(driver_list)}), which will trigger KiCad ERC pin_to_pin errors"
+                ),
+                "suggested_action": (
+                    f"Split '{net_name}' into separate nets (e.g. VCAP1/VCAP2) or review symbol/driver modeling."
+                ),
+            }
+        )
+
+
 def validate_circuits(
     contract: dict[str, Any],
     resolved_comp_pins: dict[str, dict[str, str]],
@@ -402,9 +456,10 @@ def validate_circuits(
     raw_warnings: list[dict[str, Any]],
     *,
     sym_pin_names_by_ref: dict[str, list[str]] | None = None,
+    sym_pin_elec_types_by_ref: dict[str, dict[str, str]] | None = None,
     raw_infos: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Run all VAL-CKT-001..007 and VAL-POUR-001 subcircuit sanity checks."""
+    """Run all VAL-CKT-001..008 and VAL-POUR-001 subcircuit sanity checks."""
     net_to_class: dict[str, str] = contract.get("net_to_class", {})
     collected = _collect_net_endpoints_and_passives(
         contract, resolved_comp_pins, resolved_comp_nc, net_to_class
@@ -433,4 +488,7 @@ def validate_circuits(
     )
     _check_diy_fine_pitch(contract, min_smd_pitch_by_ref, raw_warnings)
     _check_usbc_cc_resistors(net_endpoints, collected["cc_gnd_resistor_nets"], raw_warnings)
+    _check_duplicate_power_out(
+        contract, resolved_comp_pins, resolved_comp_nc, sym_pin_elec_types_by_ref, raw_warnings
+    )
     _check_fine_pitch_fcu_pours(contract, min_smd_pitch_by_ref, raw_warnings)

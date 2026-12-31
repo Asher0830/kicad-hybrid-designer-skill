@@ -586,6 +586,16 @@ def _strip_invert_markup(name: str) -> str:
 
 
 _SHIELD_PIN_ALIASES = frozenset({"SH", "S1", "SHIELD", "SHELL"})
+_USBC_MERGED_PIN_ALIASES: dict[str, str] = {
+    "A1": "A1B12",
+    "A12": "A1B12",
+    "B1": "B1A12",
+    "B12": "B1A12",
+    "A4": "A4B9",
+    "A9": "A4B9",
+    "B4": "B4A9",
+    "B9": "B4A9",
+}
 
 
 def resolve_component_pins_with_symbol(
@@ -627,6 +637,10 @@ def resolve_component_pins_with_symbol(
         k_norm = _strip_invert_markup(k).upper()
         if k_norm in unique_ci:
             return unique_ci[k_norm]
+        if k_norm in _USBC_MERGED_PIN_ALIASES:
+            merged_target = _USBC_MERGED_PIN_ALIASES[k_norm]
+            if merged_target in valid_numbers:
+                return merged_target
         if k_norm in _SHIELD_PIN_ALIASES:
             for alias in ("SHIELD", "SH", "SHELL", "S1"):
                 if alias in unique_ci:

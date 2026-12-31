@@ -164,6 +164,8 @@ class TestStdlibOnlyAndDualImport(unittest.TestCase):
             "_sexp",
             "_kicad_env",
             "_scaffold",
+            "_scaffold.mcu_extract",
+            "mcu_extract",
             "contract",
             "footprints",
             "generators",

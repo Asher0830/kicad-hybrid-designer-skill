@@ -1532,6 +1532,89 @@ def _measure_chain_length_and_vias(
     return total_main, total_raw, all_ok_main, total_vias, seg_main, seg_raw
 
 
+_VALID_SKEW_METRICS = ("main", "kicad_total", "both")
+
+
+def _build_diff_skew_metric(
+    base: str,
+    p_chain: list[str],
+    n_chain: list[str],
+    series_elems: list[dict[str, str]],
+    p_meas: tuple[float, float, bool, int, dict[str, float], dict[str, float]],
+    n_meas: tuple[float, float, bool, int, dict[str, float], dict[str, float]],
+    limit: float,
+    skew_metric: str,
+) -> tuple[dict, dict | None]:
+    """Compute dual SI-002 skew metrics (`main` path vs `kicad_total` raw sum) and return `(metric, warning)`."""
+    main_p, raw_p, ok_p, vias_p, segs_p_m, segs_p_r = p_meas
+    main_n, raw_n, ok_n, vias_n, segs_n_m, segs_n_r = n_meas
+    if ok_p and ok_n:
+        eff_main_p, eff_main_n = main_p, main_n
+        segs_main = {**segs_p_m, **segs_n_m}
+    else:
+        eff_main_p, eff_main_n = raw_p, raw_n
+        segs_main = {**segs_p_r, **segs_n_r}
+    segs_raw = {**segs_p_r, **segs_n_r}
+    skew_main = abs(eff_main_p - eff_main_n)
+    skew_kicad_total = abs(raw_p - raw_n)
+
+    if skew_metric == "main":
+        len_p, len_n, skew, segs_out = eff_main_p, eff_main_n, skew_main, segs_main
+        skew_ok = skew_main <= limit
+    elif skew_metric == "kicad_total":
+        len_p, len_n, skew, segs_out = raw_p, raw_n, skew_kicad_total, segs_raw
+        skew_ok = skew_kicad_total <= limit
+    else:
+        if skew_kicad_total > skew_main:
+            len_p, len_n, skew, segs_out = raw_p, raw_n, skew_kicad_total, segs_raw
+        else:
+            len_p, len_n, skew, segs_out = eff_main_p, eff_main_n, skew_main, segs_main
+        skew_ok = (skew_main <= limit) and (skew_kicad_total <= limit)
+
+    via_ok = (not series_elems) or (vias_p == vias_n)
+    dual_fields = {
+        "skew_metric": skew_metric,
+        "skew_main_mm": round(skew_main, 2),
+        "skew_total_kicad_mm": round(skew_kicad_total, 2),
+        "len_p_main_mm": round(eff_main_p, 2),
+        "len_n_main_mm": round(eff_main_n, 2),
+        "len_p_total_kicad_mm": round(raw_p, 2),
+        "len_n_total_kicad_mm": round(raw_n, 2),
+    }
+    metric = {
+        "pair": base,
+        "p_nets": p_chain,
+        "n_nets": n_chain,
+        "len_p_mm": round(len_p, 2),
+        "len_n_mm": round(len_n, 2),
+        "skew_mm": round(skew, 2),
+        "limit_mm": limit,
+        "vias_p": vias_p,
+        "vias_n": vias_n,
+        "via_diff": abs(vias_p - vias_n),
+        "segments_by_net": segs_out,
+        "series_elements": series_elems,
+        "within_limit": skew_ok and via_ok,
+        **dual_fields,
+    }
+    warning = None
+    if not metric["within_limit"]:
+        warning = {
+            "pair": base,
+            "len_p_mm": round(len_p, 2),
+            "len_n_mm": round(len_n, 2),
+            "skew_mm": round(skew, 2),
+            "limit_mm": limit,
+            "vias_p": vias_p,
+            "vias_n": vias_n,
+            "via_diff": abs(vias_p - vias_n),
+            "segments_by_net": segs_out,
+            "series_elements": series_elems,
+            **dual_fields,
+        }
+    return metric, warning
+
+
 def analyze_diff_pair_skews(
     segments: list[dict],
     max_skew_mm: float | None = None,
@@ -1542,8 +1625,11 @@ def analyze_diff_pair_skews(
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
     footprints: list[dict] | None = None,
+    skew_metric: str = "both",
 ) -> tuple[list[dict], list[dict]]:
     """Evaluate all diff pairs (merging series AC-coupled segments) returning `(all_skews, warnings)`."""
+    if skew_metric not in _VALID_SKEW_METRICS:
+        raise ValueError(f"skew_metric must be one of {_VALID_SKEW_METRICS}, got {skew_metric!r}")
     segs_by_net: dict[str, list[dict]] = defaultdict(list)
     for s in segments:
         if s.get("net"):
@@ -1599,55 +1685,22 @@ def analyze_diff_pair_skews(
     for base in sorted(pairs):
         if base in absorbed_bases:
             continue
-        sides = pairs[base]
         p_chain, n_chain, series_elems = traced[base]
-        main_p, raw_p, ok_p, vias_p, segs_p_m, segs_p_r = _measure_chain_length_and_vias(
+        p_meas = _measure_chain_length_and_vias(
             p_chain, segs_by_net, arcs_by_net, vias_by_net, footprints, board_thickness_mm, layer_index
         )
-        main_n, raw_n, ok_n, vias_n, segs_n_m, segs_n_r = _measure_chain_length_and_vias(
+        n_meas = _measure_chain_length_and_vias(
             n_chain, segs_by_net, arcs_by_net, vias_by_net, footprints, board_thickness_mm, layer_index
         )
-        if ok_p and ok_n:
-            len_p, len_n = main_p, main_n
-            segs_p, segs_n = segs_p_m, segs_n_m
-        else:
-            len_p, len_n = raw_p, raw_n
-            segs_p, segs_n = segs_p_r, segs_n_r
         limit = float(max_skew_mm) if max_skew_mm is not None else _resolve_chain_skew_limit_mm(
             base, p_chain, n_chain, pro_netclasses, pro_patterns
         )
-        skew = abs(len_p - len_n)
-        metric = {
-            "pair": base,
-            "p_nets": p_chain,
-            "n_nets": n_chain,
-            "len_p_mm": round(len_p, 2),
-            "len_n_mm": round(len_n, 2),
-            "skew_mm": round(skew, 2),
-            "limit_mm": limit,
-            "vias_p": vias_p,
-            "vias_n": vias_n,
-            "via_diff": abs(vias_p - vias_n),
-            "segments_by_net": {**segs_p, **segs_n},
-            "series_elements": series_elems,
-            "within_limit": skew <= limit and (not series_elems or vias_p == vias_n),
-        }
+        metric, warn = _build_diff_skew_metric(
+            base, p_chain, n_chain, series_elems, p_meas, n_meas, limit, skew_metric
+        )
         all_metrics.append(metric)
-        if not metric["within_limit"]:
-            warnings.append(
-                {
-                    "pair": base,
-                    "len_p_mm": round(len_p, 2),
-                    "len_n_mm": round(len_n, 2),
-                    "skew_mm": round(skew, 2),
-                    "limit_mm": limit,
-                    "vias_p": vias_p,
-                    "vias_n": vias_n,
-                    "via_diff": abs(vias_p - vias_n),
-                    "segments_by_net": {**segs_p, **segs_n},
-                    "series_elements": series_elems,
-                }
-            )
+        if warn is not None:
+            warnings.append(warn)
     return all_metrics, warnings
 
 
@@ -1661,6 +1714,7 @@ def check_diff_skew(
     pro_netclasses: dict[str, set[str]] | None = None,
     pro_patterns: list[tuple[str, str]] | None = None,
     footprints: list[dict] | None = None,
+    skew_metric: str = "both",
 ) -> list[dict]:
     _, warnings = analyze_diff_pair_skews(
         segments,
@@ -1672,6 +1726,7 @@ def check_diff_skew(
         pro_netclasses=pro_netclasses,
         pro_patterns=pro_patterns,
         footprints=footprints,
+        skew_metric=skew_metric,
     )
     return warnings
 
@@ -2430,6 +2485,12 @@ def _parse_audit_arguments(argv):
         default=None,
         help="Override diff-pair skew limit (mm); defaults to USB_DIFF=1.0, ETH_DIFF=1.5, DIFF_PAIR=0.5",
     )
+    parser.add_argument(
+        "--skew-metric",
+        choices=list(_VALID_SKEW_METRICS),
+        default="both",
+        help="Diff-pair skew metric: main (primary path), kicad_total (all copper), or both (stricter, default)",
+    )
     parser.add_argument("--return-via-radius-mm", type=float, default=2.0)
     parser.add_argument("--max-cap-dist-mm", type=float, default=15.0)
     parser.add_argument(
@@ -2482,6 +2543,7 @@ def _collect_signal_findings(data, pro_netclasses, pro_patterns, args):
         pro_netclasses=pro_netclasses,
         pro_patterns=pro_patterns,
         footprints=data["footprints"],
+        skew_metric=args.skew_metric,
     )
     skew_raw = _annotate_findings(skew_findings_raw, "SI-002")
     ret_vias_raw = _annotate_findings(

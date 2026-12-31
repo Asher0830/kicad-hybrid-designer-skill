@@ -1126,9 +1126,17 @@ class TestPhase1SiEmcCalibration(unittest.TestCase):
         ]
         pro_nc = {"ETH_TXP": {"ETH_DIFF"}, "ETH_TXN": {"ETH_DIFF"}}
         self.assertEqual(
-            audit_si_emc.check_diff_skew(segs, None, pro_netclasses=pro_nc, footprints=fps),
+            audit_si_emc.check_diff_skew(
+                segs, None, pro_netclasses=pro_nc, footprints=fps, skew_metric="main"
+            ),
             [],
         )
+        both_warns = audit_si_emc.check_diff_skew(
+            segs, None, pro_netclasses=pro_nc, footprints=fps, skew_metric="both"
+        )
+        self.assertEqual(len(both_warns), 1)
+        self.assertAlmostEqual(both_warns[0]["skew_main_mm"], 0.4, places=2)
+        self.assertAlmostEqual(both_warns[0]["skew_total_kicad_mm"], 3.6, places=2)
 
     def test_real_board_regressions_netclass_fallback_leaf_matching_dpdm_and_qfb_targets(self) -> None:
         from scripts._pipeline import diagnostics, power_integrity as pi

@@ -66,12 +66,12 @@ class TestRouteOnlyAndSkills(unittest.TestCase):
     def test_modular_skills_and_plugin_manifest(self) -> None:
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "0.7.5")
+        self.assertEqual(plugin["version"], "0.7.6")
         self.assertEqual(plugin["author"]["name"], "Asher0830")
         self.assertTrue(plugin["homepage"])
         self.assertTrue(plugin["repository"])
         self.assertEqual(plugin["license"], "MIT")
-        self.assertEqual(market["plugins"][0]["version"], "0.7.5")
+        self.assertEqual(market["plugins"][0]["version"], "0.7.6")
         self.assertTrue(market["metadata"]["description"].strip())
         self.assertTrue(market["plugins"][0]["repository"])
         for rel in ("./", "./skills/design", "./skills/audit", "./skills/route"):
@@ -82,7 +82,7 @@ class TestRouteOnlyAndSkills(unittest.TestCase):
             "name: kicad-hybrid-designer",
             "license: MIT",
             "compatibility:",
-            'version: "0.7.5"',
+            'version: "0.7.6"',
         ):
             self.assertIn(token, root_skill_md)
 

@@ -742,6 +742,17 @@ def _detect_vip_bga_refs(
     return sorted(refs)
 
 
+def _build_npth_locating_hole_dru_lines() -> list[str]:
+    """Allow standard same-footprint NPTH locating holes (e.g. USB-C 16P) to clear their own pads."""
+    return [
+        "",
+        '(rule "Same-Footprint NPTH Locating Hole Clearance"',
+        "  (condition \"A.Type == 'Pad' && B.Type == 'Pad' && (A.Pad_Type == 'NPTH, mechanical' || B.Pad_Type == 'NPTH, mechanical') && A.Parent == B.Parent\")",
+        "  (constraint hole_clearance (min 0.15mm))",
+        ")",
+    ]
+
+
 def _build_bga_vip_dru_lines(vip_bga_refs: list[str] | None) -> list[str]:
     if not vip_bga_refs:
         return []
@@ -851,6 +862,8 @@ def _build_dru_snippet(
             ")",
         ]
     )
+    lines.extend(_build_bga_vip_dru_lines(vip_bga_refs))
+    lines.extend(_build_npth_locating_hole_dru_lines())
     if w_pwr_ext > 0.20:
         lines.extend(
             [
@@ -861,7 +874,6 @@ def _build_dru_snippet(
                 ")",
             ]
         )
-    lines.extend(_build_bga_vip_dru_lines(vip_bga_refs))
     return "\n".join(lines) + "\n"
 
 
@@ -893,6 +905,7 @@ def merge_dru_texts(base_dru: str | None, generated_dru: str) -> str:
     tail_order = (
         "Fine-Pitch Pad Fanout Clearance",
         "BGA VIPPO Via Escape Clearance",
+        "Same-Footprint NPTH Locating Hole Clearance",
         "Fine-Pitch Power Pad Neckdown",
     )
     tail_set = set(tail_order)

@@ -205,6 +205,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Scaffold KiCad 8/9/10 (.kicad_sch, .kicad_pcb, .kicad_pro) skeletons from a JSON Hardware Contract.",
     )
     parser.add_argument("--contract", help="Path to JSON Hardware Contract file")
+    parser.add_argument("--extract-mcu-sym", dest="extract_mcu_sym", help="Extract full MCU pinout (resolving extends) + VCAP split & decoupling stub from local .kicad_sym")
+    parser.add_argument("--ref", default="U1", help="With --extract-mcu-sym, reference designator for the MCU (default U1)")
+    parser.add_argument("--out", default=None, help="With --extract-mcu-sym, optional output JSON path")
     parser.add_argument("--search-lib", dest="search_lib", help="Fuzzy-search local KiCad footprint/symbol libraries")
     parser.add_argument("--kind", choices=("footprint", "symbol", "both"), default="both", help="With --search-lib, filter library kind")
     parser.add_argument("--limit", type=int, default=10, help="With --search-lib, max matches per kind")
@@ -277,12 +280,41 @@ def _search_cli(args, fp_dirs, sym_dirs):
     return 0
 
 
+def _extract_mcu_sym_cli(args, sym_dirs):
+    if __package__ == "scripts":
+        from ._scaffold.mcu_extract import extract_mcu_symbol_contract_stub
+    else:
+        from _scaffold.mcu_extract import extract_mcu_symbol_contract_stub
+    try:
+        stub = extract_mcu_symbol_contract_stub(
+            args.extract_mcu_sym, ref=str(args.ref or "U1"), symbols_dirs=sym_dirs
+        )
+    except ValueError as exc:
+        print(f"[FAIL] {exc}")
+        return 1
+    if args.out:
+        out_p = Path(args.out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(stub, indent=2) + "\n", encoding="utf-8")
+    if args.json or not args.out:
+        print(json.dumps(stub, indent=2))
+    else:
+        print(
+            f"[PASS] Extracted {stub['symbol']} ({stub['pin_count']} pins, "
+            f"vcap={stub['vcap_nets']}, components={len(stub['components'])}) -> {args.out}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
     fp_dirs = [Path(p) for p in args.footprints_dirs] if args.footprints_dirs else None
     sym_dirs = [Path(p) for p in args.symbols_dirs] if args.symbols_dirs else None
+
+    if args.extract_mcu_sym:
+        return _extract_mcu_sym_cli(args, sym_dirs)
 
     if args.search_lib:
         return _search_cli(args, fp_dirs, sym_dirs)

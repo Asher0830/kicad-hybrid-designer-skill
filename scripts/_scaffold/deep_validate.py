@@ -101,6 +101,7 @@ def run_deep_validation(
         schema_res["min_smd_pitch_by_ref"],
         raw_warnings,
         sym_pin_names_by_ref=schema_res.get("sym_pin_names_by_ref"),
+        sym_pin_elec_types_by_ref=schema_res.get("sym_pin_elec_types_by_ref"),
         raw_infos=raw_infos,
     )
 

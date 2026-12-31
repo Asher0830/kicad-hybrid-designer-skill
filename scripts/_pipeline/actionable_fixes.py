@@ -8,6 +8,7 @@ from pathlib import Path
 _MAX_LINES = 30
 _RANK = {"error": 0, "warning": 1, "info": 2}
 _ROOT_CAUSE_CODES = frozenset({
+    "ZONE_UNFILLED_WARNING",
     "DRC_CLI_CRASH",
     "ERC_CLI_CRASH",
     "PLACEMENT_LOCKED_CONGESTION",
@@ -21,6 +22,19 @@ def _one_line(value, limit=180):
 
 
 def _issues(report):
+    zone_refill = (report.get("stages") or {}).get("zone_refill") or (report.get("diagnostics") or {}).get("zone_refill") or {}
+    if isinstance(zone_refill, dict) and zone_refill.get("unfilled_gerber_warning"):
+        msg = zone_refill.get("gerber_warning_message") or (
+            "Copper zones were verified in-memory via kicad-cli --refill-zones "
+            "(filled_polygon NOT saved to .kicad_pcb); refill zones before exporting Gerbers."
+        )
+        yield (
+            "warning",
+            "ZONE_UNFILLED_WARNING",
+            "zones",
+            msg,
+            "Refill copper zones in KiCad (press B) or re-run with pcbnew ZONE_FILLER before Gerber export.",
+        )
     for item in report.get("repair_suggestions") or ():
         priority = item.get("priority", "medium")
         severity = item.get("severity") or {"high": "error", "low": "info"}.get(priority, "warning")
@@ -37,7 +51,7 @@ def format_actionable_fixes(report: dict) -> str:
     for severity, code, target, message, action in _issues(report):
         code_s = _one_line(code or "CHECK")
         key = (
-            _RANK.get(severity, 1),
+            0 if code_s == "ZONE_UNFILLED_WARNING" else _RANK.get(severity, 1),
             0 if code_s in _ROOT_CAUSE_CODES else 1,
             code_s,
             _one_line(target, 75),
@@ -48,7 +62,7 @@ def format_actionable_fixes(report: dict) -> str:
     lines = []
     for key in sorted(counts):
         rank, _rc_pri, code, target, action = key
-        label = ("error", "warning", "info")[rank]
+        label = "warning" if code == "ZONE_UNFILLED_WARNING" else ("error", "warning", "info")[rank]
         count = f" x{counts[key]}" if counts[key] > 1 else ""
         lines.append(f"[{code}] {label} {target}{count}: {examples[key]} -> {action or 'Inspect reports/'}")
     if len(lines) > _MAX_LINES:

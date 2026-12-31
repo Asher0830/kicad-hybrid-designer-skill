@@ -757,6 +757,44 @@ def _polys_overlap_xy(
     return (ov_x > 0.05 and ov_y > 0.05), ov_x, ov_y
 
 
+def _build_mounting_hole_courtyard_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert contract mounting_holes[] into locked 16-gon courtyard entries on F.Cu and B.Cu."""
+    entries: list[dict[str, Any]] = []
+    for hole in contract.get("mounting_holes") or ():
+        if not isinstance(hole, dict):
+            continue
+        href = str(hole.get("ref") or "H")
+        hx = float(hole["x_mm"])
+        hy = float(hole["y_mm"])
+        r = max(float(hole.get("pad_mm") or 0.0), float(hole.get("drill_mm") or 0.0) + 0.5) * 0.5
+        if r <= 0.0:
+            continue
+        ring = [
+            (hx + r * math.cos(2.0 * math.pi * k / 16.0), hy + r * math.sin(2.0 * math.pi * k / 16.0))
+            for k in range(16)
+        ]
+        aabb = (hx - r, hy - r, hx + r, hy + r)
+        obb = [(hx - r, hy - r), (hx + r, hy - r), (hx + r, hy + r), (hx - r, hy + r)]
+        geom = {"aabb": aabb, "obb": obb, "polys": [ring]}
+        entries.append(
+            {
+                "ref": href,
+                "footprint": "MountingHole",
+                "layer": "F.Cu",
+                "x_mm": hx,
+                "y_mm": hy,
+                "rot_deg": 0.0,
+                "locked": True,
+                "dnp": False,
+                "sides": {"F.Cu": geom, "B.Cu": geom},
+                "source": "mounting_hole",
+                "exact": True,
+                "is_mounting_hole": True,
+            }
+        )
+    return entries
+
+
 def check_courtyard_collisions_and_bounds(
     contract: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -765,12 +803,14 @@ def check_courtyard_collisions_and_bounds(
     world_courtyards_by_ref: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Enforce rotated/concave courtyard collision & board-edge checks (VAL-MECH-002)."""
-    if not world_courtyards_by_ref:
+    hole_entries = _build_mounting_hole_courtyard_entries(contract)
+    if not world_courtyards_by_ref and not hole_entries:
         return
     board = contract.get("board") or {}
     pt_in_board, meta = _make_board_bounds_checker(board)
     ox, oy, bw, bh = meta["ox"], meta["oy"], meta["bw"], meta["bh"]
-    items = [cy for cy in world_courtyards_by_ref.values() if not cy.get("dnp")]
+    items = [cy for cy in (world_courtyards_by_ref or {}).values() if not cy.get("dnp")]
+    items.extend(hole_entries)
 
     for i in range(len(items)):
         a = items[i]
@@ -805,6 +845,8 @@ def check_courtyard_collisions_and_bounds(
                 break
 
     for comp in items:
+        if comp.get("is_mounting_hole"):
+            continue
         cx, cy = comp["x_mm"], comp["y_mm"]
         at_orig = abs(cx - ox) <= 1e-4 and abs(cy - oy) <= 1e-4
         if (comp["locked"] or not at_orig) and not pt_in_board(cx, cy, 0.05):
