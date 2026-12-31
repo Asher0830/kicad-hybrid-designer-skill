@@ -27,10 +27,17 @@
 支援 Claude Code、Antigravity、Gemini CLI、Codex、Cursor 或任何能讀取 `SKILL.md` 的 Agent：
 
 ```bash
+# 跨 Agent 一鍵安裝（skills.sh — 支援 Claude Code、Cursor、Codex、Antigravity、Gemini CLI、Windsurf 等）
+npx skills add Asher0830/kicad-hybrid-designer-skill
+
 # Claude Code Plugin Marketplace
 /plugin marketplace add Asher0830/kicad-hybrid-designer-skill
+/plugin install kicad-hybrid-designer@kicad-hybrid-designer-skill
 
-# 或 clone 進 Agent skills 目錄（~/.claude/skills、~/.gemini/config/skills 或 .agents/skills）
+# Gemini CLI
+gemini skills install https://github.com/Asher0830/kicad-hybrid-designer-skill.git
+
+# 或手動 clone（~/.claude/skills、~/.gemini/config/skills 或 .agents/skills）
 git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.claude/skills/kicad-hybrid-designer
 ```
 

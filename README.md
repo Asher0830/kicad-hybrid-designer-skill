@@ -27,10 +27,17 @@ If you just want a working first board without picking stackup codes, impedance 
 Works with Claude Code, Antigravity, Gemini CLI, Codex, Cursor, or any agent that reads `SKILL.md`:
 
 ```bash
+# Cross-agent via skills.sh (Claude Code, Cursor, Codex, Antigravity, Gemini CLI, Windsurf, etc.)
+npx skills add Asher0830/kicad-hybrid-designer-skill
+
 # Claude Code Plugin Marketplace
 /plugin marketplace add Asher0830/kicad-hybrid-designer-skill
+/plugin install kicad-hybrid-designer@kicad-hybrid-designer-skill
 
-# Or clone into your agent's skills directory (~/.claude/skills, ~/.gemini/config/skills, or .agents/skills)
+# Gemini CLI
+gemini skills install https://github.com/Asher0830/kicad-hybrid-designer-skill.git
+
+# Or clone manually (~/.claude/skills, ~/.gemini/config/skills, or .agents/skills)
 git clone https://github.com/Asher0830/kicad-hybrid-designer-skill.git ~/.claude/skills/kicad-hybrid-designer
 ```
 

@@ -67,9 +67,33 @@ class TestRouteOnlyAndSkills(unittest.TestCase):
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["version"], "0.7.5")
+        self.assertEqual(plugin["author"]["name"], "Asher0830")
+        self.assertTrue(plugin["homepage"])
+        self.assertTrue(plugin["repository"])
+        self.assertEqual(plugin["license"], "MIT")
         self.assertEqual(market["plugins"][0]["version"], "0.7.5")
+        self.assertTrue(market["metadata"]["description"].strip())
+        self.assertTrue(market["plugins"][0]["repository"])
         for rel in ("./", "./skills/design", "./skills/audit", "./skills/route"):
             self.assertIn(rel, plugin["skills"])
+
+        root_skill_md = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for token in (
+            "name: kicad-hybrid-designer",
+            "license: MIT",
+            "compatibility:",
+            'version: "0.7.5"',
+        ):
+            self.assertIn(token, root_skill_md)
+
+        for readme_name in ("README.md", "README.zh-TW.md"):
+            readme_text = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+            for cmd in (
+                "npx skills add Asher0830/kicad-hybrid-designer-skill",
+                "/plugin install kicad-hybrid-designer@kicad-hybrid-designer-skill",
+                "gemini skills install https://github.com/Asher0830/kicad-hybrid-designer-skill.git",
+            ):
+                self.assertIn(cmd, readme_text, msg=f"{cmd} missing in {readme_name}")
 
         design_md = (REPO_ROOT / "skills" / "design" / "SKILL.md").read_text(encoding="utf-8")
         audit_md = (REPO_ROOT / "skills" / "audit" / "SKILL.md").read_text(encoding="utf-8")

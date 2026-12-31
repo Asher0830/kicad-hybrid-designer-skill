@@ -5,6 +5,11 @@ description: >-
   impedance calculation, custom DRC rules, one-command closed-loop verification, and lightweight
   JLCPCB/DIY fabrication packs. Use whenever the user mentions KiCad, PCB layout, JLCPCB/LCSC,
   controlled impedance, DRC/ERC, FreeRouting, or DIY etched boards.
+license: MIT
+compatibility: Python 3.10+ (stdlib only); local KiCad 8/9/10 for live ERC/DRC and fab export
+metadata:
+  author: Asher0830
+  version: "0.7.5"
 ---
 
 # Hybrid KiCad Designer (`kicad-hybrid-designer`)
