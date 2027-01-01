@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **7.6C — High-Pin-Count MCU Extraction & STM32H5 Block (`mcu_extract.py`, `scaffold_kicad.py`, `stm32h5_lqfp144_min_sys.json`)**:
   - Added `scaffold_kicad.py --extract-mcu-sym <Lib:Symbol>` resolving `(extends ...)` parent symbols, auto-splitting `VCAP1/VCAP2`, classifying power rails, and emitting default decoupling caps.
   - Added verified `resources/blocks/stm32h5_lqfp144_min_sys.json` reference block.
+- **7.6D — KiCad 10 String-Net Forward ECO, Zone Refill Invalidation & A\* Guardrail (`forward.py`, `cache.py`, `run_pipeline.py`, `astar.py`, `test_v077_eco_kicad10_fixes.py`)**:
+  - Fixed Forward ECO for KiCad 10 string `(net "NAME")` format (`_collect_pcb_nets_compat`, `_parse_net_ref`), restoring missing `(net_name ...)` on kept copper pour zones (preventing `<no net>` zones and mass `0.0000 mm` DRC clearance violations) and eliminating false `"pins"` diffs across unchanged footprints.
+  - Updated `_extract_fp_pad_boxes_and_nets` in `cache.py` to read KiCad 10 2-tuple string pad nets.
+  - Cleared stale `filled_polygon` entries after copper-modifying routing so `zone_refill` always refills planes cleanly; added unlocked-copper stripping before full reroutes, preserved clean copper when no geometry changed and all nets are connected, and added a 45% copper-churn guardrail falling back from incremental reroute to clean full reroute when global plane nets are affected.
+  - Added high A\* budget guardrail warning (`budget_warnings`) when combining `grid_mm <= 0.16` with `max_expansions >= 200000` (or `>= 300000`).
 
 ## [0.7.5] - 2026-12-29
 
