@@ -1374,6 +1374,16 @@ class BoardRouter:
             )
             self.budget_warnings.append(msg)
             print(f"[WARN] {msg}", file=sys.stderr)
+        if self.max_expansions_override is not None:
+            ovr_val = int(self.max_expansions_override)
+            if (float(self.grid_mm) <= 0.16 and ovr_val >= 200000) or ovr_val >= 300000:
+                msg = (
+                    f"High A* search budget (grid_mm={float(self.grid_mm):.3f}, max_expansions={ovr_val}) "
+                    "can multiply per-net runtime by 4x-16x; prefer widening routing corridors, aligning "
+                    "pinouts, enlarging the board outline, or using grid_mm >= 0.25 first."
+                )
+                self.budget_warnings.append(msg)
+                print(f"[WARN] {msg}", file=sys.stderr)
 
         self._hs_antipad_voids: list[tuple[str, str, str, float, float, float, float]] = []
         self._hs_antipad_refs: set[str] = set()

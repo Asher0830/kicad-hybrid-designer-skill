@@ -740,6 +740,14 @@ def _stage_sync(
         eco_diff_path = reports_dir / "eco_diff.json"
         write_utf8_no_bom(eco_diff_path, json.dumps(eco_diff, indent=2) + "\n")
         pro_path, dru_path = _sync_pro_and_dru(pcb_path, eff_contract, fab_rules)
+        geom_change_keys = {"footprint", "pose", "layer", "forced_locked_pose", "pins"}
+        has_geom_change = bool(
+            eco_diff["components"]["added"]
+            or eco_diff["components"]["removed"]
+            or eco_diff.get("board_changed")
+            or eco_diff.get("keepouts_changed")
+            or any(geom_change_keys.intersection(u.get("changes") or ()) for u in eco_diff["components"]["updated"])
+        )
         stage_meta = {
             "status": "passed",
             "action": "eco_forward",
@@ -748,6 +756,7 @@ def _stage_sync(
             "components_removed": len(eco_diff["components"]["removed"]),
             "components_updated": len(eco_diff["components"]["updated"]),
             "copper_preserved": eco_diff["copper"]["preserved"],
+            "geometry_changed": has_geom_change,
         }
     return {
         "sch_path": sch_path,
@@ -1059,6 +1068,14 @@ def _prepare_incremental_reroute(
     segs_kept, vias_kept = _count_copper_items(kept_root)
     inc_plan["segments_preserved"] = segs_kept
     inc_plan["vias_preserved"] = vias_kept
+    total_before = segs_before + vias_before
+    total_stripped = total_before - (segs_kept + vias_kept)
+    if total_before >= 40 and total_stripped > 0.45 * total_before:
+        inc_plan["eligible"] = False
+        inc_plan["reason"] = "exceeds_copper_churn_threshold"
+        inc_plan["segments_preserved"] = segs_before
+        inc_plan["vias_preserved"] = vias_before
+        return pcb_root, None
     return kept_root, inc_target_nets
 
 
@@ -1110,6 +1127,19 @@ def _run_post_route_passes(
         routing_stage["silkscreen"] = silk_res
 
 
+def _strip_unlocked_copper(pcb_root: list[Any]) -> tuple[list[Any], dict[str, int]]:
+    """Remove unlocked segment/arc/via copper before a full reroute while keeping locked copper and zones."""
+    stripped = {"segments": 0, "vias": 0, "arcs": 0}
+    key_map = {"segment": "segments", "via": "vias", "arc": "arcs"}
+    kept: list[Any] = []
+    for it in pcb_root:
+        if isinstance(it, list) and it and it[0] in key_map and not is_item_locked(it):
+            stripped[key_map[it[0]]] += 1
+            continue
+        kept.append(it)
+    return kept, stripped
+
+
 def _stage_route(
     *,
     spec_path: Path,
@@ -1126,6 +1156,7 @@ def _stage_route(
     forbid_diff_vias: bool = False,
     power_widening: bool = True,
     cache_dir: Path | None = None,
+    sync_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Stage 3: Hybrid routing (Built-in A* / Corridor / FreeRouting / Auto) + 45-deg polish."""
     routing_cfg = eff_contract.get("routing") if isinstance(eff_contract.get("routing"), dict) else {}
@@ -1167,24 +1198,41 @@ def _stage_route(
     if eff_strategy in ("astar", "hybrid") or (eff_strategy == "auto" and not check_pcb_connectivity(pcb_root)["all_connected"]):
         is_hybrid = eff_strategy == "hybrid"
         inc_target_nets: set[str] | None = None
+        skip_redundant_astar = False
         if is_existing_pcb and not is_hybrid:
             pcb_root, inc_target_nets = _prepare_incremental_reroute(
                 pcb_root, pcb_path, cache_dir, routing_cfg, routing_stage
             )
-        astar_report = route_pcb_astar(
-            pcb_root, rules, contract=eff_contract, grid_mm=astar_cfg.get("grid_mm"),
-            lock_mode="all" if is_hybrid else str(astar_cfg.get("lock_mode") or "none"),
-            forbid_diff_vias=eff_forbid_diff_vias, skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
-            max_expansions=astar_cfg.get("max_expansions"), allowed_layers=["B.Cu"] if is_diy_single else None,
-            allow_vias=False if is_diy_single else None,
-            target_nets=inc_target_nets,
-            critical_only=is_hybrid,
-            lock_classes=hybrid_cfg.get("lock_classes") if is_hybrid else None,
-            power_widening=power_widening,
-            allow_in2_short_routing=bool(astar_cfg.get("allow_in2_short_routing", False)),
-        )
-        write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
-        routing_stage["astar"] = astar_report
+            if inc_target_nets is None:
+                segs_now, vias_now = _count_copper_items(pcb_root)
+                if segs_now > 0 or vias_now > 0:
+                    eco_geom_changed = bool((sync_meta or {}).get("geometry_changed", True))
+                    if (not eco_geom_changed) and check_pcb_connectivity(pcb_root)["all_connected"]:
+                        skip_redundant_astar = True
+                        routing_stage["astar"] = {
+                            "status": "skipped_preserved_existing",
+                            "segments_preserved": segs_now,
+                            "vias_preserved": vias_now,
+                            "failed_connections": [],
+                        }
+                    else:
+                        pcb_root, stripped_counts = _strip_unlocked_copper(pcb_root)
+                        routing_stage["full_reroute_stripped_unlocked"] = stripped_counts
+        if not skip_redundant_astar:
+            astar_report = route_pcb_astar(
+                pcb_root, rules, contract=eff_contract, grid_mm=astar_cfg.get("grid_mm"),
+                lock_mode="all" if is_hybrid else str(astar_cfg.get("lock_mode") or "none"),
+                forbid_diff_vias=eff_forbid_diff_vias, skip_plane_trunks=bool(astar_cfg.get("skip_plane_trunks", True)),
+                max_expansions=astar_cfg.get("max_expansions"), allowed_layers=["B.Cu"] if is_diy_single else None,
+                allow_vias=False if is_diy_single else None,
+                target_nets=inc_target_nets,
+                critical_only=is_hybrid,
+                lock_classes=hybrid_cfg.get("lock_classes") if is_hybrid else None,
+                power_widening=power_widening,
+                allow_in2_short_routing=bool(astar_cfg.get("allow_in2_short_routing", False)),
+            )
+            write_utf8_no_bom(pcb_path, dump_sexp(pcb_root) + "\n")
+            routing_stage["astar"] = astar_report
 
     plane_nets = set((routing_stage["astar"] or {}).get("plane_nets_via_only") or ())
     if eff_strategy in ("freerouting", "hybrid"):
@@ -1211,6 +1259,26 @@ def _stage_route(
         chamfer_mm=chamfer_mm,
         is_existing_pcb=is_existing_pcb,
     )
+    astar_meta = routing_stage.get("astar") or {}
+    copper_changed = bool(
+        (astar_meta.get("segments_added") or 0) > 0
+        or (astar_meta.get("vias_added") or 0) > 0
+        or (routing_stage.get("corridor") or {}).get("segments_added")
+        or (routing_stage.get("freerouting") or {}).get("status") == "passed"
+        or routing_stage.get("full_reroute_stripped_unlocked")
+    )
+    if copper_changed:
+        cur_root = parse_sexp(pcb_path.read_text(encoding="utf-8-sig"))
+        stale_cleared = 0
+        for item in cur_root:
+            if isinstance(item, list) and item and item[0] == "zone" and find_sub(item, "keepout") is None:
+                before_len = len(item)
+                item[:] = [el for el in item if not (isinstance(el, list) and el and el[0] == "filled_polygon")]
+                if len(item) != before_len:
+                    stale_cleared += 1
+        if stale_cleared > 0:
+            write_utf8_no_bom(pcb_path, dump_sexp(cur_root) + "\n")
+            routing_stage["stale_pour_fills_cleared"] = stale_cleared
 
     cor_errs = (routing_stage["corridor"] or {}).get("errors") or []
     routing_stage["status"] = "failed" if cor_errs else "passed"
@@ -1692,6 +1760,7 @@ def _execute_build_stages(
             eff_contract=eff_contract, fab_mode=fab_mode, is_existing_pcb=is_existing_pcb, routing_strategy=routing_strategy,
             java_exe=java_exe, jar_path=jar_path, forbid_diff_vias=forbid_diff_vias, power_widening=power_widening,
             cache_dir=cache_dir,
+            sync_meta=stages.get("project_sync"),
         )
         save_stage_snapshot(cache_dir, "routing", pcb_path, hashes)
     timings["routing"] = round(time.monotonic() - t_s, 3)

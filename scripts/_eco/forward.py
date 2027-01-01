@@ -478,6 +478,86 @@ def _write_eco_outputs(
     return backups, written_files
 
 
+def _collect_pcb_nets_compat(pcb_root: list[Any]) -> tuple[dict[int, str], dict[str, int], bool]:
+    """Extract net table supporting both KiCad 8/9 integer nets and KiCad 10 string `(net \"NAME\")`."""
+    existing_nets = extract_pcb_nets(pcb_root)
+    known_names = {name for name in existing_nets.values() if name}
+    str_names: list[str] = []
+    seen_str: set[str] = set()
+    has_str_nets = False
+
+    def _record_net_sub(net_sub: list[Any] | None) -> None:
+        nonlocal has_str_nets
+        if not net_sub or len(net_sub) < 2:
+            return
+        if len(net_sub) >= 3:
+            nm = str(net_sub[2]).strip()
+            if nm and nm not in known_names and nm not in seen_str:
+                seen_str.add(nm)
+                str_names.append(nm)
+            return
+        raw = str(net_sub[1]).strip()
+        if not raw:
+            return
+        try:
+            int(raw)
+        except (TypeError, ValueError):
+            has_str_nets = True
+            if raw not in known_names and raw not in seen_str:
+                seen_str.add(raw)
+                str_names.append(raw)
+
+    for item in pcb_root:
+        if not isinstance(item, list) or not item:
+            continue
+        tag = item[0]
+        if tag in ("segment", "arc", "via"):
+            _record_net_sub(find_sub(item, "net"))
+        elif tag == "zone" and find_sub(item, "keepout") is None:
+            _record_net_sub(find_sub(item, "net"))
+            nn = find_sub(item, "net_name")
+            if nn and len(nn) >= 2:
+                nm = str(nn[1]).strip()
+                if nm and nm not in known_names and nm not in seen_str:
+                    seen_str.add(nm)
+                    str_names.append(nm)
+        elif tag == "footprint":
+            for pad in find_all_sub(item, "pad"):
+                _record_net_sub(find_sub(pad, "net"))
+
+    next_id = max(existing_nets.keys(), default=0) + 1
+    for nm in str_names:
+        existing_nets[next_id] = nm
+        next_id += 1
+    name_to_id = {name: nid for nid, name in existing_nets.items() if name}
+    return existing_nets, name_to_id, has_str_nets
+
+
+def _parse_net_ref(
+    net_sub: list[Any] | None,
+    existing_nets: dict[int, str],
+    existing_name_to_id: dict[str, int],
+) -> tuple[int, str, bool]:
+    """Return `(net_id, net_name, is_string_ref)` for integer or KiCad 10 string `(net ...)` nodes."""
+    if not net_sub or len(net_sub) < 2:
+        return 0, "", False
+    if len(net_sub) >= 3:
+        try:
+            nid = int(net_sub[1])
+        except (TypeError, ValueError):
+            nid = 0
+        nm = str(net_sub[2])
+        if not nm and nid:
+            nm = existing_nets.get(nid, "")
+        return nid, nm, False
+    raw = str(net_sub[1])
+    try:
+        nid = int(raw)
+        return nid, existing_nets.get(nid, ""), False
+    except (TypeError, ValueError):
+        return existing_name_to_id.get(raw, 0), raw, True
+
+
 def _filter_or_prune_copper(
     item: list[Any],
     tag: str,
@@ -486,15 +566,22 @@ def _filter_or_prune_copper(
     copper_preserved: dict[str, int],
     copper_pruned: dict[str, int],
     copper_reassigned: dict[str, int],
+    *,
+    existing_nets: dict[int, str] | None = None,
+    existing_name_to_id: dict[str, int] | None = None,
+    eco_net_to_id: dict[str, int] | None = None,
 ) -> list[Any] | None:
     """Preserve, reassign to net 0, or prune a copper item (`segment`, `arc`, `via`, `zone`)."""
     net_sub = find_sub(item, "net")
-    nid = 0
-    if net_sub and len(net_sub) >= 2:
-        try:
-            nid = int(net_sub[1])
-        except (TypeError, ValueError):
-            nid = 0
+    ex_nets = existing_nets or {}
+    ex_n2i = existing_name_to_id or {}
+    nid, nname, is_str = _parse_net_ref(net_sub, ex_nets, ex_n2i)
+    if tag == "zone" and not nname:
+        nn_sub = find_sub(item, "net_name")
+        if nn_sub and len(nn_sub) >= 2:
+            nname = str(nn_sub[1]).strip()
+            if nid == 0 and nname:
+                nid = ex_n2i.get(nname, 0)
     if tag == "zone":
         if nid in removed_net_ids:
             if keep_orphan_copper:
@@ -507,15 +594,23 @@ def _filter_or_prune_copper(
                 return item
             copper_pruned["pour_zone"] += 1
             return None
+        if is_str and net_sub is not None and eco_net_to_id is not None and nname in eco_net_to_id:
+            net_sub[1] = eco_net_to_id[nname]
+            if find_sub(item, "net_name") is None:
+                net_idx = next((idx for idx, el in enumerate(item) if el is net_sub), 1)
+                item.insert(net_idx + 1, ["net_name", QuotedStr(nname)])
         return item
 
     if nid in removed_net_ids:
         if keep_orphan_copper:
-            net_sub[1] = 0  # type: ignore[index]
+            if net_sub is not None and len(net_sub) >= 2:
+                net_sub[1] = 0
             copper_reassigned[tag] += 1
             return item
         copper_pruned[tag] += 1
         return None
+    if is_str and net_sub is not None and eco_net_to_id is not None and nname in eco_net_to_id:
+        net_sub[1] = eco_net_to_id[nname]
     copper_preserved[tag] += 1
     return item
 
@@ -526,6 +621,8 @@ def _sync_existing_footprint(
     t_entry: dict[str, Any],
     *,
     existing_nets: dict[int, str],
+    existing_name_to_id: dict[str, int] | None = None,
+    has_str_nets: bool = False,
     eco_net_to_id: dict[str, int],
     ref_to_sch_uuid: dict[str, str],
     eff_sch_path: Path | None,
@@ -611,7 +708,7 @@ def _sync_existing_footprint(
                     fp_node.append(["path", QuotedStr(norm_new_path)])
                 changes.append("sch_uuid")
 
-    if _patch_footprint_pads(fp_node, t_pins, eco_net_to_id, existing_nets):
+    if _patch_footprint_pads(fp_node, t_pins, eco_net_to_id, existing_nets, existing_name_to_id=existing_name_to_id, has_str_nets=has_str_nets):
         changes.append("pins")
     if eff_sync_poses and _patch_footprint_pose_in_place(fp_node, x_mm=t_data["x_mm"], y_mm=t_data["y_mm"], rot_deg=t_data["rot_deg"], locked=t_data["locked"]):
         changes.append("pose")
@@ -625,9 +722,13 @@ def _patch_footprint_pads(
     t_pins: dict[str, str],
     eco_net_to_id: dict[str, int],
     existing_nets: dict[int, str],
+    *,
+    existing_name_to_id: dict[str, int] | None = None,
+    has_str_nets: bool = False,
 ) -> bool:
-    """Update pad net assignments in place and return True if any pad changed."""
+    """Update pad net assignments in place and return True if any pad changed semantically."""
     pads_changed = False
+    ex_n2i = existing_name_to_id or {name: nid for nid, name in existing_nets.items() if name}
     for pad in find_all_sub(fp_node, "pad"):
         pnum = str(pad[1]).strip() if len(pad) >= 2 else ""
         ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
@@ -636,20 +737,15 @@ def _patch_footprint_pads(
         new_net = t_pins.get(pnum, "")
         new_nid = eco_net_to_id.get(new_net, 0) if new_net else 0
         pnet = find_sub(pad, "net")
-        old_nid = 0
-        old_net = ""
-        if pnet is not None:
-            try:
-                old_nid = int(pnet[1]) if len(pnet) >= 2 else 0
-            except (TypeError, ValueError):
-                old_nid = 0
-            old_net = str(pnet[2]) if len(pnet) >= 3 else existing_nets.get(old_nid, "")
-        if old_nid != new_nid or old_net != new_net:
+        old_nid, old_net, is_str = _parse_net_ref(pnet, existing_nets, ex_n2i)
+        sem_changed = (old_net != new_net) or (not (is_str or has_str_nets) and old_nid != new_nid)
+        if sem_changed or is_str or old_nid != new_nid or old_net != new_net:
             if pnet is not None:
                 pnet[:] = ["net", new_nid, QuotedStr(new_net)]
             else:
                 pad.append(["net", new_nid, QuotedStr(new_net)])
-            pads_changed = True
+            if sem_changed:
+                pads_changed = True
     return pads_changed
 
 
@@ -783,10 +879,12 @@ def _extract_old_footprint_pads(
     fp_node: list[Any],
     info: dict[str, Any],
     existing_nets: dict[int, str],
+    existing_name_to_id: dict[str, int] | None = None,
 ) -> list[tuple[int, float, float, float, set[str]]]:
     """Return old world pad footprints `(net_id, wx, wy, radius_mm, layers)` before a pose move."""
     fx, fy, frot = float(info["x_mm"]), float(info["y_mm"]), float(info["rot_deg"])
     fp_layer = str(info.get("layer") or "F.Cu")
+    ex_n2i = existing_name_to_id or {name: nid for nid, name in existing_nets.items() if name}
     pads_out: list[tuple[int, float, float, float, set[str]]] = []
     for pad in find_all_sub(fp_node, "pad"):
         ptype = str(pad[2]).lower() if len(pad) >= 3 else ""
@@ -805,13 +903,7 @@ def _extract_old_footprint_pads(
                 rad = 0.5 * max(abs(wv), abs(hv) if ok_h else abs(wv))
         layers_sub = find_sub(pad, "layers")
         pad_layers = {str(tok) for tok in layers_sub[1:]} if layers_sub and len(layers_sub) >= 2 else {fp_layer}
-        pnet = find_sub(pad, "net")
-        nid = 0
-        if pnet and len(pnet) >= 2:
-            try:
-                nid = int(pnet[1])
-            except (TypeError, ValueError):
-                nid = 0
+        nid, _nname, _is_str = _parse_net_ref(find_sub(pad, "net"), existing_nets, ex_n2i)
         pads_out.append((nid, wx, wy, rad, pad_layers))
     return pads_out
 
@@ -819,16 +911,20 @@ def _extract_old_footprint_pads(
 def _copper_touches_moved_pads(
     item: list[Any],
     moved_old_pads: list[tuple[int, float, float, float, set[str]]],
+    *,
+    existing_nets: dict[int, str] | None = None,
+    existing_name_to_id: dict[str, int] | None = None,
+    eco_net_to_id: dict[str, int] | None = None,
 ) -> bool:
     """Return True if a segment/arc endpoint or via center touches an old pad of a moved footprint."""
     tag = item[0]
-    net_sub = find_sub(item, "net")
-    item_nid = 0
-    if net_sub and len(net_sub) >= 2:
-        try:
-            item_nid = int(net_sub[1])
-        except (TypeError, ValueError):
-            item_nid = 0
+    ex_nets = existing_nets or {}
+    ex_n2i = existing_name_to_id or {}
+    item_nid, item_nname, _is_str = _parse_net_ref(find_sub(item, "net"), ex_nets, ex_n2i)
+    if eco_net_to_id is not None and item_nid in eco_net_to_id.values():
+        pass
+    elif item_nname and ex_n2i:
+        item_nid = ex_n2i.get(item_nname, item_nid)
     pts: list[tuple[float, float]] = []
     item_layer: str | None = None
     if tag in ("segment", "arc"):
@@ -866,13 +962,18 @@ def _prune_moved_pad_copper(
     keep_orphan_copper: bool,
     copper_preserved: dict[str, int],
     copper_pruned: dict[str, int],
+    existing_nets: dict[int, str] | None = None,
+    existing_name_to_id: dict[str, int] | None = None,
+    eco_net_to_id: dict[str, int] | None = None,
 ) -> list[Any]:
     """Prune stale copper touching old pads of moved footprints unless keep_orphan_copper is set."""
     if not moved_old_pads or keep_orphan_copper:
         return new_root
     pruned_root: list[Any] = []
     for it in new_root:
-        if isinstance(it, list) and it and it[0] in ("segment", "arc", "via") and _copper_touches_moved_pads(it, moved_old_pads):
+        if isinstance(it, list) and it and it[0] in ("segment", "arc", "via") and _copper_touches_moved_pads(
+            it, moved_old_pads, existing_nets=existing_nets, existing_name_to_id=existing_name_to_id, eco_net_to_id=eco_net_to_id
+        ):
             ckey = it[0]
             if copper_preserved[ckey] > 0:
                 copper_preserved[ckey] -= 1
@@ -888,6 +989,8 @@ def _sync_footprints_and_zones(
     contract: dict[str, Any],
     raw_spec: dict[str, Any],
     existing_nets: dict[int, str],
+    existing_name_to_id: dict[str, int] | None = None,
+    has_str_nets: bool = False,
     eco_net_to_id: dict[str, int],
     removed_net_ids: set[int],
     resolved_pins_by_ref: dict[str, dict[str, str]],
@@ -936,7 +1039,10 @@ def _sync_footprints_and_zones(
                 first_net_idx = len(new_root)
             continue
         if tag in ("segment", "arc", "via") or (tag == "zone" and find_sub(item, "keepout") is None):
-            kept = _filter_or_prune_copper(item, tag, removed_net_ids, keep_orphan_copper, copper_preserved, copper_pruned, copper_reassigned)
+            kept = _filter_or_prune_copper(
+                item, tag, removed_net_ids, keep_orphan_copper, copper_preserved, copper_pruned, copper_reassigned,
+                existing_nets=existing_nets, existing_name_to_id=existing_name_to_id, eco_net_to_id=eco_net_to_id,
+            )
             if kept is not None:
                 new_root.append(kept)
             continue
@@ -952,14 +1058,15 @@ def _sync_footprints_and_zones(
                 continue
             matched_refs.add(ref)
             fp_out, changes = _sync_existing_footprint(
-                item, info, targets[ref], existing_nets=existing_nets, eco_net_to_id=eco_net_to_id,
+                item, info, targets[ref], existing_nets=existing_nets, existing_name_to_id=existing_name_to_id,
+                has_str_nets=has_str_nets, eco_net_to_id=eco_net_to_id,
                 ref_to_sch_uuid=ref_to_sch_uuid, eff_sch_path=eff_sch_path, sync_poses=sync_poses,
                 search_fp_dirs=search_fp_dirs, no_kicad_lib=no_kicad_lib, fp_lib_cache=fp_lib_cache,
             )
             if "forced_locked_pose" in changes:
                 forced_locked_pose_updates.append(ref)
             if any(c in changes for c in ("pose", "layer", "forced_locked_pose")):
-                moved_old_pads.extend(_extract_old_footprint_pads(item, info, existing_nets))
+                moved_old_pads.extend(_extract_old_footprint_pads(item, info, existing_nets, existing_name_to_id))
             last_fp_out_idx = len(new_root)
             new_root.append(fp_out)
             (updated_entries.append({"ref": ref, "changes": changes}) if changes else unchanged_refs.append(ref))
@@ -985,6 +1092,7 @@ def _sync_footprints_and_zones(
     new_root = _prune_moved_pad_copper(
         new_root, moved_old_pads, keep_orphan_copper=keep_orphan_copper,
         copper_preserved=copper_preserved, copper_pruned=copper_pruned,
+        existing_nets=existing_nets, existing_name_to_id=existing_name_to_id, eco_net_to_id=eco_net_to_id,
     )
 
     new_root, board_changed, keepouts_changed, pours_changed = _sync_outline_keepouts_pours(
@@ -1030,7 +1138,7 @@ def run_forward_eco(
     eff_sch_path: Path | None = None if pcb_only else (sch_path if sch_path is not None else (cand_sch if cand_sch.is_file() else None))
     sch_sha_before = _sha256_file(eff_sch_path) if eff_preserve_sch else None
 
-    existing_nets = extract_pcb_nets(pcb_root)
+    existing_nets, existing_name_to_id, has_str_nets = _collect_pcb_nets_compat(pcb_root)
     existing_sch_root_uuid, existing_sch_uuids = _extract_existing_sch_meta(eff_sch_path)
     for item in pcb_root:
         if isinstance(item, list) and item and item[0] == "footprint":
@@ -1045,6 +1153,7 @@ def run_forward_eco(
 
     sync_res = _sync_footprints_and_zones(
         pcb_root, contract=contract, raw_spec=raw_spec, existing_nets=existing_nets,
+        existing_name_to_id=existing_name_to_id, has_str_nets=has_str_nets,
         eco_net_to_id=eco_net_to_id, removed_net_ids=removed_net_ids,
         resolved_pins_by_ref=resolved_pins_by_ref, ref_to_sch_uuid=ref_to_sch_uuid,
         eff_sch_path=eff_sch_path, sync_poses=sync_poses, keep_orphan_copper=keep_orphan_copper,

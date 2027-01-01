@@ -465,6 +465,13 @@ def _extract_fp_pad_boxes_and_nets(pcb_path: Path) -> tuple[dict[str, tuple[floa
             pnet = find_sub(pad, "net")
             if pnet and len(pnet) >= 3 and str(pnet[2]).strip():
                 nets.add(str(pnet[2]).strip())
+            elif pnet and len(pnet) == 2:
+                raw_pn = str(pnet[1]).strip()
+                if raw_pn:
+                    try:
+                        int(raw_pn)
+                    except (TypeError, ValueError):
+                        nets.add(raw_pn)
         bboxes[ref] = (min(xs), min(ys), max(xs), max(ys))
         fp_nets[ref] = nets
     return poses, bboxes, fp_nets
